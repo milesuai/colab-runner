@@ -2,6 +2,7 @@ package watchdog
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -343,6 +344,11 @@ func (w *Watchdog) Run(ctx context.Context) (int, error) {
 	_ = w.Store.SaveState(st)
 
 	if err := w.SeedCodeArchive(ctx); err != nil {
+		if errors.Is(err, context.Canceled) || ctx.Err() != nil {
+			st.Status = "cancelled"
+			_ = w.Store.SaveState(st)
+			return 0, ctx.Err()
+		}
 		st.Status = "failed"
 		st.LastError = err.Error()
 		_ = w.Store.SaveState(st)
@@ -351,6 +357,11 @@ func (w *Watchdog) Run(ctx context.Context) (int, error) {
 	}
 
 	if err := w.ProvisionAndLaunch(ctx, false); err != nil {
+		if errors.Is(err, context.Canceled) || ctx.Err() != nil {
+			st.Status = "cancelled"
+			_ = w.Store.SaveState(st)
+			return 0, ctx.Err()
+		}
 		st.Status = "failed"
 		st.LastError = err.Error()
 		_ = w.Store.SaveState(st)

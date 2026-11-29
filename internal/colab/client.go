@@ -48,9 +48,9 @@ type ExecClient struct {
 
 func NewExecClient() *ExecClient {
 	return &ExecClient{
-		RequestTimeout: 300,
-		AssignRetries:  5,
-		RetryBackoff:   10,
+		RequestTimeout: 60,
+		AssignRetries:  2,
+		RetryBackoff:   5,
 	}
 }
 
@@ -108,7 +108,7 @@ func (c *ExecClient) NewSession(ctx context.Context, session, gpu, tpu string, h
 	if highMem {
 		args = append(args, "--high-mem")
 	}
-	return c.run(ctx, 6*time.Minute, "", "colab", args...)
+	return c.run(ctx, 2*time.Minute, "", "colab", args...)
 }
 
 func (c *ExecClient) StopSession(ctx context.Context, session string) CmdResult {

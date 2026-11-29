@@ -215,6 +215,10 @@ func (w *Watchdog) acquireVM(ctx context.Context) (string, error) {
 			combined := strings.TrimSpace(res.Stdout + " " + res.Stderr)
 			lastErr = fmt.Sprintf("colab new (gpu=%q) failed (exit %d): %s", gpu, res.ExitCode, truncate(combined, 240))
 			w.logf("acquisition failed: %s", lastErr)
+			if res.ExitCode == -1 {
+				// Clean up any late-arriving assignment if colab new timed out locally.
+				_ = w.Client.StopSession(ctx, w.Cfg.Session)
+			}
 			if isPermanentProvisionError(combined) {
 				return "", fmt.Errorf("permanent provisioning error: %s", lastErr)
 			}

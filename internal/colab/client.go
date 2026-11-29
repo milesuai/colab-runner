@@ -1,0 +1,221 @@
+package colab
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"strings"
+	"time"
+)
+
+// CmdResult holds captured stdout/stderr and exit code from a subprocess.
+type CmdResult struct {
+	ExitCode int
+	Stdout   string
+	Stderr   string
+	Err      error
+}
+
+func (r CmdResult) OK() bool {
+	return r.ExitCode == 0 && r.Err == nil
+}
+
+// Client abstracts all interactions with `colab` CLI and local `rclone` for clean testing.
+type Client interface {
+	NewSession(ctx context.Context, session, gpu, tpu string, highMem bool) CmdResult
+	StopSession(ctx context.Context, session string) CmdResult
+	StatusRaw(ctx context.Context, session string) CmdResult
+	UsageRaw(ctx context.Context) CmdResult
+	SessionExists(ctx context.Context, session string) (exists bool, uncertain bool)
+	Upload(ctx context.Context, session, localPath, remotePath string) CmdResult
+	ExecPython(ctx context.Context, session, code string, kernelTimeoutSec int) CmdResult
+	SSHInteractive(session, sshKey, remoteCmd string) error
+	RcloneSeedLocal(ctx context.Context, localDir, remote, rcloneConfig string, excludes []string) CmdResult
+	RcloneCopyFile(ctx context.Context, localFile, remoteFile, rcloneConfig string) CmdResult
+	RclonePull(ctx context.Context, remote, destDir, rcloneConfig string, includeMeta bool) error
+	RcloneList(ctx context.Context, remote, rcloneConfig string) CmdResult
+}
+
+// ExecClient invokes the real `colab` and `rclone` binaries on PATH.
+type ExecClient struct {
+	RequestTimeout int
+	AssignRetries  int
+	RetryBackoff   int
+}
+
+func NewExecClient() *ExecClient {
+	return &ExecClient{
+		RequestTimeout: 300,
+		AssignRetries:  5,
+		RetryBackoff:   10,
+	}
+}
+
+func (c *ExecClient) env() []string {
+	env := os.Environ()
+	addDefault := func(k, v string) {
+		if _, ok := os.LookupEnv(k); !ok {
+			env = append(env, k+"="+v)
+		}
+	}
+	addDefault("COLAB_CLI_REQUEST_TIMEOUT", fmt.Sprintf("%d", c.RequestTimeout))
+	addDefault("COLAB_CLI_ASSIGN_RETRIES", fmt.Sprintf("%d", c.AssignRetries))
+	addDefault("COLAB_CLI_RETRY_BACKOFF", fmt.Sprintf("%d", c.RetryBackoff))
+	return env
+}
+
+func (c *ExecClient) run(ctx context.Context, timeout time.Duration, stdin string, name string, args ...string) CmdResult {
+	rctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	cmd := exec.CommandContext(rctx, name, args...)
+	cmd.Env = c.env()
+	if stdin != "" {
+		cmd.Stdin = strings.NewReader(stdin)
+	}
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+
+	err := cmd.Run()
+	res := CmdResult{
+		Stdout: stdout.String(),
+		Stderr: stderr.String(),
+		Err:    err,
+	}
+	if err != nil {
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) {
+			res.ExitCode = exitErr.ExitCode()
+		} else {
+			res.ExitCode = -1
+		}
+	}
+	return res
+}
+
+func (c *ExecClient) NewSession(ctx context.Context, session, gpu, tpu string, highMem bool) CmdResult {
+	args := []string{"new", "-s", session}
+	if gpu != "" {
+		args = append(args, "--gpu", gpu)
+	}
+	if tpu != "" {
+		args = append(args, "--tpu", tpu)
+	}
+	if highMem {
+		args = append(args, "--high-mem")
+	}
+	return c.run(ctx, 6*time.Minute, "", "colab", args...)
+}
+
+func (c *ExecClient) StopSession(ctx context.Context, session string) CmdResult {
+	return c.run(ctx, 60*time.Second, "", "colab", "stop", "-s", session)
+}
+
+func (c *ExecClient) StatusRaw(ctx context.Context, session string) CmdResult {
+	return c.run(ctx, 30*time.Second, "", "colab", "status", "-s", session)
+}
+
+func (c *ExecClient) UsageRaw(ctx context.Context) CmdResult {
+	return c.run(ctx, 30*time.Second, "", "colab", "usage")
+}
+
+func (c *ExecClient) SessionExists(ctx context.Context, session string) (bool, bool) {
+	res := c.StatusRaw(ctx, session)
+	combined := res.Stdout + "\n" + res.Stderr
+	marker := "[" + session + "]"
+	if strings.Contains(combined, marker) {
+		return true, false
+	}
+	lower := strings.ToLower(combined)
+	if res.OK() || strings.Contains(lower, "no active session") || strings.Contains(lower, "not found") {
+		return false, false
+	}
+	return false, true
+}
+
+func (c *ExecClient) Upload(ctx context.Context, session, localPath, remotePath string) CmdResult {
+	return c.run(ctx, 2*time.Minute, "", "colab", "upload", "-s", session, localPath, remotePath)
+}
+
+func (c *ExecClient) ExecPython(ctx context.Context, session, code string, kernelTimeoutSec int) CmdResult {
+	procTimeout := time.Duration(kernelTimeoutSec+30) * time.Second
+	if kernelTimeoutSec == 0 {
+		procTimeout = 30 * time.Minute
+	}
+	return c.run(ctx, procTimeout, code, "colab", "exec", "-s", session, "--timeout", fmt.Sprintf("%d", kernelTimeoutSec))
+}
+
+func (c *ExecClient) SSHInteractive(session, sshKey, remoteCmd string) error {
+	args := []string{"ssh", "-s", session, "-i", sshKey}
+	if remoteCmd != "" {
+		args = append(args, "--", "bash", "-lc", remoteCmd)
+	}
+	cmd := exec.Command("colab", args...)
+	cmd.Env = c.env()
+	cmd.Stdin = os.Stdin
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	return cmd.Run()
+}
+
+func (c *ExecClient) RcloneSeedLocal(ctx context.Context, localDir, remote, rcloneConfig string, excludes []string) CmdResult {
+	args := []string{
+		"copy",
+		"--config", rcloneConfig,
+		localDir, remote,
+		"--drive-chunk-size", "128M",
+		"--transfers", "8",
+		"--checkers", "16",
+		"--fast-list",
+	}
+	for _, pat := range excludes {
+		args = append(args, "--exclude", pat)
+	}
+	return c.run(ctx, 30*time.Minute, "", "rclone", args...)
+}
+
+func (c *ExecClient) RcloneCopyFile(ctx context.Context, localFile, remoteFile, rcloneConfig string) CmdResult {
+	return c.run(ctx, 15*time.Minute, "", "rclone",
+		"copyto",
+		"--config", rcloneConfig,
+		localFile, remoteFile,
+		"--drive-chunk-size", "128M",
+	)
+}
+
+func (c *ExecClient) RclonePull(ctx context.Context, remote, destDir, rcloneConfig string, includeMeta bool) error {
+	args := []string{
+		"copy",
+		"--config", rcloneConfig,
+		remote, destDir,
+		"--transfers", "16",
+		"--checkers", "16",
+		"--fast-list",
+		"--multi-thread-streams", "4",
+		"--buffer-size", "64M",
+		"--stats", "5s",
+		"--stats-one-line",
+		"-v",
+	}
+	if !includeMeta {
+		args = append(args, "--exclude", ".colab-runner/**")
+	}
+	cmd := exec.CommandContext(ctx, "rclone", args...)
+	cmd.Env = c.env()
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	return cmd.Run()
+}
+
+func (c *ExecClient) RcloneList(ctx context.Context, remote, rcloneConfig string) CmdResult {
+	return c.run(ctx, 2*time.Minute, "", "rclone",
+		"lsl",
+		"--config", rcloneConfig,
+		remote,
+		"--fast-list",
+	)
+}

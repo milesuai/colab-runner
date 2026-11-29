@@ -1,0 +1,59 @@
+# colab-runner
+
+A standalone Go CLI supervisor for [`google-colab-cli`](https://github.com/googlecolab/google-colab-cli) built for long-running (12–24h+) general workloads on Google Colab.
+
+## Features
+
+- **Kernel Heartbeat Keep-Alive (`colab exec`):** Sends lightweight Jupyter kernel probes on a schedule so Colab keeps the VM alive even while your job runs inside `tmux` — and never holds a blocking `colab ssh` connection open (avoiding Colab's 1-SSH-session `HTTP 429` limit).
+- **Fast Single-Archive Code Upload (`--git-repo`/`--git-ref` or `--local-dir`):**
+  - `--git-repo <path> --git-ref <HEAD|commit|tag>`: exports clean tracked files via `git archive` (zero `.gitignore` or untracked junk, pinned to exact commit SHA) into **1 `.tar.gz`**.
+  - `--local-dir <path>`: packs local files (respecting `.gitignore` + excludes, including uncommitted edits) into **1 `.tar.gz`**.
+  - Uploads in ~1–2s regardless of file count, unpacks into `/content/work` on every fresh/recovered VM, and automatically skips unchanged archived source files during periodic Drive syncs so only outputs & modified files consume Drive QPS.
+- **Unattended Whole-Workdir Save/Restore (`rclone`):** Restores `<remote>` (default `gdrive:colab-work/<session>`, or `gcs:`, `r2:`, `b2:`) into `/content/work` on every boot, runs a locked (`flock`) periodic background sync loop, traps `SIGTERM` for emergency syncs, and guards against empty-VM overwrites via `.colab-runner/restored.ok`.
+- **Exception Handling & Auto-Resume Watchdog:** Tolerates transient network blips (cross-checking Colab's backend session list), then automatically reprovisions a fresh VM, restores code + workdir outputs, re-runs optional `--setup`, and resumes your command.
+- **Easy Output Retrieval (`pull` / `ls`):** Download results from Drive to your Mac anytime (even after the VM stops) via `colab-runner pull` and inspect remote outputs via `colab-runner ls`.
+- **Safe Manual & Automatic Shutdown:** `colab-runner stop -s <name>` stops the local watchdog, gracefully stops the remote job, flushes a final locked Drive sync, terminates the VM, and prints `colab usage` (`0.00/hr`).
+- **Notifications:** macOS Notification Center + Slack (`COLAB_SLACK_WEBHOOK_URL`) + Discord / ntfy.sh / generic JSON webhooks (`COLAB_WEBHOOK_URL`).
+- **Dedicated SSH Key Isolation:** `colab-runner ssh` uses `~/.ssh/colab_ed25519` exclusively and never touches your other SSH keys.
+
+## Build & Install
+
+```bash
+make install          # builds and installs ~/.local/bin/colab-runner
+colab-runner version
+```
+
+## Quick Start
+
+```bash
+# 1a. Export a git repo at HEAD (or any commit/tag) and run on Colab GPU
+colab-runner start -s myjob --gpu A100 --detach \
+  --git-repo ~/projects/my-repo --git-ref HEAD \
+  --setup "uv pip install -r requirements.txt" \
+  --cmd "python -u train.py"
+
+# 1b. Or tar-pack a local directory (includes uncommitted edits, respects .gitignore)
+colab-runner start -s myjob --gpu L4 --detach \
+  --local-dir ~/projects/my-repo \
+  --cmd "python -u run.py"
+
+# 2. Check status, stream logs, or attach to remote tmux
+colab-runner status -s myjob
+colab-runner logs -s myjob -f
+colab-runner ssh -s myjob --attach
+
+# 3. Close early anytime (flushes final Drive sync + stops VM + confirms 0.00/hr)
+colab-runner stop -s myjob
+
+# 4. List & pull outputs from Drive back to your Mac (works after VM is stopped!)
+colab-runner ls -s myjob
+colab-runner pull -s myjob ./outputs
+colab-runner pull -s myjob ./outputs --path checkpoints/best.pt
+```
+
+## Notifications
+
+- **macOS Desktop:** Enabled by default (disable with `--no-macos-notify`).
+- **Slack:** Export `COLAB_SLACK_WEBHOOK_URL="https://hooks.slack.com/services/..."` (or pass `--slack-webhook`).
+- **Discord / ntfy / Generic HTTP:** Export `COLAB_WEBHOOK_URL=...` (or pass `--webhook`).
+- **Verify anytime:** `colab-runner notify-test`

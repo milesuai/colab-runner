@@ -81,6 +81,7 @@ PY
     --transfers 8 \
     --checkers 16 \
     --fast-list \
+    --local-no-check-updated \
     --retries 3 \
     --low-level-retries 5 \
     "${EXTRA_ARGS[@]}"
@@ -92,7 +93,7 @@ PY
 // BuildJobWrapperScript creates <workdir>/.colab-runner/run_job.sh executed inside tmux session "job".
 // The user command itself is written verbatim to <workdir>/.colab-runner/user_cmd.sh to avoid any shell-quoting bugs.
 func BuildJobWrapperScript(cfg *config.RunConfig) string {
-	syncLine := "/usr/local/bin/colab-runner-sync >> \"$META/sync.log\" 2>&1 || true"
+	syncLine := "/usr/local/bin/colab-runner-sync >> /tmp/colab-runner-sync.log 2>&1 || true"
 	if cfg.NoDriveSync {
 		syncLine = "true"
 	}
@@ -154,24 +155,23 @@ exit "$RC"
 }
 
 // BuildSyncLoopScript creates <workdir>/.colab-runner/run_sync_loop.sh inside tmux session "sync".
+// Writes its own log to /tmp/colab-runner-sync.log (outside workdir) so rclone never races on its own log.
 func BuildSyncLoopScript(cfg *config.RunConfig) string {
 	return fmt.Sprintf(`#!/usr/bin/env bash
 set -u
-WORKDIR=%q
-META="$WORKDIR/.colab-runner"
 INTERVAL=%d
-mkdir -p "$META"
-echo "[colab-runner-sync-loop] started interval=${INTERVAL}s" >> "$META/sync.log"
+SLOG="/tmp/colab-runner-sync.log"
+echo "[colab-runner-sync-loop] started interval=${INTERVAL}s" >> "$SLOG"
 while true; do
   sleep "$INTERVAL"
-  echo "[colab-runner-sync-loop] $(date -u +%%Y-%%m-%%dT%%H:%%M:%%SZ) syncing..." >> "$META/sync.log"
-  if /usr/local/bin/colab-runner-sync >> "$META/sync.log" 2>&1; then
-    echo "[colab-runner-sync-loop] $(date -u +%%Y-%%m-%%dT%%H:%%M:%%SZ) ok" >> "$META/sync.log"
+  echo "[colab-runner-sync-loop] $(date -u +%%Y-%%m-%%dT%%H:%%M:%%SZ) syncing..." >> "$SLOG"
+  if /usr/local/bin/colab-runner-sync >> "$SLOG" 2>&1; then
+    echo "[colab-runner-sync-loop] $(date -u +%%Y-%%m-%%dT%%H:%%M:%%SZ) ok" >> "$SLOG"
   else
-    echo "[colab-runner-sync-loop] $(date -u +%%Y-%%m-%%dT%%H:%%M:%%SZ) FAILED rc=$?" >> "$META/sync.log"
+    echo "[colab-runner-sync-loop] $(date -u +%%Y-%%m-%%dT%%H:%%M:%%SZ) FAILED rc=$?" >> "$SLOG"
   fi
 done
-`, cfg.Workdir, cfg.SyncInterval)
+`, cfg.SyncInterval)
 }
 
 // BuildBootstrapPython returns Python code run via `colab exec` to install rclone,

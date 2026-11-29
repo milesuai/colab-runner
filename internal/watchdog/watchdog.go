@@ -368,8 +368,8 @@ func (w *Watchdog) Run(ctx context.Context) (int, error) {
 
 		if !res.OK() || parseErr != nil {
 			consecutiveFailures++
-			errDetail := strings.TrimSpace(res.Stderr)
-			if errDetail == "" && parseErr != nil {
+			errDetail := lastLine(res.Stderr)
+			if errDetail == "(no output yet)" && parseErr != nil {
 				errDetail = parseErr.Error()
 			}
 			w.logf("health/heartbeat probe failed (%d/%d): %s", consecutiveFailures, w.Cfg.FailureThreshold, truncate(errDetail, 180))
@@ -509,7 +509,8 @@ func (w *Watchdog) Run(ctx context.Context) (int, error) {
 		}
 
 		_ = w.Store.SaveState(st)
-		w.logf("heartbeat ok | job=alive sync=%v last_sync=%s restarts=%d", probe.SyncAlive, dashEmpty(st.LastSyncAt), st.Restarts)
+		w.logf("heartbeat ok | job=alive sync=%v last_sync=%s restarts=%d | tail: %s",
+			probe.SyncAlive, dashEmpty(st.LastSyncAt), st.Restarts, truncate(lastLine(probe.LogTail), 100))
 	}
 }
 

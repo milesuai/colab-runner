@@ -25,7 +25,7 @@ func TestSyncHelperContainsSafetyGuardAndFlock(t *testing.T) {
 	cfg := &config.RunConfig{Session: "s1", Cmd: "echo hi"}
 	cfg.Normalize()
 	script := BuildSyncHelperScript(cfg)
-	for _, must := range []string{"restored.ok", "flock -w 300", "rclone sync", "--drive-chunk-size 128M", ".colabignore"} {
+	for _, must := range []string{"restored.ok", "flock -w 300", "rclone sync", "--drive-chunk-size 128M", "--local-no-check-updated", ".colabignore"} {
 		if !strings.Contains(script, must) {
 			t.Fatalf("sync helper missing %q", must)
 		}

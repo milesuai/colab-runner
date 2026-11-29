@@ -15,6 +15,7 @@ A standalone Go CLI supervisor for [`google-colab-cli`](https://github.com/googl
 - **Easy Output Retrieval (`pull` / `ls`):** Download results from Drive to your Mac anytime (even after the VM stops) via `colab-runner pull` and inspect remote outputs via `colab-runner ls`.
 - **Safe Manual & Automatic Shutdown:** `colab-runner stop -s <name>` stops the local watchdog, gracefully stops the remote job, flushes a final locked Drive sync, terminates the VM, and prints `colab usage` (`0.00/hr`).
 - **Notifications:** macOS Notification Center + Slack (`COLAB_SLACK_WEBHOOK_URL`) + Discord / ntfy.sh / generic JSON webhooks (`COLAB_WEBHOOK_URL`).
+- **macOS Overnight Sleep Prevention:** Automatically runs `caffeinate -i -w <pid>` on macOS (disable with `--no-prevent-sleep`) so idle sleep won't pause heartbeats during 12–24h runs while still allowing your display to sleep.
 - **Dedicated SSH Key Isolation:** `colab-runner ssh` uses `~/.ssh/colab_ed25519` exclusively and never touches your other SSH keys.
 
 ## Build & Install

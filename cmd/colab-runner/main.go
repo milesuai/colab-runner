@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"runtime"
 	"strings"
 	"syscall"
 	"time"
@@ -139,6 +140,7 @@ func cmdStart(args []string) error {
 	sshKey := fs.String("ssh-key", config.DefaultSSHKey(), "Dedicated SSH key path for Colab (never touches other keys)")
 	rcloneConf := fs.String("rclone-config", config.DefaultRcloneConfig(), "Path to local rclone.conf")
 	noMacOSNotify := fs.Bool("no-macos-notify", false, "Disable macOS desktop notifications")
+	noPreventSleep := fs.Bool("no-prevent-sleep", false, "Allow macOS idle sleep while watchdog runs (default: uses caffeinate -i on macOS)")
 	slackWebhook := fs.String("slack-webhook", "", "Slack incoming webhook URL (or set COLAB_SLACK_WEBHOOK_URL)")
 	webhook := fs.String("webhook", "", "Generic/Discord/ntfy webhook URL (or set COLAB_WEBHOOK_URL)")
 	var extraExcludes stringSliceFlag
@@ -250,6 +252,24 @@ func cmdStart(args []string) error {
 	notifier := notify.New(cfg.Session, cfg.MacOSNotify, cfg.SlackWebhook, cfg.Webhook)
 	client := colab.NewExecClient()
 	wd := watchdog.New(cfg, store, client, notifier, out)
+
+	// On macOS, spawn `caffeinate -i -w <our_pid>` so idle system sleep doesn't pause heartbeats overnight.
+	// It exits automatically when colab-runner exits; the display can still sleep normally.
+	if runtime.GOOS == "darwin" && !*noPreventSleep {
+		if caffPath, err := exec.LookPath("caffeinate"); err == nil {
+			caff := exec.Command(caffPath, "-i", "-w", fmt.Sprintf("%d", os.Getpid()))
+			if err := caff.Start(); err == nil {
+				_, _ = fmt.Fprintf(out, "[%s] [%s] macOS sleep prevention active (caffeinate -i -w %d, pid %d)\n",
+					time.Now().Format("2006-01-02 15:04:05"), cfg.Session, os.Getpid(), caff.Process.Pid)
+				defer func() {
+					if caff.Process != nil {
+						_ = caff.Process.Kill()
+						_, _ = caff.Process.Wait()
+					}
+				}()
+			}
+		}
+	}
 
 	ctx, stopSig := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stopSig()

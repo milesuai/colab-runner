@@ -120,9 +120,12 @@ func cmdStart(args []string) error {
 	localDir := fs.String("local-dir", "", "Pack a local directory into 1 tar.gz (respecting .gitignore) and unpack into remote workdir")
 	gitRepo := fs.String("git-repo", "", "Export a local git repo via `git archive` at --git-ref (default HEAD) and upload as 1 tar.gz")
 	gitRef := fs.String("git-ref", "", "Git commit/branch/tag for `git archive` (defaults to HEAD when --git-repo is set; defaults --git-repo to '.')")
-	gpu := fs.String("gpu", "", "GPU accelerator (T4, L4, G4, A100, H100)")
+	gpu := fs.String("gpu", "", "GPU accelerator or comma-separated fallback list (e.g. T4 or A100,L4,T4)")
 	tpu := fs.String("tpu", "", "TPU accelerator (v5e1, v6e1)")
 	highMem := fs.Bool("high-mem", false, "Request high-RAM machine shape")
+	minVRAM := fs.Float64("min-vram-gb", 0, "Reject & retry VM if assigned GPU has less than this many GiB VRAM (e.g. 70 to require 80GB A100)")
+	acquireRetries := fs.Int("acquire-retries", 20, "Max VM/GPU acquisition retry rounds when capacity is unavailable (0 = retry indefinitely)")
+	acquireInterval := fs.Int("acquire-interval", 30, "Base wait seconds between GPU acquisition retries (backs off up to 120s)")
 	heartbeatSec := fs.Int("heartbeat-interval", 300, "Kernel heartbeat interval in seconds (keeps Colab alive 12-24h)")
 	syncSec := fs.Int("sync-interval", 300, "Periodic Drive sync interval in seconds")
 	pollSec := fs.Int("poll-interval", 30, "Health probe polling interval in seconds")
@@ -208,6 +211,9 @@ func cmdStart(args []string) error {
 		GPU:               *gpu,
 		TPU:               *tpu,
 		HighMem:           *highMem,
+		MinVRAMGB:         *minVRAM,
+		AcquireRetries:    *acquireRetries,
+		AcquireInterval:   *acquireInterval,
 		HeartbeatInterval: *heartbeatSec,
 		SyncInterval:      *syncSec,
 		PollInterval:      *pollSec,

@@ -109,8 +109,149 @@ func (w *Watchdog) SeedCodeArchive(ctx context.Context) error {
 	return nil
 }
 
-// ProvisionAndLaunch creates a fresh VM (if needed), uploads rclone.conf, restores the workdir,
-// runs optional --setup, and starts tmux sessions `sync` and `job`.
+// parseGPUCandidates splits a comma-separated GPU preference list like "A100,L4,T4".
+// Returns []string{""} when no GPU is requested (CPU/TPU mode).
+func parseGPUCandidates(gpuFlag string) []string {
+	if strings.TrimSpace(gpuFlag) == "" {
+		return []string{""}
+	}
+	var out []string
+	for _, part := range strings.Split(gpuFlag, ",") {
+		p := strings.TrimSpace(part)
+		if p != "" {
+			out = append(out, p)
+		}
+	}
+	if len(out) == 0 {
+		return []string{""}
+	}
+	return out
+}
+
+func isPermanentProvisionError(combined string) bool {
+	lower := strings.ToLower(combined)
+	for _, marker := range []string{
+		"unsupported gpu",
+		"invalid gpu",
+		"invalid value for",
+		"no such option",
+		"unrecognized arguments",
+		"not logged in",
+		"invalid_grant",
+	} {
+		if strings.Contains(lower, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+func gpuMatchesRequested(requested, actualName string) bool {
+	if requested == "" {
+		return true
+	}
+	req := strings.ToUpper(strings.TrimSpace(requested))
+	act := strings.ToUpper(actualName)
+	switch req {
+	case "G4":
+		return strings.Contains(act, "RTX PRO 6000") || strings.Contains(act, "BLACKWELL") || strings.Contains(act, "G4")
+	default:
+		return strings.Contains(act, req)
+	}
+}
+
+func (w *Watchdog) verifyAcquiredGPU(ctx context.Context, requestedGPU string) (string, bool) {
+	if requestedGPU == "" && w.Cfg.MinVRAMGB <= 0 {
+		return "", true
+	}
+	res := w.Client.ExecPython(ctx, w.Cfg.Session, colab.BuildGPUCheckPython(), 30)
+	info, err := colab.ParseGPUInfo(res.Stdout)
+	if !res.OK() || err != nil {
+		return fmt.Sprintf("failed to inspect GPU via nvidia-smi: %v %s", err, strings.TrimSpace(res.Stderr)), false
+	}
+	vramGB := info.VRAMMiB / 1024.0
+	if !info.HasGPU {
+		return fmt.Sprintf("requested GPU %q but VM has no NVIDIA GPU attached", requestedGPU), false
+	}
+	if requestedGPU != "" && !gpuMatchesRequested(requestedGPU, info.Name) {
+		return fmt.Sprintf("requested GPU %q but Colab assigned %q (%.1f GiB)", requestedGPU, info.Name, vramGB), false
+	}
+	if w.Cfg.MinVRAMGB > 0 && vramGB+0.2 < w.Cfg.MinVRAMGB {
+		return fmt.Sprintf("Colab assigned %q with %.1f GiB VRAM (< required --min-vram-gb %.1f)", info.Name, vramGB, w.Cfg.MinVRAMGB), false
+	}
+	w.logf("GPU verified: %s (%.1f GiB VRAM)", info.Name, vramGB)
+	return info.Name, true
+}
+
+// acquireVM loops until a Colab VM is allocated and passes GPU/VRAM verification
+// (supporting comma-separated GPU fallback order and backoff up to 2 minutes).
+func (w *Watchdog) acquireVM(ctx context.Context) (string, error) {
+	candidates := parseGPUCandidates(w.Cfg.GPU)
+	maxAttempts := w.Cfg.AcquireRetries // 0 means wait indefinitely until ctx cancelled
+	baseWait := w.Cfg.AcquireInterval
+	if baseWait <= 0 {
+		baseWait = 30
+	}
+
+	notifiedWaiting := false
+	var lastErr string
+
+	for attempt := 1; maxAttempts == 0 || attempt <= maxAttempts; attempt++ {
+		for _, gpu := range candidates {
+			w.logf("acquiring VM (attempt %d%s, gpu=%q min_vram=%.1fGiB tpu=%q high_mem=%v)...",
+				attempt, formatMaxAttempts(maxAttempts), gpu, w.Cfg.MinVRAMGB, w.Cfg.TPU, w.Cfg.HighMem)
+			res := w.Client.NewSession(ctx, w.Cfg.Session, gpu, w.Cfg.TPU, w.Cfg.HighMem)
+			if res.OK() {
+				detail, ok := w.verifyAcquiredGPU(ctx, gpu)
+				if ok {
+					w.logf("VM acquired (gpu=%q)", gpu)
+					return gpu, nil
+				}
+				lastErr = detail
+				w.logf("rejecting mismatched VM (%s); releasing and retrying...", detail)
+				_ = w.Client.StopSession(ctx, w.Cfg.Session)
+				continue
+			}
+			combined := strings.TrimSpace(res.Stdout + " " + res.Stderr)
+			lastErr = fmt.Sprintf("colab new (gpu=%q) failed (exit %d): %s", gpu, res.ExitCode, truncate(combined, 240))
+			w.logf("acquisition failed: %s", lastErr)
+			if isPermanentProvisionError(combined) {
+				return "", fmt.Errorf("permanent provisioning error: %s", lastErr)
+			}
+		}
+
+		if maxAttempts > 0 && attempt >= maxAttempts {
+			break
+		}
+
+		if !notifiedWaiting {
+			notifiedWaiting = true
+			w.notify(
+				"Waiting for Colab GPU Capacity",
+				fmt.Sprintf("Could not acquire %q yet (%s). Retrying automatically...", w.Cfg.GPU, truncate(lastErr, 140)),
+				notify.LevelWarning,
+			)
+		}
+
+		waitSec := minInt(baseWait*attempt, 120)
+		w.logf("no capacity available yet; waiting %ds before retry...", waitSec)
+		if !w.SleepFn(ctx, time.Duration(waitSec)*time.Second) {
+			return "", ctx.Err()
+		}
+	}
+
+	return "", fmt.Errorf("exhausted %d VM acquisition attempts; last error: %s", maxAttempts, lastErr)
+}
+
+func formatMaxAttempts(max int) string {
+	if max <= 0 {
+		return "/∞"
+	}
+	return fmt.Sprintf("/%d", max)
+}
+
+// ProvisionAndLaunch creates a fresh VM (with GPU acquisition retry/fallback loop),
+// uploads rclone.conf, restores the workdir, runs optional --setup, and starts tmux sessions `sync` and `job`.
 func (w *Watchdog) ProvisionAndLaunch(ctx context.Context, forceNew bool) error {
 	exists, _ := w.Client.SessionExists(ctx, w.Cfg.Session)
 	if forceNew && exists {
@@ -120,12 +261,9 @@ func (w *Watchdog) ProvisionAndLaunch(ctx context.Context, forceNew bool) error 
 	}
 
 	if !exists {
-		w.logf("provisioning VM (gpu=%q tpu=%q high_mem=%v)...", w.Cfg.GPU, w.Cfg.TPU, w.Cfg.HighMem)
-		res := w.Client.NewSession(ctx, w.Cfg.Session, w.Cfg.GPU, w.Cfg.TPU, w.Cfg.HighMem)
-		if !res.OK() {
-			return fmt.Errorf("colab new failed (exit %d): %s %s", res.ExitCode, strings.TrimSpace(res.Stdout), strings.TrimSpace(res.Stderr))
+		if _, err := w.acquireVM(ctx); err != nil {
+			return err
 		}
-		w.logf("VM ready")
 	} else {
 		w.logf("reusing active VM session %s", w.Cfg.Session)
 	}

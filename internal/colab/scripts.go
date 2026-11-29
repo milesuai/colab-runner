@@ -443,6 +443,48 @@ func pyBool(b bool) string {
 	return "False"
 }
 
+// GPUInfo is returned by BuildGPUCheckPython right after `colab new` to verify
+// Colab actually gave us the requested GPU / minimum VRAM (e.g. 80GB vs 40GB A100).
+type GPUInfo struct {
+	HasGPU  bool    `json:"has_gpu"`
+	Name    string  `json:"name"`
+	VRAMMiB float64 `json:"vram_mib"`
+}
+
+// BuildGPUCheckPython queries nvidia-smi on the newly allocated VM.
+func BuildGPUCheckPython() string {
+	return `import json, subprocess
+try:
+    out = subprocess.check_output(
+        ["nvidia-smi", "--query-gpu=name,memory.total", "--format=csv,noheader,nounits"],
+        text=True, stderr=subprocess.DEVNULL
+    ).strip().splitlines()
+    if out:
+        parts = [p.strip() for p in out[0].split(",")]
+        print("COLAB_RUNNER_GPU=" + json.dumps({"has_gpu": True, "name": parts[0], "vram_mib": float(parts[1])}))
+    else:
+        print("COLAB_RUNNER_GPU=" + json.dumps({"has_gpu": False, "name": "", "vram_mib": 0}))
+except Exception:
+    print("COLAB_RUNNER_GPU=" + json.dumps({"has_gpu": False, "name": "", "vram_mib": 0}))
+`
+}
+
+// ParseGPUInfo extracts GPUInfo from `colab exec` stdout.
+func ParseGPUInfo(stdout string) (*GPUInfo, error) {
+	const prefix = "COLAB_RUNNER_GPU="
+	for _, line := range strings.Split(stdout, "\n") {
+		line = strings.TrimSpace(line)
+		if idx := strings.Index(line, prefix); idx >= 0 {
+			var info GPUInfo
+			if err := json.Unmarshal([]byte(line[idx+len(prefix):]), &info); err != nil {
+				return nil, fmt.Errorf("decode gpu info: %w", err)
+			}
+			return &info, nil
+		}
+	}
+	return nil, fmt.Errorf("gpu info marker not found")
+}
+
 // ParseProbeOutput extracts ProbeResult from `colab exec` stdout.
 func ParseProbeOutput(stdout string) (*ProbeResult, error) {
 	const prefix = "COLAB_RUNNER_PROBE="

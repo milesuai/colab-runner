@@ -47,6 +47,9 @@ type RunConfig struct {
 	GPU               string   `json:"gpu,omitempty"`
 	TPU               string   `json:"tpu,omitempty"`
 	HighMem           bool     `json:"high_mem"`
+	MinVRAMGB         float64  `json:"min_vram_gb,omitempty"`
+	AcquireRetries    int      `json:"acquire_retries"`
+	AcquireInterval   int      `json:"acquire_interval"`
 	HeartbeatInterval int      `json:"heartbeat_interval"`
 	SyncInterval      int      `json:"sync_interval"`
 	PollInterval      int      `json:"poll_interval"`
@@ -125,6 +128,12 @@ func (c *RunConfig) Normalize() {
 	}
 	if c.MaxRestarts < 0 {
 		c.MaxRestarts = 0
+	}
+	if c.AcquireRetries < 0 {
+		c.AcquireRetries = 0
+	}
+	if c.AcquireInterval <= 0 {
+		c.AcquireInterval = 30
 	}
 	if c.SSHKey == "" {
 		c.SSHKey = DefaultSSHKey()

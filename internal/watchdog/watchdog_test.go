@@ -18,6 +18,8 @@ import (
 type fakeClient struct {
 	mu           sync.Mutex
 	newCalls     int
+	newGPUs      []string
+	newResults   []colab.CmdResult
 	stopCalls    int
 	uploadCalls  int
 	existsQueue  []struct{ exists, uncertain bool }
@@ -25,10 +27,16 @@ type fakeClient struct {
 	execIdx      int
 }
 
-func (f *fakeClient) NewSession(_ context.Context, _, _, _ string, _ bool) colab.CmdResult {
+func (f *fakeClient) NewSession(_ context.Context, _, gpu, _ string, _ bool) colab.CmdResult {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.newCalls++
+	f.newGPUs = append(f.newGPUs, gpu)
+	if len(f.newResults) > 0 {
+		res := f.newResults[0]
+		f.newResults = f.newResults[1:]
+		return res
+	}
 	return colab.CmdResult{ExitCode: 0, Stdout: "Session READY."}
 }
 
@@ -73,6 +81,14 @@ func (f *fakeClient) ExecPython(_ context.Context, _, code string, _ int) colab.
 	}
 	if strings.Contains(code, "SHUTDOWN_OK") {
 		return colab.CmdResult{ExitCode: 0, Stdout: "SHUTDOWN_OK\n"}
+	}
+	if strings.Contains(code, "COLAB_RUNNER_GPU=") && f.execIdx < len(f.execHandlers) {
+		h := f.execHandlers[f.execIdx]
+		f.execIdx++
+		return h(code)
+	}
+	if strings.Contains(code, "COLAB_RUNNER_GPU=") {
+		return colab.CmdResult{ExitCode: 0, Stdout: `COLAB_RUNNER_GPU={"has_gpu":true,"name":"NVIDIA L4","vram_mib":23034}` + "\n"}
 	}
 	if f.execIdx < len(f.execHandlers) {
 		h := f.execHandlers[f.execIdx]
@@ -284,5 +300,81 @@ func TestGracefulStopFlushesAndTerminates(t *testing.T) {
 	}
 	if !strings.Contains(strings.Join(alerts, "\n"), "Stopped Manually") {
 		t.Fatalf("expected Stopped Manually alert, got %v", alerts)
+	}
+}
+
+func TestGPUAcquisitionRetryAndFallbackOrder(t *testing.T) {
+	client := &fakeClient{
+		existsQueue: []struct{ exists, uncertain bool }{{false, false}},
+		newResults: []colab.CmdResult{
+			{ExitCode: 1, Stderr: "HTTP 400: GPU A100 currently unavailable"},
+			{ExitCode: 1, Stderr: "HTTP 400: GPU L4 currently unavailable"},
+			{ExitCode: 1, Stderr: "HTTP 400: GPU A100 currently unavailable"},
+			{ExitCode: 0, Stdout: "Session READY."}, // L4 succeeds on round 2!
+		},
+	}
+	wd, alerts, _ := makeTestWatchdog(t, client, func(c *config.RunConfig) {
+		c.GPU = "A100,L4"
+		c.AcquireRetries = 3
+		c.AcquireInterval = 1
+	})
+	if err := wd.ProvisionAndLaunch(context.Background(), false); err != nil {
+		t.Fatalf("ProvisionAndLaunch: %v", err)
+	}
+	wantGPUs := []string{"A100", "L4", "A100", "L4"}
+	if strings.Join(client.newGPUs, ",") != strings.Join(wantGPUs, ",") {
+		t.Fatalf("gpu probe order=%v, want %v", client.newGPUs, wantGPUs)
+	}
+	if !strings.Contains(strings.Join(*alerts, "\n"), "Waiting for Colab GPU Capacity") {
+		t.Fatalf("expected capacity wait notification, got %v", *alerts)
+	}
+}
+
+func TestGPUAcquisitionFailsFastOnPermanentError(t *testing.T) {
+	client := &fakeClient{
+		existsQueue: []struct{ exists, uncertain bool }{{false, false}},
+		newResults: []colab.CmdResult{
+			{ExitCode: 2, Stderr: "Invalid value for --gpu: RTX9999"},
+		},
+	}
+	wd, _, _ := makeTestWatchdog(t, client, func(c *config.RunConfig) {
+		c.GPU = "RTX9999"
+		c.AcquireRetries = 5
+		c.AcquireInterval = 1
+	})
+	err := wd.ProvisionAndLaunch(context.Background(), false)
+	if err == nil || !strings.Contains(err.Error(), "permanent provisioning error") {
+		t.Fatalf("expected permanent error fail-fast, got: %v", err)
+	}
+	if client.newCalls != 1 {
+		t.Fatalf("should not retry permanent errors; newCalls=%d", client.newCalls)
+	}
+}
+
+func TestGPUAcquisitionRejectsSmallVRAMAndRetries(t *testing.T) {
+	client := &fakeClient{
+		existsQueue: []struct{ exists, uncertain bool }{{false, false}},
+		execHandlers: []func(string) colab.CmdResult{
+			// Attempt 1: Colab gave us a 40GB A100 when we need >=70GB!
+			func(string) colab.CmdResult {
+				return colab.CmdResult{ExitCode: 0, Stdout: `COLAB_RUNNER_GPU={"has_gpu":true,"name":"NVIDIA A100-SXM4-40GB","vram_mib":40960}` + "\n"}
+			},
+			// Attempt 2: Colab gave us an 80GB A100 -> accept!
+			func(string) colab.CmdResult {
+				return colab.CmdResult{ExitCode: 0, Stdout: `COLAB_RUNNER_GPU={"has_gpu":true,"name":"NVIDIA A100-SXM4-80GB","vram_mib":81920}` + "\n"}
+			},
+		},
+	}
+	wd, _, _ := makeTestWatchdog(t, client, func(c *config.RunConfig) {
+		c.GPU = "A100"
+		c.MinVRAMGB = 70
+		c.AcquireRetries = 3
+		c.AcquireInterval = 1
+	})
+	if err := wd.ProvisionAndLaunch(context.Background(), false); err != nil {
+		t.Fatalf("ProvisionAndLaunch: %v", err)
+	}
+	if client.newCalls != 2 || client.stopCalls != 1 {
+		t.Fatalf("expected 2 newCalls and 1 stopCall (rejecting 40GB A100), got new=%d stop=%d", client.newCalls, client.stopCalls)
 	}
 }

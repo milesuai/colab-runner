@@ -164,10 +164,27 @@ func (w *Watchdog) verifyAcquiredGPU(ctx context.Context, requestedGPU string) (
 	if requestedGPU == "" && w.Cfg.MinVRAMGB <= 0 {
 		return "", true
 	}
-	res := w.Client.ExecPython(ctx, w.Cfg.Session, colab.BuildGPUCheckPython(), 30)
-	info, err := colab.ParseGPUInfo(res.Stdout)
-	if !res.OK() || err != nil {
-		return fmt.Sprintf("failed to inspect GPU via nvidia-smi: %v %s", err, strings.TrimSpace(res.Stderr)), false
+	var info *colab.GPUInfo
+	var lastDetail string
+	// Retry nvidia-smi up to 3 times on transient initial kernel websocket errors
+	// so we never throw away a healthy newly-allocated GPU.
+	for try := 1; try <= 3; try++ {
+		res := w.Client.ExecPython(ctx, w.Cfg.Session, colab.BuildGPUCheckPython(), 30)
+		parsed, err := colab.ParseGPUInfo(res.Stdout)
+		if res.OK() && err == nil {
+			info = parsed
+			break
+		}
+		lastDetail = fmt.Sprintf("failed to inspect GPU via nvidia-smi (try %d/3): %s", try, truncate(lastLine(res.Stderr), 160))
+		if try < 3 {
+			w.logf("transient GPU probe error; retrying in 3s: %s", lastDetail)
+			if !w.SleepFn(ctx, 3*time.Second) {
+				return "cancelled", false
+			}
+		}
+	}
+	if info == nil {
+		return lastDetail, false
 	}
 	vramGB := info.VRAMMiB / 1024.0
 	if !info.HasGPU {

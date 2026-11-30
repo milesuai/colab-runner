@@ -15,6 +15,7 @@ A standalone Go CLI supervisor for [`google-colab-cli`](https://github.com/googl
   - `--local-dir <path>`: packs local files (respecting `.gitignore` + excludes, including uncommitted edits) into **1 `.tar.gz`**.
   - Uploads in ~1–2s regardless of file count, unpacks into `/content/work` on every fresh/recovered VM, and automatically skips unchanged archived source files during periodic Drive syncs so only outputs & modified files consume Drive QPS.
 - **Unattended Whole-Workdir Save/Restore (`rclone`):** Restores `<remote>` (default `gdrive:colab-work/<session>`, or `gcs:`, `r2:`, `b2:`) into `/content/work` on every boot, runs a locked (`flock`) periodic background sync loop, traps `SIGTERM` for emergency syncs, and guards against empty-VM overwrites via `.colab-runner/restored.ok`.
+- **Warm Server Reuse, Mid-Flight Replace & Job Queue (`--idle-timeout`, `replace`, `cancel`, `queue`, `hold`):** Keep hard-to-acquire GPUs (`G4`, `H100`, `A100`) warm between jobs with active kernel heartbeats and a bounded safety idle TTL (`--idle-timeout 30m`, default `0` = immediate auto-stop; guardrail >60m requires `--allow-long-idle`). Hot-swap a running job mid-flight (`replace`), stop only the job while holding the VM (`cancel`), or chain sequential jobs (`queue add/ls/rm/clear/resume`) on the exact same VM — preserving `/tmp/hf_cache`, skipping unchanged `--setup`, preventing Drive restore from overwriting fresh code, and separating per-job logs (`logs/job-001.log`, `job-002.log`).
 - **GPU Acquisition Retry & Fallback Loop:** Supports comma-separated GPU fallback lists (e.g. `--gpu A100,L4,T4`) and automatic backoff retries (`--acquire-retries`, `--acquire-interval`, `0` = retry indefinitely) when Colab GPUs are temporarily out of capacity, sending a single throttled alert while waiting.
 - **Exception Handling & Auto-Resume Watchdog:** Tolerates transient network blips (cross-checking Colab's backend session list), then automatically reprovisions a fresh VM, restores code + workdir outputs, re-runs optional `--setup`, and resumes your command.
 - **Easy Output Retrieval (`pull` / `ls`):** Download results from Drive to your Mac anytime (even after the VM stops) via `colab-runner pull` and inspect remote outputs via `colab-runner ls`.
@@ -67,10 +68,19 @@ colab-runner status -s myjob
 colab-runner logs -s myjob -f
 colab-runner ssh -s myjob --attach
 
-# 3. Close early anytime (flushes final Drive sync + stops VM + confirms 0.00/hr)
+# 3. Reuse a scarce GPU (G4/H100/A100) without releasing it between jobs
+colab-runner start -s myjob --gpu G4 --min-vram-gb 70 --idle-timeout 30m --detach \
+  --local-dir . --setup "uv pip install --system -q -r requirements.txt" \
+  --cmd "python -u stage1.py"
+colab-runner queue add -s myjob --local-dir . --cmd "python -u stage2.py"   # run next on same VM
+colab-runner replace -s myjob --local-dir . --cmd "python -u stage1_v2.py"  # hot-swap mid-flight
+colab-runner cancel -s myjob                                                # stop job only, hold VM warm
+colab-runner hold -s myjob --idle-timeout 45m                               # extend hold (or --release)
+
+# 4. Close early anytime (full teardown: stops job, clears queue, syncs Drive, stops VM, confirms 0.00/hr)
 colab-runner stop -s myjob
 
-# 4. List & pull outputs from Drive back to your Mac (works after VM is stopped!)
+# 5. List & pull outputs from Drive back to your Mac (works after VM is stopped!)
 colab-runner ls -s myjob
 colab-runner pull -s myjob ./outputs
 colab-runner pull -s myjob ./outputs --path checkpoints/best.pt

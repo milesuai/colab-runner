@@ -9,11 +9,13 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"syscall"
 	"time"
 
+	"github.com/milesuai/colab-runner/internal/archive"
 	"github.com/milesuai/colab-runner/internal/colab"
 	"github.com/milesuai/colab-runner/internal/config"
 	"github.com/milesuai/colab-runner/internal/notify"
@@ -21,7 +23,7 @@ import (
 )
 
 var (
-	version = "0.1.0"
+	version = "0.2.0"
 	commit  = ""
 	date    = ""
 )
@@ -58,6 +60,14 @@ func main() {
 	switch sub {
 	case "start":
 		err = cmdStart(args)
+	case "replace":
+		err = cmdReplace(args)
+	case "cancel", "stop-job":
+		err = cmdCancel(args)
+	case "queue":
+		err = cmdQueue(args)
+	case "hold":
+		err = cmdHold(args)
 	case "stop":
 		err = cmdStop(args)
 	case "status":
@@ -105,16 +115,20 @@ func (e *exitCodeError) Error() string {
 }
 
 func printUsage() {
-	fmt.Print(`colab-runner — General-purpose Google Colab CLI watchdog & Drive workdir sync
+	fmt.Print(`colab-runner — General-purpose Google Colab CLI watchdog, Drive sync & warm server reuse
 
 Usage:
   colab-runner <command> [flags]
 
 Commands:
-  start        Provision/attach Colab VM, restore workdir, run command in tmux with heartbeat & auto-resume
-  stop         Gracefully stop job, flush final Drive sync, terminate VM, and verify 0.00/hr billing
-  status       Show local watchdog state, Colab VM status, CU balance/rate, and remote job health
-  logs         Show remote job logs (or local watchdog logs with --watchdog)
+  start        Provision/attach Colab VM, restore workdir, run command in tmux with heartbeat, idle hold & auto-resume
+  replace      Hot-swap the running job on an acquired VM (graceful stop + sync + optional code update, keeps GPU & /tmp)
+  cancel       Stop ONLY the active job (syncing Drive) and hold the VM warm in idle state (alias: stop-job)
+  queue        Manage sequential follow-up jobs on a live VM: queue <add|ls|rm|clear|resume>
+  hold         Set, extend, or release (--release) the warm-idle hold timeout on a live VM
+  stop         Full teardown: stop job, clear queue, flush final Drive sync, terminate VM, verify 0.00/hr billing
+  status       Show local watchdog/VM state, GPU/VRAM, CU rate, idle TTL, queue, and remote job health
+  logs         Show remote per-job logs (--job <id>, --list-jobs) or local watchdog logs (--watchdog)
   ssh          Open interactive SSH to the VM using dedicated ~/.ssh/colab_ed25519 (optional --attach)
   sync         Trigger an immediate locked Drive sync on the running VM
   pull         Download output files from Google Drive back to your Mac (works even after VM stops)
@@ -134,14 +148,167 @@ func (s *stringSliceFlag) Set(v string) error {
 	return nil
 }
 
+func flagWasSet(fs *flag.FlagSet, names ...string) bool {
+	found := false
+	fs.Visit(func(f *flag.Flag) {
+		for _, n := range names {
+			if f.Name == n {
+				found = true
+			}
+		}
+	})
+	return found
+}
+
+func stageCodeArchiveForJob(store *config.SessionStore, jobID, localDir, gitRepo, gitRef string, excludes []string) (archivePath, resolvedLocalDir, resolvedGitRepo, resolvedGitRef, gitCommit string, err error) {
+	if localDir != "" && (gitRepo != "" || gitRef != "") {
+		return "", "", "", "", "", fmt.Errorf("use either --local-dir OR --git-repo/--git-ref, not both")
+	}
+	if localDir == "" && gitRepo == "" && gitRef == "" {
+		return "", "", "", "", "", nil
+	}
+
+	outPath, err := store.StageJobArchivePath(jobID)
+	if err != nil {
+		return "", "", "", "", "", err
+	}
+
+	if gitRepo != "" || gitRef != "" {
+		repo := gitRepo
+		if repo == "" {
+			repo = "."
+		}
+		ref := gitRef
+		if ref == "" {
+			ref = "HEAD"
+		}
+		absRepo, err := filepath.Abs(config.ExpandPath(repo))
+		if err != nil {
+			return "", "", "", "", "", fmt.Errorf("resolve git repo: %w", err)
+		}
+		res, err := archive.CreateGitArchive(absRepo, ref, outPath)
+		if err != nil {
+			return "", "", "", "", "", err
+		}
+		return outPath, "", absRepo, ref, res.CommitSHA, nil
+	}
+
+	absDir, err := filepath.Abs(config.ExpandPath(localDir))
+	if err != nil {
+		return "", "", "", "", "", fmt.Errorf("resolve local dir: %w", err)
+	}
+	if _, _, err := archive.PackLocalDir(absDir, outPath, excludes); err != nil {
+		return "", "", "", "", "", err
+	}
+	return outPath, absDir, "", "", "", nil
+}
+
+func ensureLiveControlWatchdog(store *config.SessionStore) (int, *config.SessionState, error) {
+	pid, alive := store.IsWatchdogAlive()
+	if !alive {
+		return 0, nil, fmt.Errorf("no live watchdog running for session %q (start one with 'colab-runner start -s %s ...')", store.Session, store.Session)
+	}
+	st, err := store.LoadState()
+	if err != nil {
+		return 0, nil, fmt.Errorf("load session state: %w", err)
+	}
+	if st.ControlVersion < config.ControlProtocolVersion {
+		return 0, nil, fmt.Errorf(
+			"live watchdog (pid %d) for session %q was started with an older colab-runner version without live-control support; wait for its current job to finish or stop it cleanly first",
+			pid, store.Session,
+		)
+	}
+	return pid, st, nil
+}
+
+func sendControlAndWait(store *config.SessionStore, cmd *config.ControlCommand, timeout time.Duration) (*config.ControlAck, error) {
+	pid, _, err := ensureLiveControlWatchdog(store)
+	if err != nil {
+		return nil, err
+	}
+	if cmd.ID == "" {
+		cmd.ID = config.NewRunID()
+	}
+	if err := store.WriteCommand(cmd); err != nil {
+		return nil, fmt.Errorf("write control command: %w", err)
+	}
+	_ = config.WakeProcess(pid)
+
+	deadline := time.Now().Add(timeout)
+	printedWait := false
+	waitNoticeAt := time.Now().Add(3 * time.Second)
+
+	for time.Now().Before(deadline) {
+		ack, ok, err := store.ReadAck(cmd.ID)
+		if err != nil {
+			return nil, fmt.Errorf("read control ack: %w", err)
+		}
+		if ok {
+			store.DeleteAck(cmd.ID)
+			if !ack.OK {
+				return ack, fmt.Errorf("%s", ack.Error)
+			}
+			return ack, nil
+		}
+		if _, alive := store.IsWatchdogAlive(); !alive {
+			return nil, fmt.Errorf("watchdog (pid %d) exited before acknowledging %s", pid, cmd.Action)
+		}
+		if !printedWait && time.Now().After(waitNoticeAt) {
+			printedWait = true
+			fmt.Printf("Waiting for watchdog (pid %d) to complete %s...\n", pid, cmd.Action)
+		}
+		time.Sleep(150 * time.Millisecond)
+	}
+	return nil, fmt.Errorf("timed out after %s waiting for watchdog (pid %d) to acknowledge %s", timeout, pid, cmd.Action)
+}
+
+func waitForJobCompletion(store *config.SessionStore, runID string) (int, error) {
+	ctx, stopSig := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stopSig()
+
+	ticker := time.NewTicker(2 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			fmt.Println("Detached locally (watchdog and remote job remain running).")
+			return 0, nil
+		case <-ticker.C:
+			st, err := store.LoadState()
+			if err != nil {
+				continue
+			}
+			for i := len(st.JobHistory) - 1; i >= 0; i-- {
+				rec := st.JobHistory[i]
+				if rec.RunID == runID {
+					rc := 0
+					if rec.ExitCode != nil {
+						rc = *rec.ExitCode
+					}
+					fmt.Printf("Job %s finished (status=%s, exit=%d).\n", rec.ID, rec.Status, rc)
+					return rc, nil
+				}
+			}
+			if _, alive := store.IsWatchdogAlive(); !alive {
+				if st.LastExitCode != nil {
+					return *st.LastExitCode, nil
+				}
+				return 0, nil
+			}
+		}
+	}
+}
+
 func cmdStart(args []string) error {
 	fs := flag.NewFlagSet("start", flag.ExitOnError)
 	session := fs.String("session", "", "Colab session name (required)")
 	fs.StringVar(session, "s", "", "Colab session name (shorthand)")
 	cmdStr := fs.String("cmd", "", "Shell command to execute inside the remote workdir (required)")
+	jobName := fs.String("name", "", "Optional label for this job (shown in status and history)")
 	remote := fs.String("remote", "", "rclone remote destination (default: gdrive:colab-work/<session>)")
 	workdir := fs.String("workdir", config.DefaultWorkdir, "Remote working directory on VM NVMe")
 	setup := fs.String("setup", "", "Optional idempotent setup command run on every fresh/recovered VM before --cmd")
+	rerunSetup := fs.Bool("rerun-setup", false, "Force re-running --setup even when reusing a warm VM with unchanged manifests")
 	localDir := fs.String("local-dir", "", "Pack a local directory into 1 tar.gz (respecting .gitignore) and unpack into remote workdir")
 	gitRepo := fs.String("git-repo", "", "Export a local git repo via `git archive` at --git-ref (default HEAD) and upload as 1 tar.gz")
 	gitRef := fs.String("git-ref", "", "Git commit/branch/tag for `git archive` (defaults to HEAD when --git-repo is set; defaults --git-repo to '.')")
@@ -149,15 +316,22 @@ func cmdStart(args []string) error {
 	tpu := fs.String("tpu", "", "TPU accelerator (v5e1, v6e1)")
 	highMem := fs.Bool("high-mem", false, "Request high-RAM machine shape")
 	minVRAM := fs.Float64("min-vram-gb", 0, "Reject & retry VM if assigned GPU has less than this many GiB VRAM (e.g. 70 to require 80GB A100)")
+	reprovision := fs.Bool("reprovision", false, "Allow tearing down and reprovisioning an existing live VM if it fails --gpu / --min-vram-gb")
 	acquireRetries := fs.Int("acquire-retries", 20, "Max VM/GPU acquisition retry rounds when capacity is unavailable (0 = retry indefinitely)")
 	acquireInterval := fs.Int("acquire-interval", 30, "Base wait seconds between GPU acquisition retries (backs off up to 120s)")
+	bootstrapTimeout := fs.Int("bootstrap-timeout", config.DefaultBootstrapTimeout, "Max seconds for remote bootstrap/setup exec before timing out")
 	heartbeatSec := fs.Int("heartbeat-interval", 300, "Kernel heartbeat interval in seconds (keeps Colab alive 12-24h)")
 	syncSec := fs.Int("sync-interval", 300, "Periodic Drive sync interval in seconds")
 	pollSec := fs.Int("poll-interval", 30, "Health probe polling interval in seconds")
 	failThresh := fs.Int("failure-threshold", 3, "Consecutive probe failures before declaring VM lost")
 	maxRestarts := fs.Int("max-restarts", 10, "Maximum automatic VM reprovisions/restarts")
 	retryNonZero := fs.Bool("retry-nonzero", false, "Also retry if the user command exits non-zero")
-	keep := fs.Bool("keep", false, "Keep VM running after command finishes (default: auto-stop to save CUs)")
+	continueOnError := fs.Bool("continue-on-error", false, "Continue running subsequent queued jobs even if a job exits non-zero (default: fail-stop)")
+	keep := fs.Bool("keep", false, "Keep VM running after command finishes without heartbeat (legacy; prefer --idle-timeout)")
+	idleTimeoutStr := fs.String("idle-timeout", "", "Keep VM warm with heartbeats after job exits until TTL (e.g. 20m, 30m; default 0 = auto-stop, or COLAB_IDLE_TIMEOUT)")
+	allowLongIdle := fs.Bool("allow-long-idle", false, "Allow --idle-timeout > 60m (guardrail against unintended GPU CU burn)")
+	replaceFlag := fs.Bool("replace", false, "If a job is already running on this session, gracefully stop & replace it on the same VM")
+	enqueueFlag := fs.Bool("enqueue", false, "If a job is already running on this session, append this job to the sequential queue")
 	noDrive := fs.Bool("no-drive-sync", false, "Disable rclone Drive sync (for local/ephemeral testing)")
 	detach := fs.Bool("detach", false, "Run watchdog detached in the background (logs to ~/.local/state/colab-runner/<session>/watchdog.log)")
 	fs.BoolVar(detach, "d", false, "Detach watchdog (shorthand)")
@@ -183,10 +357,133 @@ func cmdStart(args []string) error {
 	if *localDir != "" && (*gitRepo != "" || *gitRef != "") {
 		return fmt.Errorf("use either --local-dir OR --git-repo/--git-ref, not both")
 	}
+	if *replaceFlag && *enqueueFlag {
+		return fmt.Errorf("use either --replace OR --enqueue, not both")
+	}
+
+	idleRaw := *idleTimeoutStr
+	idleExplicit := flagWasSet(fs, "idle-timeout")
+	if !idleExplicit && idleRaw == "" {
+		idleRaw = os.Getenv("COLAB_IDLE_TIMEOUT")
+	}
+	idleSec, err := config.ParseIdleTimeout(idleRaw, *allowLongIdle)
+	if err != nil {
+		return err
+	}
 
 	store, err := config.NewSessionStore(*session, "")
 	if err != nil {
 		return err
+	}
+
+	excludes := append([]string(nil), config.DefaultExcludes...)
+	excludes = append(excludes, extraExcludes...)
+
+	// Single-watchdog coordination: if a live watchdog already owns this session,
+	// route cleanly to it (seamless warm reuse when idle, or --replace / --enqueue)
+	// rather than spawning a second competing watchdog!
+	if pid, alive := store.IsWatchdogAlive(); alive {
+		st, _ := store.LoadState()
+		if st == nil || st.ControlVersion < config.ControlProtocolVersion {
+			return fmt.Errorf(
+				"session %q already has an active watchdog (pid %d) started by an older colab-runner version; wait for it to finish or run 'colab-runner stop -s %s'",
+				*session, pid, *session,
+			)
+		}
+		if st.GPUName != "" || st.VRAMGB > 0 {
+			if err := watchdog.CheckGPURequirements(st.GPUName, st.VRAMGB, *gpu, *minVRAM); err != nil {
+				return fmt.Errorf("%w; refusing to tear down active VM while watchdog (pid %d) is running (stop it first with 'colab-runner stop -s %s')", err, pid, *session)
+			}
+		}
+
+		isIdle := st.VMState == "idle"
+		if !isIdle && !*replaceFlag && !*enqueueFlag {
+			cur := st.RunID
+			if st.CurrentJob != nil {
+				cur = st.CurrentJob.ID
+			}
+			return fmt.Errorf(
+				"session %q already has an active watchdog (pid %d, state=%s, job=%s). Use 'colab-runner replace -s %s ...' (or 'start --replace') to swap jobs on the same VM, 'colab-runner queue add -s %s ...' (or 'start --enqueue') to run next, or 'colab-runner stop -s %s' for full teardown",
+				*session, pid, st.VMState, cur, *session, *session, *session,
+			)
+		}
+
+		jobID := "j-" + config.NewRunID()[:8]
+		archivePath, resolvedLocal, resolvedRepo, resolvedRef, gitCommit, err := stageCodeArchiveForJob(store, jobID, *localDir, *gitRepo, *gitRef, excludes)
+		if err != nil {
+			return err
+		}
+		job := &config.JobSpec{
+			ID:          jobID,
+			Name:        *jobName,
+			Cmd:         *cmdStr,
+			Setup:       *setup,
+			RerunSetup:  *rerunSetup,
+			LocalDir:    resolvedLocal,
+			GitRepo:     resolvedRepo,
+			GitRef:      resolvedRef,
+			GitCommit:   gitCommit,
+			ArchivePath: archivePath,
+			MinVRAMGB:   *minVRAM,
+			GPU:         *gpu,
+			CreatedAt:   time.Now().UTC().Format(time.RFC3339),
+		}
+		if flagWasSet(fs, "retry-nonzero") {
+			v := *retryNonZero
+			job.RetryNonZero = &v
+		}
+		if flagWasSet(fs, "continue-on-error") {
+			v := *continueOnError
+			job.ContinueOnError = &v
+		}
+		if idleExplicit || idleRaw != "" {
+			v := idleSec
+			job.IdleTimeoutSec = &v
+			job.AllowLongIdle = *allowLongIdle
+		}
+
+		if *enqueueFlag {
+			q, err := store.EnqueueJob(*job)
+			if err != nil {
+				if archivePath != "" {
+					_ = os.Remove(archivePath)
+				}
+				return err
+			}
+			_, _ = sendControlAndWait(store, &config.ControlCommand{Action: config.ActionWake}, 15*time.Second)
+			fmt.Printf("Enqueued job %s onto live session %q (position %d, watchdog pid %d)\n", job.ID, *session, len(q.Jobs), pid)
+			if q.Paused {
+				fmt.Printf("Note: queue is currently paused (%s). Run 'colab-runner queue resume -s %s' when ready.\n", q.PauseReason, *session)
+			}
+			return nil
+		}
+
+		action := config.ActionSubmit
+		if *replaceFlag {
+			action = config.ActionReplace
+		}
+		ack, err := sendControlAndWait(store, &config.ControlCommand{
+			Action: action,
+			Job:    job,
+		}, 180*time.Second)
+		if err != nil {
+			if archivePath != "" {
+				_ = os.Remove(archivePath)
+			}
+			return err
+		}
+		fmt.Printf("Reused live VM for session %q (watchdog pid %d): %s\n", *session, pid, ack.Message)
+		fmt.Printf("Check status: colab-runner status -s %s\n", *session)
+		if !*detach && ack.RunID != "" {
+			rc, err := waitForJobCompletion(store, ack.RunID)
+			if err != nil {
+				return err
+			}
+			if rc != 0 {
+				return &exitCodeError{code: rc}
+			}
+		}
+		return nil
 	}
 
 	if *detach {
@@ -217,44 +514,54 @@ func cmdStart(args []string) error {
 		}
 		_ = logFile.Close()
 		fmt.Printf("Detached watchdog started (pid %d) for session %q\n", child.Process.Pid, *session)
+		if idleSec > 0 {
+			fmt.Printf("Warm idle hold: %s after completion\n", config.FormatDurationSec(idleSec))
+			if idleSec > config.MaxSafeIdleTimeoutSec {
+				fmt.Printf("WARN: long idle timeout (%s) enabled via --allow-long-idle; run 'colab-runner stop -s %s' when done.\n", config.FormatDurationSec(idleSec), *session)
+			}
+		}
 		fmt.Printf("Watchdog log: %s\n", store.LogPath)
 		fmt.Printf("Check status: colab-runner status -s %s\n", *session)
 		return nil
 	}
 
-	excludes := append([]string(nil), config.DefaultExcludes...)
-	excludes = append(excludes, extraExcludes...)
-
 	cfg := &config.RunConfig{
-		Session:           *session,
-		Cmd:               *cmdStr,
-		Remote:            *remote,
-		Workdir:           *workdir,
-		Setup:             *setup,
-		LocalDir:          *localDir,
-		GitRepo:           *gitRepo,
-		GitRef:            *gitRef,
-		GPU:               *gpu,
-		TPU:               *tpu,
-		HighMem:           *highMem,
-		MinVRAMGB:         *minVRAM,
-		AcquireRetries:    *acquireRetries,
-		AcquireInterval:   *acquireInterval,
-		HeartbeatInterval: *heartbeatSec,
-		SyncInterval:      *syncSec,
-		PollInterval:      *pollSec,
-		FailureThreshold:  *failThresh,
-		MaxRestarts:       *maxRestarts,
-		RetryNonZero:      *retryNonZero,
-		KeepOnExit:        *keep,
-		NoDriveSync:       *noDrive,
-		SSHKey:            *sshKey,
-		RcloneConfig:      *rcloneConf,
-		Excludes:          excludes,
-		MacOSNotify:       !*noMacOSNotify,
-		SlackWebhook:      *slackWebhook,
-		Webhook:           *webhook,
-		RunID:             *runID,
+		Session:             *session,
+		Cmd:                 *cmdStr,
+		JobName:             *jobName,
+		Remote:              *remote,
+		Workdir:             *workdir,
+		Setup:               *setup,
+		RerunSetup:          *rerunSetup,
+		LocalDir:            *localDir,
+		GitRepo:             *gitRepo,
+		GitRef:              *gitRef,
+		GPU:                 *gpu,
+		TPU:                 *tpu,
+		HighMem:             *highMem,
+		MinVRAMGB:           *minVRAM,
+		Reprovision:         *reprovision,
+		AcquireRetries:      *acquireRetries,
+		AcquireInterval:     *acquireInterval,
+		BootstrapTimeoutSec: *bootstrapTimeout,
+		HeartbeatInterval:   *heartbeatSec,
+		SyncInterval:        *syncSec,
+		PollInterval:        *pollSec,
+		FailureThreshold:    *failThresh,
+		MaxRestarts:         *maxRestarts,
+		RetryNonZero:        *retryNonZero,
+		ContinueOnError:     *continueOnError,
+		KeepOnExit:          *keep,
+		IdleTimeoutSec:      idleSec,
+		AllowLongIdle:       *allowLongIdle,
+		NoDriveSync:         *noDrive,
+		SSHKey:              *sshKey,
+		RcloneConfig:        *rcloneConf,
+		Excludes:            excludes,
+		MacOSNotify:         !*noMacOSNotify,
+		SlackWebhook:        *slackWebhook,
+		Webhook:             *webhook,
+		RunID:               *runID,
 	}
 	cfg.Normalize()
 
@@ -273,9 +580,15 @@ func cmdStart(args []string) error {
 		}
 	}
 
+	if idleSec > config.MaxSafeIdleTimeoutSec {
+		_, _ = fmt.Fprintf(out, "[%s] [%s] WARN: long --idle-timeout %s enabled via --allow-long-idle; remember to stop when done\n",
+			time.Now().Format("2006-01-02 15:04:05"), cfg.Session, config.FormatDurationSec(idleSec))
+	}
+
 	notifier := notify.New(cfg.Session, cfg.MacOSNotify, cfg.SlackWebhook, cfg.Webhook)
 	client := colab.NewExecClient()
 	wd := watchdog.New(cfg, store, client, notifier, out)
+	wd.ReplaceExistingOnAttach = *replaceFlag
 
 	// On macOS, spawn `caffeinate -i -w <our_pid>` so idle system sleep doesn't pause heartbeats overnight.
 	// It exits automatically when colab-runner exits; the display can still sleep normally.
@@ -305,6 +618,531 @@ func cmdStart(args []string) error {
 	if rc != 0 {
 		return &exitCodeError{code: rc}
 	}
+	return nil
+}
+
+func cmdReplace(args []string) error {
+	fs := flag.NewFlagSet("replace", flag.ExitOnError)
+	session := fs.String("session", "", "Colab session name (required)")
+	fs.StringVar(session, "s", "", "Colab session name (shorthand)")
+	cmdStr := fs.String("cmd", "", "New shell command to execute on the same VM (required)")
+	jobName := fs.String("name", "", "Optional label for the new job")
+	localDir := fs.String("local-dir", "", "Pack a local directory and upload fresh code onto the warm VM")
+	gitRepo := fs.String("git-repo", "", "Export a local git repo via `git archive` and upload fresh code")
+	gitRef := fs.String("git-ref", "", "Git ref for --git-repo (default HEAD)")
+	setup := fs.String("setup", "", "Override setup command (omitted: inherits session setup & skips if unchanged on warm VM)")
+	noSetup := fs.Bool("no-setup", false, "Do not run any setup command for this job")
+	rerunSetup := fs.Bool("rerun-setup", false, "Force re-running setup even if unchanged on the warm VM")
+	gpu := fs.String("gpu", "", "Optional GPU requirement check against the live VM (fails fast on mismatch)")
+	minVRAM := fs.Float64("min-vram-gb", 0, "Optional minimum VRAM check against the live VM (fails fast on mismatch)")
+	idleTimeoutStr := fs.String("idle-timeout", "", "Optional override for post-job idle timeout (e.g. 30m, 0)")
+	allowLongIdle := fs.Bool("allow-long-idle", false, "Allow --idle-timeout > 60m")
+	retryNonZero := fs.Bool("retry-nonzero", false, "Override retry-nonzero for this job")
+	continueOnError := fs.Bool("continue-on-error", false, "Override continue-on-error for this job")
+	noSync := fs.Bool("no-sync", false, "Skip Drive sync after stopping the previous job before switching")
+	clearQueue := fs.Bool("clear-queue", false, "Also clear any pending queued jobs")
+	var extraExcludes stringSliceFlag
+	fs.Var(&extraExcludes, "exclude", "Additional archive exclude pattern (repeatable)")
+
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if *session == "" {
+		return fmt.Errorf("--session / -s is required")
+	}
+	if *cmdStr == "" {
+		return fmt.Errorf("--cmd is required")
+	}
+
+	var idlePtr *int
+	if flagWasSet(fs, "idle-timeout") {
+		sec, err := config.ParseIdleTimeout(*idleTimeoutStr, *allowLongIdle)
+		if err != nil {
+			return err
+		}
+		idlePtr = &sec
+	}
+
+	store, err := config.NewSessionStore(*session, "")
+	if err != nil {
+		return err
+	}
+	pid, st, err := ensureLiveControlWatchdog(store)
+	if err != nil {
+		return err
+	}
+	if st.GPUName != "" || st.VRAMGB > 0 {
+		if err := watchdog.CheckGPURequirements(st.GPUName, st.VRAMGB, *gpu, *minVRAM); err != nil {
+			return err
+		}
+	}
+
+	excludes := append([]string(nil), config.DefaultExcludes...)
+	if cfg, err := store.LoadConfig(); err == nil && len(cfg.Excludes) > 0 {
+		excludes = append([]string(nil), cfg.Excludes...)
+	}
+	excludes = append(excludes, extraExcludes...)
+
+	jobID := "j-" + config.NewRunID()[:8]
+	archivePath, resolvedLocal, resolvedRepo, resolvedRef, gitCommit, err := stageCodeArchiveForJob(store, jobID, *localDir, *gitRepo, *gitRef, excludes)
+	if err != nil {
+		return err
+	}
+
+	job := &config.JobSpec{
+		ID:             jobID,
+		Name:           *jobName,
+		Cmd:            *cmdStr,
+		Setup:          *setup,
+		NoSetup:        *noSetup,
+		RerunSetup:     *rerunSetup,
+		LocalDir:       resolvedLocal,
+		GitRepo:        resolvedRepo,
+		GitRef:         resolvedRef,
+		GitCommit:      gitCommit,
+		ArchivePath:    archivePath,
+		MinVRAMGB:      *minVRAM,
+		GPU:            *gpu,
+		IdleTimeoutSec: idlePtr,
+		AllowLongIdle:  *allowLongIdle,
+		CreatedAt:      time.Now().UTC().Format(time.RFC3339),
+	}
+	if flagWasSet(fs, "retry-nonzero") {
+		v := *retryNonZero
+		job.RetryNonZero = &v
+	}
+	if flagWasSet(fs, "continue-on-error") {
+		v := *continueOnError
+		job.ContinueOnError = &v
+	}
+
+	ack, err := sendControlAndWait(store, &config.ControlCommand{
+		Action:     config.ActionReplace,
+		Job:        job,
+		NoSync:     *noSync,
+		ClearQueue: *clearQueue,
+	}, 180*time.Second)
+	if err != nil {
+		if archivePath != "" {
+			_ = os.Remove(archivePath)
+		}
+		return err
+	}
+	fmt.Printf("Replaced job on session %q (watchdog pid %d): %s\n", *session, pid, ack.Message)
+	if q, err := store.LoadQueue(); err == nil && len(q.Jobs) > 0 {
+		fmt.Printf("Pending queue: %d job(s) (paused=%v)\n", len(q.Jobs), q.Paused)
+	}
+	return nil
+}
+
+func cmdCancel(args []string) error {
+	fs := flag.NewFlagSet("cancel", flag.ExitOnError)
+	session := fs.String("session", "", "Colab session name (required)")
+	fs.StringVar(session, "s", "", "Colab session name (shorthand)")
+	noSync := fs.Bool("no-sync", false, "Skip Drive sync after stopping the active job")
+	idleTimeoutStr := fs.String("idle-timeout", "", "Idle hold duration after cancelling (default: session idle-timeout or 15m)")
+	allowLongIdle := fs.Bool("allow-long-idle", false, "Allow --idle-timeout > 60m")
+	clearQueue := fs.Bool("clear-queue", false, "Also clear pending queued jobs")
+	advanceNext := fs.Bool("next", false, "Immediately start the next queued job instead of pausing in idle")
+
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if *session == "" {
+		return fmt.Errorf("--session / -s is required")
+	}
+
+	var idlePtr *int
+	if flagWasSet(fs, "idle-timeout") {
+		sec, err := config.ParseIdleTimeout(*idleTimeoutStr, *allowLongIdle)
+		if err != nil {
+			return err
+		}
+		idlePtr = &sec
+	}
+
+	store, err := config.NewSessionStore(*session, "")
+	if err != nil {
+		return err
+	}
+
+	ack, err := sendControlAndWait(store, &config.ControlCommand{
+		Action:         config.ActionCancel,
+		NoSync:         *noSync,
+		ClearQueue:     *clearQueue,
+		AdvanceNext:    *advanceNext,
+		IdleTimeoutSec: idlePtr,
+		AllowLongIdle:  *allowLongIdle,
+	}, 120*time.Second)
+	if err != nil {
+		return err
+	}
+	fmt.Printf("Session %q: %s\n", *session, ack.Message)
+	fmt.Printf("VM remains alive. Run 'colab-runner replace -s %s --cmd ...' to start new work, or 'colab-runner stop -s %s' to terminate VM.\n", *session, *session)
+	return nil
+}
+
+func cmdHold(args []string) error {
+	fs := flag.NewFlagSet("hold", flag.ExitOnError)
+	session := fs.String("session", "", "Colab session name (required)")
+	fs.StringVar(session, "s", "", "Colab session name (shorthand)")
+	idleTimeoutStr := fs.String("idle-timeout", "", "Warm-idle hold duration (e.g. 20m, 30m, 0)")
+	allowLongIdle := fs.Bool("allow-long-idle", false, "Allow --idle-timeout > 60m")
+	release := fs.Bool("release", false, "Release idle hold immediately (sets idle timeout to 0; stops VM now if idle)")
+
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if *session == "" {
+		return fmt.Errorf("--session / -s is required")
+	}
+	if !*release && !flagWasSet(fs, "idle-timeout") {
+		return fmt.Errorf("pass --idle-timeout <duration> (e.g. 30m) or --release")
+	}
+
+	ttlSec := 0
+	if !*release {
+		var err error
+		ttlSec, err = config.ParseIdleTimeout(*idleTimeoutStr, *allowLongIdle)
+		if err != nil {
+			return err
+		}
+	}
+
+	store, err := config.NewSessionStore(*session, "")
+	if err != nil {
+		return err
+	}
+
+	ack, err := sendControlAndWait(store, &config.ControlCommand{
+		Action:         config.ActionHold,
+		IdleTimeoutSec: &ttlSec,
+		AllowLongIdle:  *allowLongIdle,
+	}, 30*time.Second)
+	if err != nil {
+		return err
+	}
+	fmt.Printf("Session %q: %s\n", *session, ack.Message)
+	return nil
+}
+
+func cmdQueue(args []string) error {
+	if len(args) < 1 {
+		printQueueUsage()
+		os.Exit(2)
+	}
+	sub := args[0]
+	rest := args[1:]
+	switch sub {
+	case "add":
+		return cmdQueueAdd(rest)
+	case "ls", "list":
+		return cmdQueueList(rest)
+	case "rm", "remove", "del":
+		return cmdQueueRemove(rest)
+	case "clear":
+		return cmdQueueClear(rest)
+	case "resume":
+		return cmdQueueResume(rest)
+	case "help", "-h", "--help":
+		printQueueUsage()
+		return nil
+	default:
+		fmt.Fprintf(os.Stderr, "unknown queue subcommand: %s\n\n", sub)
+		printQueueUsage()
+		os.Exit(2)
+		return nil
+	}
+}
+
+func printQueueUsage() {
+	fmt.Print(`Manage sequential follow-up jobs on an acquired Colab VM.
+
+Usage:
+  colab-runner queue <add|ls|rm|clear|resume> [flags]
+
+Subcommands:
+  add      Append a follow-up job (freezes any --local-dir/--git-repo snapshot immediately)
+  ls       List current job, queue pause state, and pending queued jobs
+  rm       Remove a pending job by ID
+  clear    Remove all pending jobs from the queue
+  resume   Unpause a fail-stopped queue and run the next job
+`)
+}
+
+func cmdQueueAdd(args []string) error {
+	fs := flag.NewFlagSet("queue add", flag.ExitOnError)
+	session := fs.String("session", "", "Colab session name (required)")
+	fs.StringVar(session, "s", "", "Colab session name (shorthand)")
+	cmdStr := fs.String("cmd", "", "Shell command to run next on the same VM (required)")
+	jobName := fs.String("name", "", "Optional label for the queued job")
+	localDir := fs.String("local-dir", "", "Pack a local directory snapshot now to unpack before this job runs")
+	gitRepo := fs.String("git-repo", "", "Export a local git repo snapshot now to unpack before this job runs")
+	gitRef := fs.String("git-ref", "", "Git ref for --git-repo (default HEAD)")
+	setup := fs.String("setup", "", "Override setup command for this job")
+	noSetup := fs.Bool("no-setup", false, "Do not run any setup command for this job")
+	rerunSetup := fs.Bool("rerun-setup", false, "Force re-running setup even if unchanged on the warm VM")
+	gpu := fs.String("gpu", "", "Optional GPU requirement check")
+	minVRAM := fs.Float64("min-vram-gb", 0, "Optional minimum VRAM requirement check")
+	idleTimeoutStr := fs.String("idle-timeout", "", "Optional override for idle timeout after this job finishes")
+	allowLongIdle := fs.Bool("allow-long-idle", false, "Allow --idle-timeout > 60m")
+	retryNonZero := fs.Bool("retry-nonzero", false, "Retry this job if it exits non-zero")
+	continueOnError := fs.Bool("continue-on-error", false, "Advance to next queued job even if this job exits non-zero")
+	resumeFlag := fs.Bool("resume", false, "Unpause the queue if it was paused after an earlier failure")
+	var extraExcludes stringSliceFlag
+	fs.Var(&extraExcludes, "exclude", "Additional archive exclude pattern (repeatable)")
+
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if *session == "" {
+		return fmt.Errorf("--session / -s is required")
+	}
+	if *cmdStr == "" {
+		return fmt.Errorf("--cmd is required")
+	}
+
+	var idlePtr *int
+	if flagWasSet(fs, "idle-timeout") {
+		sec, err := config.ParseIdleTimeout(*idleTimeoutStr, *allowLongIdle)
+		if err != nil {
+			return err
+		}
+		idlePtr = &sec
+	}
+
+	store, err := config.NewSessionStore(*session, "")
+	if err != nil {
+		return err
+	}
+
+	pid, alive := store.IsWatchdogAlive()
+	st, _ := store.LoadState()
+	if alive && (st == nil || st.ControlVersion < config.ControlProtocolVersion) {
+		return fmt.Errorf(
+			"live watchdog (pid %d) for session %q was started with an older colab-runner version without queue support; wait for its current job to finish first",
+			pid, *session,
+		)
+	}
+	if alive && st != nil && (st.GPUName != "" || st.VRAMGB > 0) {
+		if err := watchdog.CheckGPURequirements(st.GPUName, st.VRAMGB, *gpu, *minVRAM); err != nil {
+			return err
+		}
+	}
+
+	excludes := append([]string(nil), config.DefaultExcludes...)
+	if cfg, err := store.LoadConfig(); err == nil && len(cfg.Excludes) > 0 {
+		excludes = append([]string(nil), cfg.Excludes...)
+	}
+	excludes = append(excludes, extraExcludes...)
+
+	jobID := "q-" + config.NewRunID()[:8]
+	archivePath, resolvedLocal, resolvedRepo, resolvedRef, gitCommit, err := stageCodeArchiveForJob(store, jobID, *localDir, *gitRepo, *gitRef, excludes)
+	if err != nil {
+		return err
+	}
+
+	job := config.JobSpec{
+		ID:             jobID,
+		Name:           *jobName,
+		Cmd:            *cmdStr,
+		Setup:          *setup,
+		NoSetup:        *noSetup,
+		RerunSetup:     *rerunSetup,
+		LocalDir:       resolvedLocal,
+		GitRepo:        resolvedRepo,
+		GitRef:         resolvedRef,
+		GitCommit:      gitCommit,
+		ArchivePath:    archivePath,
+		MinVRAMGB:      *minVRAM,
+		GPU:            *gpu,
+		IdleTimeoutSec: idlePtr,
+		AllowLongIdle:  *allowLongIdle,
+		CreatedAt:      time.Now().UTC().Format(time.RFC3339),
+	}
+	if flagWasSet(fs, "retry-nonzero") {
+		v := *retryNonZero
+		job.RetryNonZero = &v
+	}
+	if flagWasSet(fs, "continue-on-error") {
+		v := *continueOnError
+		job.ContinueOnError = &v
+	}
+
+	q, err := store.EnqueueJob(job)
+	if err != nil {
+		if archivePath != "" {
+			_ = os.Remove(archivePath)
+		}
+		return err
+	}
+	if *resumeFlag && q.Paused {
+		q, _ = store.SetQueuePaused(false, "")
+	}
+
+	fmt.Printf("Queued job %s for session %q (position %d)\n", job.ID, *session, len(q.Jobs))
+	if archivePath != "" {
+		fmt.Printf("Code snapshot staged: %s\n", archivePath)
+	}
+	if alive {
+		ack, err := sendControlAndWait(store, &config.ControlCommand{Action: config.ActionWake}, 30*time.Second)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "warning: job queued, but watchdog wake returned: %v\n", err)
+		} else if ack != nil && ack.Message != "" {
+			fmt.Printf("Watchdog (pid %d): %s\n", pid, ack.Message)
+		}
+		if q.Paused {
+			fmt.Printf("Note: queue is paused (%s). Run 'colab-runner queue resume -s %s' to unpause.\n", q.PauseReason, *session)
+		}
+	} else {
+		fmt.Printf("Note: no live watchdog is currently running for %q; queued jobs will run when you start this session.\n", *session)
+	}
+	return nil
+}
+
+func cmdQueueList(args []string) error {
+	fs := flag.NewFlagSet("queue ls", flag.ExitOnError)
+	session := fs.String("session", "", "Colab session name (required)")
+	fs.StringVar(session, "s", "", "Colab session name (shorthand)")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if *session == "" {
+		return fmt.Errorf("--session / -s is required")
+	}
+
+	store, err := config.NewSessionStore(*session, "")
+	if err != nil {
+		return err
+	}
+	st, _ := store.LoadState()
+	q, err := store.LoadQueue()
+	if err != nil {
+		return err
+	}
+
+	fmt.Printf("=== Queue [%s] ===\n", *session)
+	if st != nil && st.CurrentJob != nil {
+		fmt.Printf("Running : %s (run_id=%s, log=%s) %s\n", formatJobHeader(st.CurrentJob), st.CurrentJob.RunID, st.CurrentJob.LogFile, st.CurrentJob.Cmd)
+	} else if st != nil && st.VMState == "idle" {
+		fmt.Printf("VM State: idle (expires=%s)\n", st.IdleExpiresAt)
+	}
+	if q.Paused {
+		fmt.Printf("Status  : PAUSED (%s)\n", q.PauseReason)
+	} else {
+		fmt.Printf("Status  : active\n")
+	}
+	if len(q.Jobs) == 0 {
+		fmt.Println("Pending : (empty)")
+		return nil
+	}
+	fmt.Printf("Pending : %d job(s)\n", len(q.Jobs))
+	for i, j := range q.Jobs {
+		label := j.ID
+		if j.Name != "" {
+			label = fmt.Sprintf("%s (%s)", j.ID, j.Name)
+		}
+		codeTag := "keep-code"
+		if j.ArchivePath != "" {
+			if j.GitCommit != "" {
+				codeTag = "git:" + j.GitCommit[:minIntLocal(8, len(j.GitCommit))]
+			} else {
+				codeTag = "snapshot"
+			}
+		}
+		fmt.Printf("  %d. %s [%s] %s\n", i+1, label, codeTag, j.Cmd)
+	}
+	return nil
+}
+
+func cmdQueueRemove(args []string) error {
+	fs := flag.NewFlagSet("queue rm", flag.ExitOnError)
+	session := fs.String("session", "", "Colab session name (required)")
+	fs.StringVar(session, "s", "", "Colab session name (shorthand)")
+	jobIDFlag := fs.String("id", "", "Queued job ID to remove")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if *session == "" {
+		return fmt.Errorf("--session / -s is required")
+	}
+	jobID := *jobIDFlag
+	if jobID == "" && fs.NArg() > 0 {
+		jobID = fs.Arg(0)
+	}
+	if jobID == "" {
+		return fmt.Errorf("job ID is required (pass --id <id> or positional <id>)")
+	}
+
+	store, err := config.NewSessionStore(*session, "")
+	if err != nil {
+		return err
+	}
+	removed, q, err := store.RemoveQueuedJob(jobID)
+	if err != nil {
+		return err
+	}
+	if pid, alive := store.IsWatchdogAlive(); alive {
+		_ = config.WakeProcess(pid)
+	}
+	fmt.Printf("Removed queued job %s (%d remaining).\n", removed.ID, len(q.Jobs))
+	return nil
+}
+
+func cmdQueueClear(args []string) error {
+	fs := flag.NewFlagSet("queue clear", flag.ExitOnError)
+	session := fs.String("session", "", "Colab session name (required)")
+	fs.StringVar(session, "s", "", "Colab session name (shorthand)")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if *session == "" {
+		return fmt.Errorf("--session / -s is required")
+	}
+
+	store, err := config.NewSessionStore(*session, "")
+	if err != nil {
+		return err
+	}
+	n, err := store.ClearQueue()
+	if err != nil {
+		return err
+	}
+	if pid, alive := store.IsWatchdogAlive(); alive {
+		_ = config.WakeProcess(pid)
+	}
+	fmt.Printf("Cleared %d pending queued job(s) for session %q.\n", n, *session)
+	return nil
+}
+
+func cmdQueueResume(args []string) error {
+	fs := flag.NewFlagSet("queue resume", flag.ExitOnError)
+	session := fs.String("session", "", "Colab session name (required)")
+	fs.StringVar(session, "s", "", "Colab session name (shorthand)")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if *session == "" {
+		return fmt.Errorf("--session / -s is required")
+	}
+
+	store, err := config.NewSessionStore(*session, "")
+	if err != nil {
+		return err
+	}
+	if _, alive := store.IsWatchdogAlive(); alive {
+		ack, err := sendControlAndWait(store, &config.ControlCommand{Action: config.ActionResumeQueue}, 60*time.Second)
+		if err != nil {
+			return err
+		}
+		fmt.Printf("Session %q: %s\n", *session, ack.Message)
+		return nil
+	}
+	q, err := store.SetQueuePaused(false, "")
+	if err != nil {
+		return err
+	}
+	fmt.Printf("Queue unpaused for session %q (%d job(s) pending; no live watchdog currently running).\n", *session, len(q.Jobs))
 	return nil
 }
 
@@ -375,12 +1213,64 @@ func cmdStatus(args []string) error {
 	}
 	cfg, _ := store.LoadConfig()
 	st, _ := store.LoadState()
+	q, _ := store.LoadQueue()
 	pid, alive := store.IsWatchdogAlive()
 
 	fmt.Printf("=== Local Watchdog [%s] ===\n", *session)
 	fmt.Printf("Watchdog PID : %d (alive=%v)\n", pid, alive)
 	if st != nil {
-		fmt.Printf("Status       : %s (restarts=%d, run_id=%s)\n", st.Status, st.Restarts, st.RunID)
+		vmState := st.VMState
+		if vmState == "" {
+			vmState = st.Status
+		}
+		fmt.Printf("VM State     : %s | status=%s (restarts=%d, run_id=%s)\n", vmState, st.Status, st.Restarts, st.RunID)
+		if st.GPUName != "" || st.VRAMGB > 0 {
+			fmt.Printf("GPU / VRAM   : %s (%.1f GiB)\n", st.GPUName, st.VRAMGB)
+		}
+		if st.CURate != "" {
+			fmt.Printf("CU Rate      : %s\n", st.CURate)
+		}
+		if st.CurrentJob != nil {
+			fmt.Printf("Current Job  : %s (log=%s) %s\n", formatJobHeader(st.CurrentJob), st.CurrentJob.LogFile, truncateLocal(st.CurrentJob.Cmd, 90))
+		} else if st.LastJob != nil {
+			rcStr := "-"
+			if st.LastJob.ExitCode != nil {
+				rcStr = fmt.Sprintf("%d", *st.LastJob.ExitCode)
+			}
+			fmt.Printf("Last Job     : %s (status=%s, exit=%s, log=%s)\n", formatJobHeader(st.LastJob), st.LastJob.Status, rcStr, st.LastJob.LogFile)
+		}
+		if st.IdleTimeoutSec > 0 || st.IdleExpiresAt != "" {
+			if st.VMState == "idle" && st.IdleExpiresAt != "" {
+				remStr := ""
+				if exp, err := time.Parse(time.RFC3339, st.IdleExpiresAt); err == nil {
+					rem := time.Until(exp).Round(time.Second)
+					if rem < 0 {
+						rem = 0
+					}
+					remStr = fmt.Sprintf(", remaining=%s", rem)
+				}
+				fmt.Printf("Idle Hold    : %s (expires=%s%s)\n", config.FormatDurationSec(st.IdleTimeoutSec), st.IdleExpiresAt, remStr)
+			} else {
+				fmt.Printf("Idle Hold    : %s after job exits\n", config.FormatDurationSec(st.IdleTimeoutSec))
+			}
+		}
+		qLen := st.QueueLen
+		qPaused := st.QueuePaused
+		qReason := st.QueuePauseReason
+		if q != nil {
+			qLen = len(q.Jobs)
+			qPaused = q.Paused
+			qReason = q.PauseReason
+		}
+		if qLen > 0 || qPaused {
+			extra := ""
+			if qPaused {
+				extra = fmt.Sprintf(" [PAUSED: %s]", qReason)
+			} else if q != nil && len(q.Jobs) > 0 {
+				extra = fmt.Sprintf(" (next: %s)", truncateLocal(q.Jobs[0].Cmd, 60))
+			}
+			fmt.Printf("Queue        : %d pending%s\n", qLen, extra)
+		}
 		fmt.Printf("Heartbeat    : %s\n", st.LastHeartbeatAt)
 		fmt.Printf("Last Sync    : %s\n", st.LastSyncAt)
 		if st.LastError != "" {
@@ -409,7 +1299,11 @@ func cmdStatus(args []string) error {
 		pRes := client.ExecPython(ctx, *session, colab.BuildProbePython(workdir, 10), 30)
 		if probe, err := colab.ParseProbeOutput(pRes.Stdout); err == nil {
 			fmt.Println("\n=== Remote Runtime ===")
-			fmt.Printf("tmux job=%v | tmux sync=%v | restored=%v | last_sync=%s\n", probe.JobAlive, probe.SyncAlive, probe.Restored, probe.LastSync)
+			logSuffix := ""
+			if probe.LogFile != "" {
+				logSuffix = " | log=" + probe.LogFile
+			}
+			fmt.Printf("tmux job=%v | tmux sync=%v | restored=%v | last_sync=%s%s\n", probe.JobAlive, probe.SyncAlive, probe.Restored, probe.LastSync, logSuffix)
 			if probe.LogTail != "" {
 				fmt.Println("\n--- Recent Job Output ---")
 				fmt.Println(probe.LogTail)
@@ -426,6 +1320,8 @@ func cmdLogs(args []string) error {
 	lines := fs.Int("lines", 50, "Number of lines to display")
 	fs.IntVar(lines, "n", 50, "Number of lines (shorthand)")
 	wdLog := fs.Bool("watchdog", false, "Show local watchdog log instead of remote job log")
+	jobLog := fs.String("job", "", "Read a specific per-job log (e.g. job-001.log or 001)")
+	listJobs := fs.Bool("list-jobs", false, "List job history and available per-job log files")
 	follow := fs.Bool("follow", false, "Poll and stream new lines")
 	fs.BoolVar(follow, "f", false, "Follow logs (shorthand)")
 	if err := fs.Parse(args); err != nil {
@@ -438,6 +1334,44 @@ func cmdLogs(args []string) error {
 	store, err := config.NewSessionStore(*session, "")
 	if err != nil {
 		return err
+	}
+
+	if *listJobs {
+		st, _ := store.LoadState()
+		if st != nil {
+			fmt.Printf("=== Local Job History [%s] ===\n", *session)
+			if st.CurrentJob != nil {
+				fmt.Printf("  [ACTIVE] %s  log=%-14s  run=%s  %s\n", formatJobHeader(st.CurrentJob), st.CurrentJob.LogFile, st.CurrentJob.RunID, truncateLocal(st.CurrentJob.Cmd, 70))
+			}
+			for _, rec := range st.JobHistory {
+				rcStr := "-"
+				if rec.ExitCode != nil {
+					rcStr = fmt.Sprintf("%d", *rec.ExitCode)
+				}
+				fmt.Printf("  [%-9s exit=%-3s] %s  log=%-14s  %s\n", rec.Status, rcStr, formatJobHeader(&rec), rec.LogFile, truncateLocal(rec.Cmd, 65))
+			}
+		}
+		cfg, _ := store.LoadConfig()
+		workdir := config.DefaultWorkdir
+		if cfg != nil && cfg.Workdir != "" {
+			workdir = cfg.Workdir
+		}
+		client := colab.NewExecClient()
+		ctx := context.Background()
+		if exists, _ := client.SessionExists(ctx, *session); exists {
+			res := client.ExecPython(ctx, *session, colab.BuildListLogsPython(workdir), 30)
+			if list, err := colab.ParseRemoteLogList(res.Stdout); err == nil {
+				fmt.Printf("\n=== Remote Log Files (current=%s) ===\n", list.Current)
+				for _, entry := range list.Logs {
+					mark := " "
+					if entry.Name == list.Current {
+						mark = "*"
+					}
+					fmt.Printf(" %s %-24s (%d bytes)\n", mark, entry.Name, entry.Size)
+				}
+			}
+		}
+		return nil
 	}
 
 	if *wdLog {
@@ -470,7 +1404,7 @@ func cmdLogs(args []string) error {
 
 	lastPrinted := ""
 	for {
-		pRes := client.ExecPython(ctx, *session, colab.BuildProbePython(workdir, *lines), 30)
+		pRes := client.ExecPython(ctx, *session, colab.BuildProbePythonForLog(workdir, *lines, *jobLog), 30)
 		probe, err := colab.ParseProbeOutput(pRes.Stdout)
 		if err != nil {
 			return fmt.Errorf("fetch remote logs: %w (%s)", err, strings.TrimSpace(pRes.Stderr))
@@ -547,7 +1481,7 @@ func cmdSync(args []string) error {
 		return fmt.Errorf("--session / -s is required")
 	}
 	client := colab.NewExecClient()
-	res := client.ExecPython(context.Background(), *session, colab.BuildManualSyncPython(), 0)
+	res := client.ExecPython(context.Background(), *session, colab.BuildManualSyncPython(), 300)
 	if res.Stdout != "" {
 		fmt.Print(res.Stdout)
 	}
@@ -665,4 +1599,28 @@ func cmdNotifyTest(args []string) error {
 	}
 	fmt.Println("Test notification sent successfully.")
 	return nil
+}
+
+func formatJobHeader(rec *config.JobRecord) string {
+	if rec == nil {
+		return "-"
+	}
+	if rec.Name != "" {
+		return fmt.Sprintf("#%d %s (%s)", rec.Seq, rec.Name, rec.ID)
+	}
+	return fmt.Sprintf("#%d %s", rec.Seq, rec.ID)
+}
+
+func truncateLocal(s string, max int) string {
+	if len(s) <= max {
+		return s
+	}
+	return s[:max-3] + "..."
+}
+
+func minIntLocal(a, b int) int {
+	if a < b {
+		return a
+	}
+	return b
 }

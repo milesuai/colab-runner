@@ -86,16 +86,44 @@ colab-runner start -s <session> --gpu T4,L4 --detach \
   --cmd "python3 -u train.py"
 ```
 
+### Reusing Scarce GPUs (G4 / H100 / A100) Without Releasing the VM
+Keep the VM warm with active kernel heartbeats between interactive iterations (`--idle-timeout` defaults to `0` for billing safety; values `> 60m` require `--allow-long-idle`):
+```bash
+# Start with a 30m heartbeat-protected idle window (or export COLAB_IDLE_TIMEOUT=30m)
+colab-runner start -s <session> --gpu G4 --min-vram-gb 70 --idle-timeout 30m --detach \
+  --local-dir . --setup "uv pip install --system -q -r requirements.txt" \
+  --cmd "python3 -u stage1.py"
+
+# While idle, calling `colab-runner start -s <session> ...` again seamlessly reuses the warm VM!
+# Hot-swap a running job mid-flight (graceful SIGTERM + Drive sync + fresh code + skip unchanged --setup):
+colab-runner replace -s <session> --local-dir . --cmd "python3 -u stage1_fast.py"
+
+# Stop ONLY the running job while keeping the GPU & /tmp caches alive in idle hold:
+colab-runner cancel -s <session> --idle-timeout 20m
+
+# Queue approved sequential stages on the same VM (fail-stop by default; --continue-on-error opt-in):
+colab-runner queue add -s <session> --name train --local-dir . --cmd "python3 -u train.py"
+colab-runner queue add -s <session> --name eval --cmd "python3 -u eval.py"
+colab-runner queue ls -s <session>
+colab-runner queue resume -s <session>
+
+# Adjust or release warm-idle hold anytime:
+colab-runner hold -s <session> --idle-timeout 45m
+colab-runner hold -s <session> --release
+```
+
 ## 4. Monitoring, Retrieving Outputs, and Stopping
 
 ```bash
-colab-runner status -s <session>               # local watchdog + Colab VM + CU rate + tail of job.log
-colab-runner logs -s <session> -n 100          # remote job log (uses colab exec, never collides with SSH)
+colab-runner status -s <session>               # watchdog + vm_state + GPU/VRAM + idle TTL + queue + log tail
+colab-runner logs -s <session> -n 100          # current per-job log (never collides with SSH)
+colab-runner logs -s <session> --list-jobs     # list all per-job logs (job-001.log, job-002.log, ...)
+colab-runner logs -s <session> --job 001       # inspect a specific prior job's log
 colab-runner logs -s <session> --watchdog -f   # local watchdog event stream
 colab-runner sync -s <session>                 # force immediate locked Drive sync
 colab-runner ls -s <session>                   # list Drive outputs (works while stopped)
 colab-runner pull -s <session> ./results       # download outputs from Drive (works while stopped)
-colab-runner stop -s <session>                 # graceful stop + final Drive sync + terminate VM + verify 0.00/hr
+colab-runner stop -s <session>                 # FULL teardown: stop job, clear queue, sync Drive, terminate VM, verify 0.00/hr
 ```
 
 ## 5. Key Operational Guardrails

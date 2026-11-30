@@ -31,16 +31,24 @@ go install github.com/milesuai/colab-runner/cmd/colab-runner@latest
 ## Essential Commands
 
 ```bash
-# Start unattended GPU run (with fallback & overnight retry)
+# Start unattended GPU run (with warm 30m idle hold to reuse scarce GPUs between stages)
 colab-runner start -s myjob \
-  --gpu A100,L4 --acquire-retries 0 --detach \
+  --gpu G4,A100 --min-vram-gb 70 --idle-timeout 30m --acquire-retries 0 --detach \
   --git-repo . --git-ref HEAD \
   --setup "uv pip install --system -q -r requirements.txt" \
   --cmd "python3 -u train.py"
 
+# Reuse acquired VM: hot-swap mid-flight, stop job only, queue follow-up stages, adjust hold
+colab-runner replace -s myjob --local-dir . --cmd "python3 -u train_v2.py"
+colab-runner cancel -s myjob --idle-timeout 20m
+colab-runner queue add -s myjob --name eval --cmd "python3 -u eval.py"
+colab-runner queue ls -s myjob
+colab-runner hold -s myjob --idle-timeout 45m
+
 # Monitor (uses colab exec — never blocks SSH slot)
 colab-runner status -s myjob
 colab-runner logs -s myjob -n 80
+colab-runner logs -s myjob --list-jobs
 colab-runner logs -s myjob --watchdog -f
 
 # Interactive shell / tmux attach (isolated ~/.ssh/colab_ed25519 key)
@@ -51,6 +59,6 @@ colab-runner sync -s myjob
 colab-runner ls -s myjob
 colab-runner pull -s myjob ./results
 
-# Graceful stop + final Drive sync + terminate VM + confirm 0.00/hr billing
+# Full teardown: stop job + clear queue + final Drive sync + terminate VM + confirm 0.00/hr billing
 colab-runner stop -s myjob
 ```

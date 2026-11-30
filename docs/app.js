@@ -95,6 +95,7 @@
   const elDetach = document.getElementById("b-detach");
   const elRetryInf = document.getElementById("b-retry-inf");
   const elMinVram = document.getElementById("b-min-vram");
+  const elIdleHold = document.getElementById("b-idle-hold");
   const elOutput = document.getElementById("builder-output");
 
   function shellQuote(s) {
@@ -119,6 +120,9 @@
     if (elRetryInf && elRetryInf.checked) {
       lines.push("  --acquire-retries 0 --acquire-interval 30");
     }
+    if (elIdleHold && elIdleHold.checked) {
+      lines.push("  --idle-timeout 30m");
+    }
     if (codeMode === "git") {
       lines.push("  --git-repo . --git-ref HEAD");
     } else if (codeMode === "local") {
@@ -135,7 +139,7 @@
     elOutput.textContent = lines.join(" \\\n");
   }
 
-  [elSession, elGpu, elCodeMode, elSetup, elCmd, elDetach, elRetryInf, elMinVram].forEach((el) => {
+  [elSession, elGpu, elCodeMode, elSetup, elCmd, elDetach, elRetryInf, elMinVram, elIdleHold].forEach((el) => {
     if (el) el.addEventListener("input", updateBuilder);
     if (el) el.addEventListener("change", updateBuilder);
   });

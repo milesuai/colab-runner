@@ -16,15 +16,17 @@ import (
 )
 
 type fakeClient struct {
-	mu           sync.Mutex
-	newCalls     int
-	newGPUs      []string
-	newResults   []colab.CmdResult
-	stopCalls    int
-	uploadCalls  int
-	existsQueue  []struct{ exists, uncertain bool }
-	execHandlers []func(code string) colab.CmdResult
-	execIdx      int
+	mu               sync.Mutex
+	newCalls         int
+	newGPUs          []string
+	newResults       []colab.CmdResult
+	stopCalls        int
+	stopJobOnlyCalls int
+	bootstrapScripts []string
+	uploadCalls      int
+	existsQueue      []struct{ exists, uncertain bool }
+	execHandlers     []func(code string) colab.CmdResult
+	execIdx          int
 }
 
 func (f *fakeClient) NewSession(_ context.Context, _, gpu, _ string, _ bool) colab.CmdResult {
@@ -77,7 +79,12 @@ func (f *fakeClient) ExecPython(_ context.Context, _, code string, _ int) colab.
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if strings.Contains(code, "BOOTSTRAP_OK") {
+		f.bootstrapScripts = append(f.bootstrapScripts, code)
 		return colab.CmdResult{ExitCode: 0, Stdout: "[bootstrap] started tmux session 'job'.\nBOOTSTRAP_OK\n"}
+	}
+	if strings.Contains(code, "JOB_STOP_OK") {
+		f.stopJobOnlyCalls++
+		return colab.CmdResult{ExitCode: 0, Stdout: "JOB_STOP_OK\n"}
 	}
 	if strings.Contains(code, "SHUTDOWN_OK") {
 		return colab.CmdResult{ExitCode: 0, Stdout: "SHUTDOWN_OK\n"}
@@ -376,5 +383,383 @@ func TestGPUAcquisitionRejectsSmallVRAMAndRetries(t *testing.T) {
 	}
 	if client.newCalls != 2 || client.stopCalls != 1 {
 		t.Fatalf("expected 2 newCalls and 1 stopCall (rejecting 40GB A100), got new=%d stop=%d", client.newCalls, client.stopCalls)
+	}
+}
+
+func TestWatchdogWarmIdleHeartbeatsThenAutoStopsOnTTL(t *testing.T) {
+	now := time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC)
+	client := &fakeClient{
+		existsQueue: []struct{ exists, uncertain bool }{{false, false}},
+		execHandlers: []func(string) colab.CmdResult{
+			// Job 1 completes cleanly -> enters 30m idle hold
+			func(string) colab.CmdResult {
+				return probeOK(colab.ProbeResult{Heartbeat: true, JobAlive: false, Restored: true, StatusRun: "run-001", ExitCode: intPtr(0), LogTail: "done"})
+			},
+			// Heartbeat while idle (10m elapsed)
+			func(string) colab.CmdResult {
+				return probeOK(colab.ProbeResult{Heartbeat: true, JobAlive: false, SyncAlive: true, Restored: true})
+			},
+		},
+	}
+
+	wd, alerts, logBuf := makeTestWatchdog(t, client, func(c *config.RunConfig) {
+		c.IdleTimeoutSec = 1800 // 30m
+	})
+	wd.NowFn = func() time.Time { return now }
+	ticks := 0
+	wd.SleepFn = func(_ context.Context, _ time.Duration) bool {
+		ticks++
+		if ticks == 2 {
+			now = now.Add(10 * time.Minute) // still within 30m -> heartbeat fires
+		} else if ticks >= 3 {
+			now = now.Add(25 * time.Minute) // past 30m -> idle TTL expires
+		}
+		return true
+	}
+
+	rc, err := wd.Run(context.Background())
+	if err != nil || rc != 0 {
+		t.Fatalf("expected clean idle auto-stop, got rc=%d err=%v\nlog:\n%s", rc, err, logBuf.String())
+	}
+	if client.newCalls != 1 || client.stopCalls != 1 {
+		t.Fatalf("expected 1 VM acquire and 1 auto-stop on TTL expiry, got new=%d stop=%d", client.newCalls, client.stopCalls)
+	}
+	st, _ := wd.Store.LoadState()
+	if st.Status != "stopped" || st.VMState != "stopped" || st.CURate != "0.00/hr" {
+		t.Fatalf("unexpected final state after idle stop: %+v", st)
+	}
+	if !strings.Contains(logBuf.String(), "idle heartbeat ok") {
+		t.Fatalf("expected idle heartbeat log entry, got:\n%s", logBuf.String())
+	}
+	joined := strings.Join(*alerts, "\n")
+	for _, expect := range []string{"Completed — Holding VM Idle", "Idle Hold Ended — VM Stopped"} {
+		if !strings.Contains(joined, expect) {
+			t.Fatalf("expected alert %q in:\n%s", expect, joined)
+		}
+	}
+}
+
+func TestWatchdogSequentialQueueReusesSameVM(t *testing.T) {
+	var wd *Watchdog
+	client := &fakeClient{
+		existsQueue: []struct{ exists, uncertain bool }{{false, false}},
+		execHandlers: []func(string) colab.CmdResult{
+			// Job 1 completes cleanly -> pops Job 2 from queue on SAME VM
+			func(string) colab.CmdResult {
+				return probeOK(colab.ProbeResult{Heartbeat: true, JobAlive: false, Restored: true, StatusRun: "run-001", ExitCode: intPtr(0), LogTail: "job1 done"})
+			},
+			// Job 2 completes cleanly -> no more queued jobs -> auto-stop VM
+			func(string) colab.CmdResult {
+				return probeOK(colab.ProbeResult{Heartbeat: true, JobAlive: false, Restored: true, StatusRun: wd.Cfg.RunID, ExitCode: intPtr(0), LogTail: "job2 done"})
+			},
+		},
+	}
+
+	var logBuf *bytes.Buffer
+	wd, _, logBuf = makeTestWatchdog(t, client, nil)
+	if _, err := wd.Store.EnqueueJob(config.JobSpec{ID: "q-stage2", Name: "train-teacher", Cmd: "python train.py"}); err != nil {
+		t.Fatalf("EnqueueJob: %v", err)
+	}
+
+	rc, err := wd.Run(context.Background())
+	if err != nil || rc != 0 {
+		t.Fatalf("expected rc=0 err=nil, got rc=%d err=%v\nlog:\n%s", rc, err, logBuf.String())
+	}
+	if client.newCalls != 1 {
+		t.Fatalf("expected queue to reuse same VM (newCalls=1), got %d", client.newCalls)
+	}
+	if client.stopCalls != 1 {
+		t.Fatalf("expected single stop after queue drained, got %d", client.stopCalls)
+	}
+	if len(client.bootstrapScripts) != 2 {
+		t.Fatalf("expected 2 bootstrap launches (job1 + warm job2), got %d", len(client.bootstrapScripts))
+	}
+	if !strings.Contains(client.bootstrapScripts[1], `\"warm_reuse\":true`) {
+		t.Fatalf("expected job2 bootstrap to set warm_reuse=true")
+	}
+	st, _ := wd.Store.LoadState()
+	if len(st.JobHistory) != 2 || st.JobHistory[0].LogFile != "job-001.log" || st.JobHistory[1].LogFile != "job-002.log" {
+		t.Fatalf("expected 2 separated per-job logs in history, got: %+v", st.JobHistory)
+	}
+}
+
+func TestWatchdogFailStopQueuePausesAndCapsIdleAt15m(t *testing.T) {
+	now := time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC)
+	client := &fakeClient{
+		existsQueue: []struct{ exists, uncertain bool }{{false, false}},
+		execHandlers: []func(string) colab.CmdResult{
+			// Job 1 fails with exit code 2
+			func(string) colab.CmdResult {
+				return probeOK(colab.ProbeResult{Heartbeat: true, JobAlive: false, Restored: true, StatusRun: "run-001", ExitCode: intPtr(2), LogTail: "OOM"})
+			},
+		},
+	}
+
+	wd, _, _ := makeTestWatchdog(t, client, func(c *config.RunConfig) {
+		c.IdleTimeoutSec = 3600 // 60m configured -> MUST cap to 15m (900s) on failure
+	})
+	_, _ = wd.Store.EnqueueJob(config.JobSpec{ID: "q-next", Cmd: "python downstream.py"})
+	wd.NowFn = func() time.Time { return now }
+	ticks := 0
+	wd.SleepFn = func(_ context.Context, _ time.Duration) bool {
+		ticks++
+		if ticks == 2 {
+			// Verify idle TTL was capped to 15m (900s) and queue was paused before expiring
+			st, _ := wd.Store.LoadState()
+			if st.VMState != "idle" || st.IdleTimeoutSec != 900 || !st.QueuePaused {
+				t.Errorf("expected idle capped at 900s with paused queue, got vm=%s ttl=%d paused=%v", st.VMState, st.IdleTimeoutSec, st.QueuePaused)
+			}
+			now = now.Add(16 * time.Minute)
+		}
+		return true
+	}
+
+	rc, err := wd.Run(context.Background())
+	if err != nil || rc != 2 {
+		t.Fatalf("expected rc=2 err=nil, got rc=%d err=%v", rc, err)
+	}
+	if len(client.bootstrapScripts) != 1 {
+		t.Fatalf("downstream queued job must NOT run after fail-stop; bootstraps=%d", len(client.bootstrapScripts))
+	}
+	q, _ := wd.Store.LoadQueue()
+	if !q.Paused || len(q.Jobs) != 1 {
+		t.Fatalf("expected queue paused with 1 remaining job, got %+v", q)
+	}
+}
+
+func TestWatchdogContinueOnErrorAdvancesQueue(t *testing.T) {
+	var wd *Watchdog
+	client := &fakeClient{
+		existsQueue: []struct{ exists, uncertain bool }{{false, false}},
+		execHandlers: []func(string) colab.CmdResult{
+			func(string) colab.CmdResult {
+				return probeOK(colab.ProbeResult{Heartbeat: true, JobAlive: false, Restored: true, StatusRun: "run-001", ExitCode: intPtr(1)})
+			},
+			func(string) colab.CmdResult {
+				return probeOK(colab.ProbeResult{Heartbeat: true, JobAlive: false, Restored: true, StatusRun: wd.Cfg.RunID, ExitCode: intPtr(0)})
+			},
+		},
+	}
+
+	wd, _, _ = makeTestWatchdog(t, client, func(c *config.RunConfig) {
+		c.ContinueOnError = true
+	})
+	_, _ = wd.Store.EnqueueJob(config.JobSpec{ID: "q-2", Cmd: "python bench2.py"})
+
+	rc, err := wd.Run(context.Background())
+	if err != nil || rc != 0 {
+		t.Fatalf("expected job2 to run and succeed under --continue-on-error, got rc=%d err=%v", rc, err)
+	}
+	if len(client.bootstrapScripts) != 2 {
+		t.Fatalf("expected 2 bootstraps, got %d", len(client.bootstrapScripts))
+	}
+}
+
+func TestWatchdogMidFlightReplaceKeepsSameVM(t *testing.T) {
+	var wd *Watchdog
+	client := &fakeClient{
+		existsQueue: []struct{ exists, uncertain bool }{{false, false}},
+		execHandlers: []func(string) colab.CmdResult{
+			// Poll 1: job 1 running -> inject mid-flight replace command
+			func(string) colab.CmdResult {
+				_ = wd.Store.WriteCommand(&config.ControlCommand{
+					ID:     "cmd-rep-1",
+					Action: config.ActionReplace,
+					Job:    &config.JobSpec{ID: "j-6p", Name: "bench-6p", Cmd: "python bench.py --cap 6"},
+				})
+				return probeOK(colab.ProbeResult{Heartbeat: true, JobAlive: true, SyncAlive: true, Restored: true})
+			},
+			// Poll 2: replaced job completes cleanly
+			func(string) colab.CmdResult {
+				return probeOK(colab.ProbeResult{Heartbeat: true, JobAlive: false, Restored: true, StatusRun: wd.Cfg.RunID, ExitCode: intPtr(0)})
+			},
+		},
+	}
+
+	wd, _, _ = makeTestWatchdog(t, client, nil)
+	rc, err := wd.Run(context.Background())
+	if err != nil || rc != 0 {
+		t.Fatalf("expected clean completion after replace, got rc=%d err=%v", rc, err)
+	}
+	if client.newCalls != 1 {
+		t.Fatalf("replace must reuse existing VM (newCalls=1), got %d", client.newCalls)
+	}
+	if client.stopJobOnlyCalls != 1 {
+		t.Fatalf("expected 1 BuildStopJobOnlyPython call, got %d", client.stopJobOnlyCalls)
+	}
+	ack, ok, err := wd.Store.ReadAck("cmd-rep-1")
+	if err != nil || !ok || !ack.OK {
+		t.Fatalf("expected OK ack for replace, got ack=%+v ok=%v err=%v", ack, ok, err)
+	}
+	st, _ := wd.Store.LoadState()
+	if len(st.JobHistory) != 2 || st.JobHistory[0].Status != "replaced" || st.JobHistory[1].Status != "completed" {
+		t.Fatalf("unexpected job history after replace: %+v", st.JobHistory)
+	}
+}
+
+func TestWatchdogCancelEntersIdleAndHoldReleaseStops(t *testing.T) {
+	var wd *Watchdog
+	client := &fakeClient{
+		existsQueue: []struct{ exists, uncertain bool }{{false, false}},
+		execHandlers: []func(string) colab.CmdResult{
+			// Poll 1: running -> inject cancel (keeps VM warm)
+			func(string) colab.CmdResult {
+				_ = wd.Store.WriteCommand(&config.ControlCommand{
+					ID:     "cmd-cancel",
+					Action: config.ActionCancel,
+				})
+				return probeOK(colab.ProbeResult{Heartbeat: true, JobAlive: true, SyncAlive: true, Restored: true})
+			},
+			// Poll 2: now idle -> inject hold --release (idle_timeout=0) to tear down cleanly
+			func(string) colab.CmdResult {
+				zero := 0
+				_ = wd.Store.WriteCommand(&config.ControlCommand{
+					ID:             "cmd-release",
+					Action:         config.ActionHold,
+					IdleTimeoutSec: &zero,
+				})
+				return probeOK(colab.ProbeResult{Heartbeat: true, JobAlive: false, SyncAlive: true, Restored: true})
+			},
+		},
+	}
+
+	wd, _, _ = makeTestWatchdog(t, client, nil)
+	_, _ = wd.Store.EnqueueJob(config.JobSpec{ID: "q-wait", Cmd: "echo waiting"})
+	rc, err := wd.Run(context.Background())
+	if err != nil || rc != 0 {
+		t.Fatalf("expected clean exit after cancel+release, got rc=%d err=%v", rc, err)
+	}
+	if client.stopJobOnlyCalls != 1 || client.stopCalls != 1 {
+		t.Fatalf("expected 1 job-only stop and 1 VM stop, got jobOnly=%d vmStop=%d", client.stopJobOnlyCalls, client.stopCalls)
+	}
+	ackCancel, ok, _ := wd.Store.ReadAck("cmd-cancel")
+	if !ok || !ackCancel.OK || ackCancel.VMState != "idle" {
+		t.Fatalf("expected cancel ack entering idle, got %+v ok=%v", ackCancel, ok)
+	}
+	ackRel, ok, _ := wd.Store.ReadAck("cmd-release")
+	if !ok || !ackRel.OK || ackRel.VMState != "stopping" {
+		t.Fatalf("expected release ack stopping, got %+v ok=%v", ackRel, ok)
+	}
+	q, _ := wd.Store.LoadQueue()
+	if !q.Paused {
+		t.Fatalf("expected pending queue paused after manual cancel")
+	}
+}
+
+func TestAttachLiveVMFailsFastOnVRAMShortfallWithoutTeardown(t *testing.T) {
+	client := &fakeClient{
+		existsQueue: []struct{ exists, uncertain bool }{{true, false}},
+		execHandlers: []func(string) colab.CmdResult{
+			// Existing live VM is 40GB A100
+			func(string) colab.CmdResult {
+				return colab.CmdResult{ExitCode: 0, Stdout: `COLAB_RUNNER_GPU={"has_gpu":true,"name":"NVIDIA A100-SXM4-40GB","vram_mib":40960}` + "\n"}
+			},
+		},
+	}
+	wd, _, _ := makeTestWatchdog(t, client, func(c *config.RunConfig) {
+		c.GPU = "G4,A100"
+		c.MinVRAMGB = 70
+		c.Reprovision = false
+	})
+
+	err := wd.ProvisionAndLaunch(context.Background(), false)
+	if err == nil || !strings.Contains(err.Error(), "refusing to tear down live VM without --reprovision") {
+		t.Fatalf("expected fail-fast error protecting live VM, got: %v", err)
+	}
+	if client.stopCalls != 0 || client.newCalls != 0 {
+		t.Fatalf("must NOT stop or reprovision live VM without --reprovision; stop=%d new=%d", client.stopCalls, client.newCalls)
+	}
+}
+
+func TestIdleVMPreemptedDoesNotReprovision(t *testing.T) {
+	client := &fakeClient{
+		existsQueue: []struct{ exists, uncertain bool }{
+			{false, false}, // initial acquire
+			{false, false}, // SessionExists check while idle -> VM gone!
+		},
+		execHandlers: []func(string) colab.CmdResult{
+			// Job finishes -> enters idle
+			func(string) colab.CmdResult {
+				return probeOK(colab.ProbeResult{Heartbeat: true, JobAlive: false, Restored: true, StatusRun: "run-001", ExitCode: intPtr(0)})
+			},
+			// Two probe failures while idle
+			func(string) colab.CmdResult { return colab.CmdResult{ExitCode: 1, Stderr: "not found"} },
+			func(string) colab.CmdResult { return colab.CmdResult{ExitCode: 1, Stderr: "not found"} },
+		},
+	}
+
+	wd, _, _ := makeTestWatchdog(t, client, func(c *config.RunConfig) {
+		c.IdleTimeoutSec = 1800
+	})
+	rc, err := wd.Run(context.Background())
+	if err != nil || rc != 0 {
+		t.Fatalf("expected clean exit when idle VM preempted, got rc=%d err=%v", rc, err)
+	}
+	if client.newCalls != 1 {
+		t.Fatalf("must NOT reprovision a new VM just to sit idle; newCalls=%d", client.newCalls)
+	}
+}
+
+func TestGracefulStopClearsPendingQueue(t *testing.T) {
+	client := &fakeClient{
+		existsQueue: []struct{ exists, uncertain bool }{{true, false}},
+	}
+	tmp := t.TempDir()
+	store, _ := config.NewSessionStore("stopq", tmp)
+	_, _ = store.EnqueueJob(config.JobSpec{ID: "q-1", Cmd: "echo 1"})
+	_, _ = store.EnqueueJob(config.JobSpec{ID: "q-2", Cmd: "echo 2"})
+
+	var out bytes.Buffer
+	if err := GracefulStop(context.Background(), "stopq", store, client, nil, true, &out); err != nil {
+		t.Fatalf("GracefulStop: %v", err)
+	}
+	q, _ := store.LoadQueue()
+	if len(q.Jobs) != 0 {
+		t.Fatalf("expected GracefulStop to clear pending queue, got %d remaining", len(q.Jobs))
+	}
+	if !strings.Contains(out.String(), "Cleared 2 pending queued job(s)") {
+		t.Fatalf("expected queue clear notice in output:\n%s", out.String())
+	}
+}
+
+func TestWatchdogReplaceRejectsInsufficientVRAMWithoutStoppingCurrentJob(t *testing.T) {
+	var wd *Watchdog
+	client := &fakeClient{
+		existsQueue: []struct{ exists, uncertain bool }{{false, false}},
+		execHandlers: []func(string) colab.CmdResult{
+			// Initial acquire GPU check -> 40GB A100
+			func(string) colab.CmdResult {
+				return colab.CmdResult{ExitCode: 0, Stdout: `COLAB_RUNNER_GPU={"has_gpu":true,"name":"NVIDIA A100-SXM4-40GB","vram_mib":40960}` + "\n"}
+			},
+			// Poll 1: running -> inject incompatible replace demanding 70GB VRAM
+			func(string) colab.CmdResult {
+				_ = wd.Store.WriteCommand(&config.ControlCommand{
+					ID:     "cmd-bad-vram",
+					Action: config.ActionReplace,
+					Job:    &config.JobSpec{ID: "j-big", Cmd: "python big.py", MinVRAMGB: 70},
+				})
+				return probeOK(colab.ProbeResult{Heartbeat: true, JobAlive: true, SyncAlive: true, Restored: true})
+			},
+			// Poll 2: original job STILL runs and finishes cleanly
+			func(string) colab.CmdResult {
+				return probeOK(colab.ProbeResult{Heartbeat: true, JobAlive: false, Restored: true, StatusRun: "run-001", ExitCode: intPtr(0)})
+			},
+		},
+	}
+
+	wd, _, _ = makeTestWatchdog(t, client, func(c *config.RunConfig) {
+		c.GPU = "A100"
+		c.MinVRAMGB = 36
+	})
+	rc, err := wd.Run(context.Background())
+	if err != nil || rc != 0 {
+		t.Fatalf("expected original job to finish unaffected, got rc=%d err=%v", rc, err)
+	}
+	if client.stopJobOnlyCalls != 0 {
+		t.Fatalf("incompatible replace must NOT stop running job; stopJobOnlyCalls=%d", client.stopJobOnlyCalls)
+	}
+	ack, ok, _ := wd.Store.ReadAck("cmd-bad-vram")
+	if !ok || ack.OK || !strings.Contains(ack.Error, "below required --min-vram-gb 70.0") {
+		t.Fatalf("expected VRAM rejection ack, got %+v ok=%v", ack, ok)
 	}
 }

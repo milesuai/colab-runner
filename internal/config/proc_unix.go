@@ -13,3 +13,8 @@ func processAlive(pid int) bool {
 func TerminateProcess(pid int) error {
 	return syscall.Kill(pid, syscall.SIGTERM)
 }
+
+// WakeProcess nudges a live watchdog process to immediately check its control queue.
+func WakeProcess(pid int) error {
+	return syscall.Kill(pid, syscall.SIGUSR1)
+}

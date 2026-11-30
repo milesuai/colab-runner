@@ -88,3 +88,145 @@ func TestEnsureDedicatedSSHKeyCreatesIsolatedKey(t *testing.T) {
 		t.Fatalf("expected ed25519 key, got: %q", string(pubBytes))
 	}
 }
+
+func TestParseIdleTimeoutAndGuardrail(t *testing.T) {
+	if sec, err := ParseIdleTimeout("", false); err != nil || sec != 0 {
+		t.Fatalf("empty -> (%d, %v), want (0, nil)", sec, err)
+	}
+	if sec, err := ParseIdleTimeout("0", false); err != nil || sec != 0 {
+		t.Fatalf("0 -> (%d, %v), want (0, nil)", sec, err)
+	}
+	if sec, err := ParseIdleTimeout("30m", false); err != nil || sec != 1800 {
+		t.Fatalf("30m -> (%d, %v), want (1800, nil)", sec, err)
+	}
+	if sec, err := ParseIdleTimeout("1h", false); err != nil || sec != 3600 {
+		t.Fatalf("1h -> (%d, %v), want (3600, nil)", sec, err)
+	}
+	if sec, err := ParseIdleTimeout("900", false); err != nil || sec != 900 {
+		t.Fatalf("900 -> (%d, %v), want (900, nil)", sec, err)
+	}
+	if _, err := ParseIdleTimeout("90m", false); err == nil || !strings.Contains(err.Error(), "--allow-long-idle") {
+		t.Fatalf("expected 60m guardrail error, got: %v", err)
+	}
+	if sec, err := ParseIdleTimeout("90m", true); err != nil || sec != 5400 {
+		t.Fatalf("90m with allowLong -> (%d, %v), want (5400, nil)", sec, err)
+	}
+}
+
+func TestQueueAndControlRoundTrip(t *testing.T) {
+	tmp := t.TempDir()
+	store, err := NewSessionStore("reuse", tmp)
+	if err != nil {
+		t.Fatalf("NewSessionStore: %v", err)
+	}
+
+	// Non-mutating reads on empty store.
+	q, err := store.LoadQueue()
+	if err != nil || len(q.Jobs) != 0 {
+		t.Fatalf("empty LoadQueue: %+v, %v", q, err)
+	}
+	if cmds, err := store.ListCommands(); err != nil || len(cmds) != 0 {
+		t.Fatalf("empty ListCommands: %+v, %v", cmds, err)
+	}
+
+	// Stage archive + enqueue two jobs.
+	archPath, err := store.StageJobArchivePath("q-1")
+	if err != nil {
+		t.Fatalf("StageJobArchivePath: %v", err)
+	}
+	if err := os.WriteFile(archPath, []byte("tarball"), 0o644); err != nil {
+		t.Fatalf("write staged archive: %v", err)
+	}
+	if _, err := store.EnqueueJob(JobSpec{ID: "q-1", Cmd: "echo 1", ArchivePath: archPath}); err != nil {
+		t.Fatalf("EnqueueJob 1: %v", err)
+	}
+	if _, err := store.EnqueueJob(JobSpec{ID: "q-2", Cmd: "echo 2"}); err != nil {
+		t.Fatalf("EnqueueJob 2: %v", err)
+	}
+
+	// Pause blocks PopNextJob.
+	if _, err := store.SetQueuePaused(true, "job failed"); err != nil {
+		t.Fatalf("SetQueuePaused: %v", err)
+	}
+	if popped, qState, err := store.PopNextJob(); err != nil || popped != nil || !qState.Paused {
+		t.Fatalf("expected nil pop while paused, got popped=%v state=%+v err=%v", popped, qState, err)
+	}
+
+	// Unpause and pop FIFO.
+	if _, err := store.SetQueuePaused(false, ""); err != nil {
+		t.Fatalf("unpause: %v", err)
+	}
+	popped, qState, err := store.PopNextJob()
+	if err != nil || popped == nil || popped.ID != "q-1" || len(qState.Jobs) != 1 {
+		t.Fatalf("unexpected pop: popped=%+v state=%+v err=%v", popped, qState, err)
+	}
+
+	// Remove remaining job.
+	removed, qState, err := store.RemoveQueuedJob("q-2")
+	if err != nil || removed.ID != "q-2" || len(qState.Jobs) != 0 {
+		t.Fatalf("RemoveQueuedJob: removed=%+v state=%+v err=%v", removed, qState, err)
+	}
+
+	// Clear cleans up staged archives.
+	arch2, _ := store.StageJobArchivePath("q-3")
+	_ = os.WriteFile(arch2, []byte("tarball2"), 0o644)
+	_, _ = store.EnqueueJob(JobSpec{ID: "q-3", Cmd: "echo 3", ArchivePath: arch2})
+	cleared, err := store.ClearQueue()
+	if err != nil || cleared != 1 {
+		t.Fatalf("ClearQueue: cleared=%d err=%v", cleared, err)
+	}
+	if _, err := os.Stat(arch2); !os.IsNotExist(err) {
+		t.Fatalf("expected staged archive %s removed on ClearQueue", arch2)
+	}
+
+	// Control commands & acks roundtrip in FIFO order.
+	c1 := &ControlCommand{ID: "c1", Action: ActionHold}
+	c2 := &ControlCommand{ID: "c2", Action: ActionCancel}
+	if err := store.WriteCommand(c1); err != nil {
+		t.Fatalf("WriteCommand c1: %v", err)
+	}
+	if err := store.WriteCommand(c2); err != nil {
+		t.Fatalf("WriteCommand c2: %v", err)
+	}
+	cmds, err := store.ListCommands()
+	if err != nil || len(cmds) != 2 || cmds[0].ID != "c1" || cmds[1].ID != "c2" {
+		t.Fatalf("unexpected commands order: %+v err=%v", cmds, err)
+	}
+	store.DeleteCommand(cmds[0].FileName)
+	if err := store.WriteAck(&ControlAck{ID: "c1", OK: true, Message: "ok"}); err != nil {
+		t.Fatalf("WriteAck: %v", err)
+	}
+	ack, ok, err := store.ReadAck("c1")
+	if err != nil || !ok || !ack.OK || ack.Message != "ok" {
+		t.Fatalf("ReadAck: ack=%+v ok=%v err=%v", ack, ok, err)
+	}
+	store.DeleteAck("c1")
+}
+
+func TestLegacyStateJSONBackwardCompatibility(t *testing.T) {
+	tmp := t.TempDir()
+	store, err := NewSessionStore("legacy", tmp)
+	if err != nil {
+		t.Fatalf("NewSessionStore: %v", err)
+	}
+	// Exact shape of a pre-reuse v0.1.0 state.json (like vector-draw-v2).
+	legacyJSON := `{
+  "session": "legacy",
+  "run_id": "90ffe79a70c8",
+  "status": "running",
+  "restarts": 0,
+  "last_heartbeat_at": "2026-11-30T16:02:08-07:00",
+  "last_sync_at": "2026-11-30T23:01:50Z",
+  "updated_at": "2026-11-30T16:02:08-07:00"
+}`
+	if err := os.WriteFile(store.StatePath, []byte(legacyJSON), 0o600); err != nil {
+		t.Fatalf("write legacy state: %v", err)
+	}
+	st, err := store.LoadState()
+	if err != nil {
+		t.Fatalf("LoadState legacy: %v", err)
+	}
+	if st.RunID != "90ffe79a70c8" || st.Status != "running" || st.ControlVersion != 0 || st.VMState != "" {
+		t.Fatalf("unexpected legacy load: %+v", st)
+	}
+}

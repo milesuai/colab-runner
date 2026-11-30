@@ -52,9 +52,10 @@
 
         <h1>Turn ephemeral Google Colab VMs into reliable 12–24h+ compute runners.</h1>
         <p class="hero-lead">
-          <code>colab-runner</code> wraps <code>google-colab-cli</code> with kernel heartbeats, single-archive code upload,
-          locked <code>rclone</code> Drive/object-store sync, GPU fallback retries, automatic disconnect recovery,
-          notifications, and guaranteed <code>0.00/hr</code> auto-stop billing protection.
+          <code>colab-runner</code> wraps <code>google-colab-cli</code> with kernel heartbeats, warm GPU server reuse
+          (<code>--idle-timeout</code>, <code>replace</code>, <code>cancel</code>, <code>queue</code>, <code>hold</code>),
+          single-archive code upload, locked <code>rclone</code> Drive/object-store sync, GPU fallback retries,
+          automatic disconnect recovery, notifications, and guaranteed <code>0.00/hr</code> auto-stop billing protection.
         </p>
 
         <!-- HUMAN HERO PANEL -->
@@ -207,6 +208,7 @@ curl -fsSL https://milesuai.github.io/colab-runner/SKILL.md -o .agents/skills/co
             <label><input id="b-detach" type="checkbox" checked /> Run detached (<code>--detach</code>)</label>
             <label><input id="b-retry-inf" type="checkbox" checked /> Retry capacity indefinitely (<code>--acquire-retries 0</code>)</label>
             <label><input id="b-min-vram" type="checkbox" /> Force 80 GB GPU (<code>--min-vram-gb 70</code>)</label>
+            <label><input id="b-idle-hold" type="checkbox" /> Hold warm 30m after exit (<code>--idle-timeout 30m</code>)</label>
           </div>
 
           <div class="code-block"><pre id="builder-output"></pre></div>
@@ -388,27 +390,27 @@ for step in range(start_step, total_steps):
         <div class="grid-3" style="margin-bottom:22px;">
           <div class="card">
             <h3><code>start</code></h3>
-            <p>Provision/attach VM, upload single <code>code.tar.gz</code>, restore workdir, run <code>--setup</code> + <code>--cmd</code> in <code>tmux</code>, send heartbeats, auto-recover, and auto-stop.</p>
+            <p>Provision/attach VM, upload single <code>code.tar.gz</code>, restore workdir, run <code>--setup</code> + <code>--cmd</code> in <code>tmux</code>, send heartbeats, optionally hold warm (<code>--idle-timeout</code>), auto-recover, and auto-stop.</p>
+          </div>
+          <div class="card">
+            <h3><code>replace</code> &amp; <code>cancel</code></h3>
+            <p>Hot-swap the running job mid-flight (<code>replace</code>) or stop only the active job (<code>cancel</code> / <code>stop-job</code>) with graceful <code>SIGTERM</code> + Drive sync while keeping the GPU, <code>/tmp</code> caches, and heartbeats alive.</p>
+          </div>
+          <div class="card">
+            <h3><code>queue</code> &amp; <code>hold</code></h3>
+            <p>Chain sequential stages (<code>queue add/ls/rm/clear/resume</code>) on the same acquired VM (fail-stop by default) and adjust or release warm-idle TTL anytime with <code>hold</code>.</p>
           </div>
           <div class="card">
             <h3><code>status</code> &amp; <code>logs</code></h3>
-            <p>Inspect watchdog PID/state, Colab assignment, live CU burn rate, <code>tmux</code> health, and remote <code>job.log</code> (or <code>--watchdog -f</code>).</p>
+            <p>Inspect watchdog PID, <code>vm_state</code>, GPU/VRAM, live CU rate, idle TTL, queue, and per-job logs (<code>logs --list-jobs</code>, <code>--job 001</code>, or <code>--watchdog -f</code>).</p>
           </div>
           <div class="card">
-            <h3><code>ssh</code></h3>
-            <p>Interactive SSH with dedicated <code>~/.ssh/colab_ed25519</code> key (never touches your other SSH keys). Pass <code>--attach</code> to enter <code>tmux</code>.</p>
+            <h3><code>ssh</code> / <code>sync</code> / <code>ls</code> / <code>pull</code></h3>
+            <p>Interactive SSH with isolated <code>~/.ssh/colab_ed25519</code>, manual locked Drive sync, and output inspection/download even after the VM stops.</p>
           </div>
           <div class="card">
-            <h3><code>sync</code> / <code>ls</code> / <code>pull</code></h3>
-            <p>Trigger immediate <code>flock</code>-locked Drive sync, list remote outputs, or download outputs to your local machine (even after the VM stops).</p>
-          </div>
-          <div class="card">
-            <h3><code>stop</code></h3>
-            <p>Stops local watchdog, signals remote job to checkpoint (up to 15 s), runs final Drive sync, terminates VM, and prints <code>colab usage</code> (<code>0.00/hr</code>).</p>
-          </div>
-          <div class="card">
-            <h3><code>notify-test</code></h3>
-            <p>Verify macOS Notification Center, Slack (<code>COLAB_SLACK_WEBHOOK_URL</code>), Discord, ntfy.sh, or custom HTTP webhook (<code>COLAB_WEBHOOK_URL</code>).</p>
+            <h3><code>stop</code> &amp; <code>notify-test</code></h3>
+            <p>Full teardown: stops watchdog, clears queue, checkpoints remote job, runs final Drive sync, terminates VM, and verifies <code>0.00/hr</code>. Verify alerts with <code>notify-test</code>.</p>
           </div>
         </div>
 
@@ -429,22 +431,31 @@ for step in range(start_step, total_steps):
               <tr><td><code>--git-repo</code></td><td><code>""</code></td><td>Local git repository path to export via <code>git archive</code> into 1 <code>.tar.gz</code>.</td></tr>
               <tr><td><code>--git-ref</code></td><td><code>HEAD</code></td><td>Commit SHA, branch, or tag to export (defaults <code>--git-repo</code> to <code>.</code> if omitted).</td></tr>
               <tr><td><code>--local-dir</code></td><td><code>""</code></td><td>Tar-pack local directory (includes uncommitted edits, respects <code>.gitignore</code>).</td></tr>
-              <tr><td><code>--setup</code></td><td><code>""</code></td><td>Idempotent shell command run on every fresh/recovered VM before <code>--cmd</code>.</td></tr>
+              <tr><td><code>--name</code></td><td><code>""</code></td><td>Optional label for this job (shown in <code>status</code> and job history).</td></tr>
+              <tr><td><code>--setup</code></td><td><code>""</code></td><td>Idempotent shell command run on fresh/recovered VMs before <code>--cmd</code> (auto-skipped on warm VMs when unchanged).</td></tr>
+              <tr><td><code>--rerun-setup</code></td><td><code>false</code></td><td>Force re-running <code>--setup</code> even when reusing a warm VM with unchanged manifests.</td></tr>
               <tr><td><code>--remote</code></td><td><code>gdrive:colab-work/&lt;s&gt;</code></td><td>Any <code>rclone</code> remote path (<code>gdrive:</code>, <code>gcs:</code>, <code>r2:</code>, <code>b2:</code>, <code>s3:</code>).</td></tr>
               <tr><td><code>--workdir</code></td><td><code>/content/work</code></td><td>Remote working directory on VM NVMe.</td></tr>
               <tr><td><code>--gpu</code></td><td><code>""</code> (CPU)</td><td>GPU or comma-separated fallback list: <code>T4</code>, <code>L4</code>, <code>G4</code>, <code>A100</code>, <code>H100</code>.</td></tr>
               <tr><td><code>--tpu</code></td><td><code>""</code></td><td>TPU accelerator (<code>v5e1</code>, <code>v6e1</code>).</td></tr>
               <tr><td><code>--high-mem</code></td><td><code>false</code></td><td>Request High-RAM VM shape (avoid on scarce A100/H100 unless needed).</td></tr>
-              <tr><td><code>--min-vram-gb</code></td><td><code>0</code></td><td>Reject &amp; retry VM if <code>nvidia-smi</code> reports less than N GiB VRAM (e.g. <code>70</code> for 80 GB A100).</td></tr>
+              <tr><td><code>--min-vram-gb</code></td><td><code>0</code></td><td>Reject &amp; retry VM if <code>nvidia-smi</code> reports less than N GiB VRAM (fails fast on live-VM attach unless <code>--reprovision</code>).</td></tr>
+              <tr><td><code>--reprovision</code></td><td><code>false</code></td><td>Allow tearing down and reprovisioning an existing live VM if it fails <code>--gpu</code> / <code>--min-vram-gb</code>.</td></tr>
               <tr><td><code>--acquire-retries</code></td><td><code>20</code></td><td>Max GPU acquisition retry rounds (<code>0</code> = retry indefinitely until stopped).</td></tr>
               <tr><td><code>--acquire-interval</code></td><td><code>30</code></td><td>Base wait seconds between retries (backs off linearly up to <code>120 s</code>).</td></tr>
+              <tr><td><code>--bootstrap-timeout</code></td><td><code>600</code></td><td>Max seconds for remote bootstrap/setup <code>colab exec</code> before timing out (retried once on transient drops).</td></tr>
               <tr><td><code>--heartbeat-interval</code></td><td><code>300</code></td><td>Max seconds between Jupyter kernel keep-alive heartbeats.</td></tr>
               <tr><td><code>--sync-interval</code></td><td><code>300</code></td><td>Seconds between VM-side periodic <code>flock</code>-locked <code>rclone sync</code> runs.</td></tr>
               <tr><td><code>--poll-interval</code></td><td><code>30</code></td><td>Seconds between health probes over <code>colab exec</code>.</td></tr>
               <tr><td><code>--failure-threshold</code></td><td><code>3</code></td><td>Consecutive failed probes before checking backend &amp; reprovisioning.</td></tr>
               <tr><td><code>--max-restarts</code></td><td><code>10</code></td><td>Max automatic VM reprovisions/restarts before alerting &amp; failing.</td></tr>
               <tr><td><code>--retry-nonzero</code></td><td><code>false</code></td><td>Also retry non-zero command exits (default stops &amp; alerts to protect CUs).</td></tr>
-              <tr><td><code>--keep</code></td><td><code>false</code></td><td>Leave VM running after <code>--cmd</code> finishes (default auto-stops to protect CUs).</td></tr>
+              <tr><td><code>--continue-on-error</code></td><td><code>false</code></td><td>Advance to subsequent queued jobs even on non-zero exit (default fail-stops &amp; pauses queue).</td></tr>
+              <tr><td><code>--idle-timeout</code></td><td><code>0</code> / <code>$COLAB_IDLE_TIMEOUT</code></td><td>Keep VM warm with active heartbeats after exit until TTL (e.g. <code>30m</code>), then auto-stop to <code>0.00/hr</code>. Guardrail <code>&gt;60m</code> requires <code>--allow-long-idle</code>.</td></tr>
+              <tr><td><code>--allow-long-idle</code></td><td><code>false</code></td><td>Confirm allowing <code>--idle-timeout &gt; 60m</code>.</td></tr>
+              <tr><td><code>--replace</code></td><td><code>false</code></td><td>If a job is already running on this session, gracefully stop &amp; replace it on the same VM.</td></tr>
+              <tr><td><code>--enqueue</code></td><td><code>false</code></td><td>If a job is already running on this session, append this job to the sequential queue.</td></tr>
+              <tr><td><code>--keep</code></td><td><code>false</code></td><td>Legacy: leave VM running after exit without watchdog heartbeats (prefer <code>--idle-timeout</code>).</td></tr>
               <tr><td><code>-d</code>, <code>--detach</code></td><td><code>false</code></td><td>Run watchdog detached in background (logs to <code>~/.local/state/colab-runner/&lt;s&gt;/watchdog.log</code>).</td></tr>
               <tr><td><code>--no-prevent-sleep</code></td><td><code>false</code></td><td>Disable macOS <code>caffeinate -i</code> idle-sleep prevention.</td></tr>
               <tr><td><code>--exclude</code></td><td><em>repeatable</em></td><td>Extra <code>rclone</code> exclude patterns appended to built-in defaults &amp; <code>.colabignore</code>.</td></tr>

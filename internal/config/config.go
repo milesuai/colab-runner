@@ -14,8 +14,13 @@ import (
 )
 
 const (
-	DefaultWorkdir      = "/content/work"
-	DefaultRemotePrefix = "gdrive:colab-work"
+	DefaultWorkdir          = "/content/work"
+	DefaultRemotePrefix     = "gdrive:colab-work"
+	DefaultBootstrapTimeout = 600 // 10 minutes max per bootstrap exec
+	MaxSafeIdleTimeoutSec   = 3600 // 60 minutes guardrail unless --allow-long-idle
+	MaxFailureIdleCapSec    = 900  // 15 minutes cap when entering idle after non-zero exit
+	DefaultCancelIdleSec    = 900  // 15 minutes default idle hold on `cancel` if session had 0
+	ControlProtocolVersion  = 1
 )
 
 var DefaultExcludes = []string{
@@ -34,36 +39,43 @@ var DefaultExcludes = []string{
 
 // RunConfig holds all settings for a supervised Colab session.
 type RunConfig struct {
-	Session           string   `json:"session"`
-	Cmd               string   `json:"cmd"`
-	Remote            string   `json:"remote"`
-	Workdir           string   `json:"workdir"`
-	Setup             string   `json:"setup,omitempty"`
-	LocalDir          string   `json:"local_dir,omitempty"`
-	GitRepo           string   `json:"git_repo,omitempty"`
-	GitRef            string   `json:"git_ref,omitempty"`
-	GitCommit         string   `json:"git_commit,omitempty"`
-	GPU               string   `json:"gpu,omitempty"`
-	TPU               string   `json:"tpu,omitempty"`
-	HighMem           bool     `json:"high_mem"`
-	MinVRAMGB         float64  `json:"min_vram_gb,omitempty"`
-	AcquireRetries    int      `json:"acquire_retries"`
-	AcquireInterval   int      `json:"acquire_interval"`
-	HeartbeatInterval int      `json:"heartbeat_interval"`
-	SyncInterval      int      `json:"sync_interval"`
-	PollInterval      int      `json:"poll_interval"`
-	FailureThreshold  int      `json:"failure_threshold"`
-	MaxRestarts       int      `json:"max_restarts"`
-	RetryNonZero      bool     `json:"retry_nonzero"`
-	KeepOnExit        bool     `json:"keep_on_exit"`
-	NoDriveSync       bool     `json:"no_drive_sync"`
-	SSHKey            string   `json:"ssh_key"`
-	RcloneConfig      string   `json:"rclone_config"`
-	Excludes          []string `json:"excludes"`
-	MacOSNotify       bool     `json:"macos_notify"`
-	SlackWebhook      string   `json:"slack_webhook,omitempty"`
-	Webhook           string   `json:"webhook,omitempty"`
-	RunID             string   `json:"run_id"`
+	Session             string   `json:"session"`
+	Cmd                 string   `json:"cmd"`
+	JobName             string   `json:"job_name,omitempty"`
+	Remote              string   `json:"remote"`
+	Workdir             string   `json:"workdir"`
+	Setup               string   `json:"setup,omitempty"`
+	RerunSetup          bool     `json:"rerun_setup,omitempty"`
+	LocalDir            string   `json:"local_dir,omitempty"`
+	GitRepo             string   `json:"git_repo,omitempty"`
+	GitRef              string   `json:"git_ref,omitempty"`
+	GitCommit           string   `json:"git_commit,omitempty"`
+	GPU                 string   `json:"gpu,omitempty"`
+	TPU                 string   `json:"tpu,omitempty"`
+	HighMem             bool     `json:"high_mem"`
+	MinVRAMGB           float64  `json:"min_vram_gb,omitempty"`
+	Reprovision         bool     `json:"reprovision,omitempty"`
+	AcquireRetries      int      `json:"acquire_retries"`
+	AcquireInterval     int      `json:"acquire_interval"`
+	BootstrapTimeoutSec int      `json:"bootstrap_timeout_sec,omitempty"`
+	HeartbeatInterval   int      `json:"heartbeat_interval"`
+	SyncInterval        int      `json:"sync_interval"`
+	PollInterval        int      `json:"poll_interval"`
+	FailureThreshold    int      `json:"failure_threshold"`
+	MaxRestarts         int      `json:"max_restarts"`
+	RetryNonZero        bool     `json:"retry_nonzero"`
+	ContinueOnError     bool     `json:"continue_on_error,omitempty"`
+	KeepOnExit          bool     `json:"keep_on_exit"`
+	IdleTimeoutSec      int      `json:"idle_timeout_sec,omitempty"`
+	AllowLongIdle       bool     `json:"allow_long_idle,omitempty"`
+	NoDriveSync         bool     `json:"no_drive_sync"`
+	SSHKey              string   `json:"ssh_key"`
+	RcloneConfig        string   `json:"rclone_config"`
+	Excludes            []string `json:"excludes"`
+	MacOSNotify         bool     `json:"macos_notify"`
+	SlackWebhook        string   `json:"slack_webhook,omitempty"`
+	Webhook             string   `json:"webhook,omitempty"`
+	RunID               string   `json:"run_id"`
 }
 
 // DefaultSSHKey returns the dedicated Colab SSH key path (never touches other user keys).
@@ -134,6 +146,12 @@ func (c *RunConfig) Normalize() {
 	if c.AcquireInterval <= 0 {
 		c.AcquireInterval = 30
 	}
+	if c.BootstrapTimeoutSec <= 0 {
+		c.BootstrapTimeoutSec = DefaultBootstrapTimeout
+	}
+	if c.IdleTimeoutSec < 0 {
+		c.IdleTimeoutSec = 0
+	}
 	if c.SSHKey == "" {
 		c.SSHKey = DefaultSSHKey()
 	}
@@ -200,27 +218,63 @@ func fileExists(p string) bool {
 	return err == nil
 }
 
+// JobRecord summarizes a running or completed job executed on this session's VM.
+type JobRecord struct {
+	ID         string `json:"id"`
+	Seq        int    `json:"seq"`
+	Name       string `json:"name,omitempty"`
+	RunID      string `json:"run_id"`
+	Cmd        string `json:"cmd"`
+	LogFile    string `json:"log_file,omitempty"`
+	Status     string `json:"status"` // running, completed, failed, cancelled, replaced
+	ExitCode   *int   `json:"exit_code,omitempty"`
+	StartedAt  string `json:"started_at,omitempty"`
+	FinishedAt string `json:"finished_at,omitempty"`
+}
+
 // SessionState tracks local watchdog runtime state for a session.
+// All fields added for server-reuse are strictly additive with omitempty so
+// existing state.json files remain 100% compatible.
 type SessionState struct {
-	Session          string `json:"session"`
-	RunID            string `json:"run_id"`
-	Status           string `json:"status"` // starting, running, recovering, completed, failed, stopped
-	Restarts         int    `json:"restarts"`
-	LastHeartbeatAt  string `json:"last_heartbeat_at,omitempty"`
-	LastSyncAt       string `json:"last_sync_at,omitempty"`
-	LastExitCode     *int   `json:"last_exit_code,omitempty"`
-	LastError        string `json:"last_error,omitempty"`
-	UpdatedAt        string `json:"updated_at"`
+	Session          string      `json:"session"`
+	RunID            string      `json:"run_id"`
+	Status           string      `json:"status"` // starting, running, idle, recovering, completed, failed, stopped, detached, cancelled
+	VMState          string      `json:"vm_state,omitempty"` // starting, running, idle, recovering, stopping, stopped
+	ControlVersion   int         `json:"control_version,omitempty"`
+	GPUName          string      `json:"gpu_name,omitempty"`
+	VRAMGB           float64     `json:"vram_gb,omitempty"`
+	CURate           string      `json:"cu_rate,omitempty"`
+	JobSeq           int         `json:"job_seq,omitempty"`
+	CurrentJob       *JobRecord  `json:"current_job,omitempty"`
+	LastJob          *JobRecord  `json:"last_job,omitempty"`
+	JobHistory       []JobRecord `json:"job_history,omitempty"`
+	QueueLen         int         `json:"queue_len,omitempty"`
+	QueuePaused      bool        `json:"queue_paused,omitempty"`
+	QueuePauseReason string      `json:"queue_pause_reason,omitempty"`
+	IdleTimeoutSec   int         `json:"idle_timeout_sec,omitempty"`
+	IdleSince        string      `json:"idle_since,omitempty"`
+	IdleExpiresAt    string      `json:"idle_expires_at,omitempty"`
+	Restarts         int         `json:"restarts"`
+	LastHeartbeatAt  string      `json:"last_heartbeat_at,omitempty"`
+	LastSyncAt       string      `json:"last_sync_at,omitempty"`
+	LastExitCode     *int        `json:"last_exit_code,omitempty"`
+	LastError        string      `json:"last_error,omitempty"`
+	UpdatedAt        string      `json:"updated_at"`
 }
 
 // SessionStore manages per-session files under ~/.local/state/colab-runner/<session>.
 type SessionStore struct {
-	Session    string
-	Dir        string
-	ConfigPath string
-	StatePath  string
-	PIDPath    string
-	LogPath    string
+	Session       string
+	Dir           string
+	ConfigPath    string
+	StatePath     string
+	PIDPath       string
+	LogPath       string
+	QueuePath     string
+	QueueLockPath string
+	CommandsDir   string
+	AcksDir       string
+	JobsDir       string
 }
 
 func NewSessionStore(session string, root string) (*SessionStore, error) {
@@ -232,12 +286,17 @@ func NewSessionStore(session string, root string) (*SessionStore, error) {
 		return nil, fmt.Errorf("create state dir: %w", err)
 	}
 	return &SessionStore{
-		Session:    session,
-		Dir:        dir,
-		ConfigPath: filepath.Join(dir, "config.json"),
-		StatePath:  filepath.Join(dir, "state.json"),
-		PIDPath:    filepath.Join(dir, "watchdog.pid"),
-		LogPath:    filepath.Join(dir, "watchdog.log"),
+		Session:       session,
+		Dir:           dir,
+		ConfigPath:    filepath.Join(dir, "config.json"),
+		StatePath:     filepath.Join(dir, "state.json"),
+		PIDPath:       filepath.Join(dir, "watchdog.pid"),
+		LogPath:       filepath.Join(dir, "watchdog.log"),
+		QueuePath:     filepath.Join(dir, "queue.json"),
+		QueueLockPath: filepath.Join(dir, "queue.lock"),
+		CommandsDir:   filepath.Join(dir, "commands"),
+		AcksDir:       filepath.Join(dir, "acks"),
+		JobsDir:       filepath.Join(dir, "jobs"),
 	}, nil
 }
 

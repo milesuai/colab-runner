@@ -96,7 +96,8 @@ echo "SHA-256 verified."
 
 tar -xzf "${TMP_DIR}/${ARCHIVE}" -C "${TMP_DIR}"
 mkdir -p "${INSTALL_DIR}"
-install -m 0755 "${TMP_DIR}/${BINARY}" "${INSTALL_DIR}/${BINARY}"
+install -m 0755 "${TMP_DIR}/${BINARY}" "${INSTALL_DIR}/${BINARY}.tmp"
+mv -f "${INSTALL_DIR}/${BINARY}.tmp" "${INSTALL_DIR}/${BINARY}"
 
 echo "Installed to ${INSTALL_DIR}/${BINARY}"
 "${INSTALL_DIR}/${BINARY}" version

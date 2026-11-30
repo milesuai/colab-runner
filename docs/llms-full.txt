@@ -181,22 +181,31 @@ Provision (or attach to) a Colab VM, upload code, restore workdir from Drive, ru
 | `--git-repo` | `""` | Local git repo path to export via `git archive` (mutually exclusive with `--local-dir`) |
 | `--git-ref` | `HEAD` *(if `--git-repo` set)* | Commit SHA, branch, or tag to archive (if set without `--git-repo`, uses `.`) |
 | `--local-dir` | `""` | Local directory to tar-pack (mutually exclusive with `--git-repo`/`--git-ref`) |
-| `--setup` | `""` | Idempotent shell command run in `--workdir` on every fresh/recovered VM before `--cmd` |
+| `--name` | `""` | Optional human label for this job (shown in `status` and job history) |
+| `--setup` | `""` | Idempotent shell command run in `--workdir` on fresh/recovered VMs before `--cmd` (auto-skipped on warm VMs when setup command & dependency manifests are unchanged) |
+| `--rerun-setup` | `false` | Force re-running `--setup` even when reusing a warm VM with unchanged manifests |
 | `--remote` | `gdrive:colab-work/<session>` | Any `rclone` remote path (`gdrive:`, `gcs:`, `r2:`, `b2:`, `s3:`) |
 | `--workdir` | `/content/work` | Remote working directory on VM NVMe |
 | `--gpu` | `""` *(CPU)* | GPU or comma-separated fallback list: `T4`, `L4`, `G4`, `A100`, `H100` (e.g. `A100,L4,T4`) |
 | `--tpu` | `""` | TPU accelerator: `v5e1`, `v6e1` |
 | `--high-mem` | `false` | Request High-RAM shape (avoid on scarce `A100`/`H100` unless required) |
-| `--min-vram-gb` | `0` | Reject & retry VM if `nvidia-smi` reports `< N` GiB VRAM (e.g. `70` to force 80 GB A100) |
+| `--min-vram-gb` | `0` | Reject & retry VM if `nvidia-smi` reports `< N` GiB VRAM (e.g. `70` to force 80 GB A100); when attaching to an existing VM, fails fast without tearing it down unless `--reprovision` is passed |
+| `--reprovision` | `false` | Explicitly allow tearing down and reprovisioning an existing live VM if it fails `--gpu` / `--min-vram-gb` |
 | `--acquire-retries` | `20` | Max GPU acquisition retry rounds (`0` = retry indefinitely until `Ctrl-C` / `stop`) |
 | `--acquire-interval` | `30` | Base wait seconds between acquisition retries (backs off linearly up to `120 s`) |
+| `--bootstrap-timeout` | `600` | Max seconds for remote bootstrap/setup `colab exec` before timing out (retried once on transient socket drops) |
 | `--heartbeat-interval` | `300` | Max seconds between Jupyter kernel heartbeats |
 | `--sync-interval` | `300` | Seconds between VM-side periodic `rclone sync` runs |
 | `--poll-interval` | `30` | Seconds between health probes (effective heartbeat tick is `min(poll, heartbeat)`) |
 | `--failure-threshold` | `3` | Consecutive failed probes before checking backend & triggering recovery |
 | `--max-restarts` | `10` | Max automatic VM reprovisions/restarts before alerting & failing |
 | `--retry-nonzero` | `false` | Also retry if `--cmd` exits with a non-zero exit code (default: stop & alert immediately to avoid burning CUs on code bugs) |
-| `--keep` | `false` | Leave VM running after `--cmd` finishes (default: auto-stop to protect CUs) |
+| `--continue-on-error` | `false` | Continue running subsequent queued jobs even if a job exits non-zero (default: fail-stop & pause queue) |
+| `--idle-timeout` | `0` *(or `$COLAB_IDLE_TIMEOUT`)* | Keep VM warm with active heartbeats after job exits until TTL (e.g. `20m`, `30m`, `1h`), then auto-stop to `0.00/hr`. Values `> 60m` require `--allow-long-idle`. Post-failure idle is capped at `min(idle_timeout, 15m)`. |
+| `--allow-long-idle` | `false` | Confirm allowing `--idle-timeout > 60m` |
+| `--replace` | `false` | If a job is already running on this session, gracefully stop & replace it on the same VM |
+| `--enqueue` | `false` | If a job is already running on this session, append this job to the sequential queue |
+| `--keep` | `false` | Legacy: leave VM running after `--cmd` finishes without watchdog heartbeats (prefer `--idle-timeout`) |
 | `--no-drive-sync` | `false` | Disable `rclone` Drive sync (ephemeral testing only) |
 | `-d`, `--detach` | `false` | Run watchdog detached in background (logs to `~/.local/state/colab-runner/<session>/watchdog.log`) |
 | `--no-prevent-sleep` | `false` | Disable macOS `caffeinate -i` sleep prevention |
@@ -207,11 +216,35 @@ Provision (or attach to) a Colab VM, upload code, restore workdir from Drive, ru
 | `--slack-webhook` | `$COLAB_SLACK_WEBHOOK_URL` | Slack Incoming Webhook URL |
 | `--webhook` | `$COLAB_WEBHOOK_URL` | Discord / ntfy.sh / Slack / generic JSON webhook URL |
 
-### `colab-runner status -s <session>`
-Shows local watchdog PID/status/restarts/heartbeat/last sync, Colab backend assignment, live CU balance & burn rate, remote `tmux` health (`job` & `sync`), and the last 10 lines of `job.log`.
+### `colab-runner replace -s <session> --cmd <cmd> [flags]`
+Hot-swap the running job on an already-acquired VM without releasing the GPU or losing `/tmp` caches:
+1. Pre-validates optional `--gpu` / `--min-vram-gb` against the live VM (fails fast without touching the running job if VRAM is insufficient).
+2. Gracefully stops ONLY the active remote `tmux job` (`SIGTERM` → checkpoint wait → `flock`-locked Drive sync, unless `--no-sync`).
+3. Uploads & unpacks optional fresh code (`--local-dir` or `--git-repo`/`--git-ref`) without letting Drive restore overwrite it, skips unchanged `--setup` on the warm VM (unless `--rerun-setup` or dependency manifests changed), and launches the new command with a fresh per-job log (`logs/job-002.log`).
+4. Optional flags: `--name`, `--setup`, `--no-setup`, `--rerun-setup`, `--idle-timeout`, `--allow-long-idle`, `--clear-queue`, `--no-sync`.
 
-### `colab-runner logs -s <session> [-n 50] [-f] [--watchdog]`
-- Default: fetches remote `/content/work/.colab-runner/job.log` (over `colab exec`, never collides with SSH). Pass `-f` to poll every 5 s.
+### `colab-runner cancel -s <session> [--idle-timeout 15m] [--next] [--clear-queue] [--no-sync]`
+*(Alias: `stop-job`)* Stops **only** the active remote `tmux job` (graceful `SIGTERM` + locked Drive sync) while keeping the VM, `/tmp` caches, and watchdog heartbeats alive in `idle` state (defaults to `15m` hold if session `idle_timeout` was `0`, pauses pending queued jobs unless `--next` is passed).
+
+### `colab-runner queue <add|ls|rm|clear|resume> -s <session>`
+Run multi-stage pipelines sequentially on the exact same acquired GPU VM:
+- `queue add -s <session> --cmd <cmd> [--name ...] [--local-dir ... | --git-repo ... --git-ref ...] [--setup ...] [--rerun-setup] [--continue-on-error] [--idle-timeout ...] [--resume]` — freezes any code snapshot immediately and appends to `queue.json` (starts right away if VM is `idle`).
+- `queue ls -s <session>` — shows active job, pause status, and pending queue.
+- `queue rm -s <session> <job-id>` — removes one pending job and its staged snapshot.
+- `queue clear -s <session>` — removes all pending jobs.
+- `queue resume -s <session>` — unpauses a fail-stopped queue and immediately launches the next job if idle.
+- **Fail-stop safety:** If a job exits non-zero, the queue pauses automatically (unless `--continue-on-error`) and enters a capped `min(idle_timeout, 15m)` inspection hold (or stops immediately if `--idle-timeout 0`).
+
+### `colab-runner hold -s <session> --idle-timeout <dur> | --release`
+Set or extend the warm-idle hold timeout on a live session (e.g. `colab-runner hold -s exp --idle-timeout 30m`), or pass `--release` (`--idle-timeout 0`) to stop holding and immediately terminate if idle.
+
+### `colab-runner status -s <session>`
+Shows local watchdog PID, `vm_state` (`running` / `idle` / `stopping` / `stopped`), GPU/VRAM, live CU burn rate, current/last job, idle TTL countdown, pending queue count/pause state, heartbeat/last sync, Colab backend assignment, remote `tmux` health, and the last 10 lines of the active per-job log.
+
+### `colab-runner logs -s <session> [-n 50] [-f] [--job <id|file>] [--list-jobs] [--watchdog]`
+- Default: fetches the active per-job log (`.colab-runner/current.log`, falling back to legacy `.colab-runner/job.log`). Pass `-f` to poll every 5 s.
+- `--job <id|file>`: reads a specific historical per-job log (e.g. `--job 001` or `--job job-001.log`).
+- `--list-jobs`: lists local job history and remote `.colab-runner/logs/*.log` files.
 - `--watchdog`: reads or tails (`-f`) the local watchdog log at `~/.local/state/colab-runner/<session>/watchdog.log`.
 
 ### `colab-runner ssh -s <session> [--attach] [--ssh-key PATH]`

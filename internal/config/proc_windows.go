@@ -33,3 +33,8 @@ func TerminateProcess(pid int) error {
 	}
 	return p.Kill()
 }
+
+// WakeProcess is a no-op on Windows; the watchdog polls control files every second.
+func WakeProcess(pid int) error {
+	return nil
+}

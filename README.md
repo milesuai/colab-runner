@@ -2,6 +2,8 @@
 
 A standalone Go CLI supervisor for [`google-colab-cli`](https://github.com/googlecolab/google-colab-cli) built for long-running (12–24h+) general workloads on Google Colab.
 
+> **Full Operator & Project Integration Manual:** see [MANUAL.md](./MANUAL.md) for the complete flag reference, resumable script templates, GPU/cost strategies, storage tuning, and drop-in `AGENTS.md` / `CLAUDE.md` integration snippets for other repositories.
+
 ## Features
 
 - **Kernel Heartbeat Keep-Alive (`colab exec`):** Sends lightweight Jupyter kernel probes on a schedule so Colab keeps the VM alive even while your job runs inside `tmux` — and never holds a blocking `colab ssh` connection open (avoiding Colab's 1-SSH-session `HTTP 429` limit).

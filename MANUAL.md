@@ -1,0 +1,350 @@
+# `colab-runner` Operator & Project Integration Manual
+
+`colab-runner` is a standalone Go CLI that turns ephemeral Google Colab VMs into a reliable, unattended compute runner for **12–24h+ workloads** across any of your projects.
+
+It handles the operational plumbing once—so your individual project repos don't have to:
+- **GPU acquisition loop** with fallback ordering (`--gpu A100,L4,T4`) and post-boot `nvidia-smi` hardware/VRAM verification (`--min-vram-gb`).
+- **Single-archive code shipping** via `git archive` (`--git-repo` / `--git-ref`) or tar-packed `--local-dir`.
+- **Kernel heartbeat keep-alive** via `colab exec` (proven 13.5h+ uninterrupted on a single T4 with zero disconnects).
+- **Unattended whole-workdir save/restore** via `rclone` (`gdrive:`, `gcs:`, `r2:`, `b2:`), with anti-wipe guards, `flock` locking, and unchanged-code exclusion.
+- **Auto-resume watchdog** on unexpected VM termination/preemption + **macOS & Slack/webhook notifications**.
+- **Automatic billing protection** (`colab stop` + `0.00/hr` verification on completion, failure, or manual early stop) and **macOS sleep prevention** (`caffeinate -i`).
+
+---
+
+## 1. Architecture & Mental Model
+
+```text
+Your Mac (Local)                               Google Colab VM (Ephemeral)              Google Drive / Object Store
+────────────────                               ───────────────────────────              ───────────────────────────
+colab-runner start --detach                    tmux session "job"                       gdrive:colab-work/<session>/
+  ├─ caffeinate -i (prevents Mac idle sleep)     └─ run_job.sh -> user_cmd.sh             ├─ .colab-runner/code.tar.gz
+  ├─ Exports 1 code.tar.gz ─────────────────────────► unpacked to /content/work           ├─ checkpoints/...
+  ├─ Acquires GPU & checks nvidia-smi          tmux session "sync"                        ├─ outputs/...
+  ├─ Polls & sends kernel heartbeat (colab exec) └─ colab-runner-sync (flock, every Ns) ──► synced periodically + on exit
+  ├─ Never holds colab ssh (avoids HTTP 429)   /tmp/ (ephemeral, NOT synced)
+  ├─ Auto-reprovisions & restores on VM death    └─ HF_HOME, public datasets, sync.log
+  ├─ Sends macOS + Slack/webhook alerts
+  └─ Auto-stops VM on exit (0.00/hr verified)  colab-runner pull -s <name> ./out ◄──────── works anytime (even stopped)
+```
+
+### Division of Responsibilities
+| Owned by `colab-runner` | Owned by your project script |
+|---|---|
+| Provisioning & verifying GPU/VRAM | Saving checkpoints/outputs inside `/content/work` |
+| Unpacking repo code & restoring `/content/work` | Detecting & resuming from your latest checkpoint on startup |
+| Running `--setup` on every fresh/recovered VM | Putting large public caches/datasets in `/tmp` |
+| Keeping the Jupyter kernel alive (12–24h+) | Writing checkpoints atomically (`.tmp` → `os.replace`) |
+| Periodic + `SIGTERM` + final Drive sync | Exiting `0` on success, non-zero on real failure |
+| Detecting disconnects, reprovisioning, notifying | — |
+| Stopping the VM when done or on `colab-runner stop` | — |
+
+---
+
+## 2. Prerequisites & One-Time Host Setup
+
+1. **Install `colab-runner` binary** (installs to `~/.local/bin/colab-runner`):
+   ```bash
+   git clone https://github.com/milesuai/colab-runner.git
+   cd colab-runner
+   make install
+   colab-runner version
+   ```
+   *(Or install directly with Go: `go install github.com/milesuai/colab-runner/cmd/colab-runner@latest`.)*
+2. **Google Colab CLI (`colab`)** authenticated (`colab sessions` / `colab usage` should succeed).
+3. **`rclone` configured** at `~/.config/rclone/rclone.conf` with a remote (default `gdrive:`):
+   - **Important for Google Drive:** Always use your **own personal Google Cloud OAuth `client_id`**, never `rclone`'s shared default `client_id` (which is throttled to `<1 MiB/s` and being retired).
+   - **7-day token expiry note:** If your GCP OAuth app is in *Testing* mode, Google expires the refresh token every 7 days. To make it permanent, set **Google Auth Platform → Audience → Publishing status** to **In production** (no verification needed for personal use) and run `rclone config reconnect gdrive:`.
+   - **Need `>750 GB/24h` of new writes?** Configure a `gcs:`, `r2:`, or `b2:` remote in `rclone` and pass `--remote gcs:my-bucket/job1`.
+4. **Dedicated SSH key** (`~/.ssh/colab_ed25519`): Created automatically when you run `colab-runner ssh`. `colab-runner` never inspects or uses your other SSH keys.
+5. **Notifications (optional Slack / webhook):**
+   Add to `~/.zshrc` (keep private, never commit):
+   ```bash
+   export COLAB_SLACK_WEBHOOK_URL="https://hooks.slack.com/services/T.../B.../..."
+   # Optional: Discord, ntfy.sh, or custom HTTP JSON endpoint
+   # export COLAB_WEBHOOK_URL="https://ntfy.sh/my-topic"
+   ```
+   Verify immediately:
+   ```bash
+   source ~/.zshrc && colab-runner notify-test
+   ```
+
+---
+
+## 3. Making Any Project Ready for `colab-runner` (5 Rules)
+
+Follow these 5 conventions in any project repo so it runs unattended across restarts:
+
+### Rule 1: Separate Durable Work (`/content/work`) from Ephemeral Caches (`/tmp`)
+Your `--cmd` and `--setup` always run with `cwd = /content/work`. Everything under `/content/work` (except unchanged source files from `code.tar.gz` and excluded patterns) is synced to Google Drive.
+- **Put in `/content/work` (relative paths `./checkpoints`, `./outputs`):** checkpoints, metrics, logs, final weights, sample outputs.
+- **Put in `/tmp`:** Hugging Face model caches (`HF_HOME=/tmp/hf_cache`), public datasets (`/tmp/data`), temporary unzip scratch. Never waste Drive sync bandwidth or the 750 GB/day cap on re-downloadable public data.
+
+### Rule 2: Write Resumable, Atomic Checkpoints
+Treat every Colab VM as preemptible. On startup, check for your checkpoint; on save, write to `.tmp` then atomically `os.replace()`:
+
+```python
+import os, signal
+from pathlib import Path
+import torch
+
+os.environ.setdefault("HF_HOME", "/tmp/hf_cache")
+
+STOP_REQUESTED = False
+def _on_sig(signum, _frame):
+    global STOP_REQUESTED
+    STOP_REQUESTED = True
+
+signal.signal(signal.SIGTERM, _on_sig)
+signal.signal(signal.SIGINT, _on_sig)
+
+def atomic_save(obj, path: Path):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    torch.save(obj, tmp)
+    os.replace(tmp, path)
+
+ckpt_path = Path("checkpoints/latest.pt")
+start_step = 0
+if ckpt_path.exists():
+    ck = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+    model.load_state_dict(ck["model"])
+    optimizer.load_state_dict(ck["optimizer"])
+    start_step = ck["step"] + 1
+
+for step in range(start_step, total_steps):
+    train_one_step()
+    if STOP_REQUESTED:
+        atomic_save({"step": step, "model": model.state_dict(), "optimizer": optimizer.state_dict()}, ckpt_path)
+        raise SystemExit(143)
+    if step % save_every == 0:
+        atomic_save({"step": step, "model": model.state_dict(), "optimizer": optimizer.state_dict()}, ckpt_path)
+```
+
+*(For non-ML batch/data jobs: append completed item IDs to `outputs/done.jsonl` and skip already-present IDs on startup.)*
+
+### Rule 3: Keep `--setup` Idempotent & Fast
+When a VM restarts on a fresh host, `/content/work` is restored from Drive, **but** system Python packages (`/usr/local/lib/...`) are fresh.
+- Always install project dependencies in `--setup` using Colab's preinstalled `uv`:
+  ```bash
+  --setup "uv pip install --system -q -r requirements.txt"
+  ```
+- **Colab + `peft`/`diffusers` gotcha:** Colab images preinstall an older `torchao` (`0.10.0`) that conflicts with newer `peft`. Prefix `--setup` with:
+  ```bash
+  --setup "uv pip uninstall --system -q torchao || true; uv pip install --system -q diffusers transformers accelerate peft datasets safetensors"
+  ```
+
+### Rule 4: Flush Output (`python3 -u`)
+Always pass `-u` (or `flush=True`) so `colab-runner status` and `colab-runner logs` display real-time progress instead of buffered lines.
+
+### Rule 5: Exclude Heavy Local Junk (`.colabignore`)
+`colab-runner` already excludes `.venv/**`, `venv/**`, `__pycache__/**`, `*.pyc`, `.pytest_cache/**`, `.mypy_cache/**`, `.ruff_cache/**`, `node_modules/**`, `.git/objects/**`, `*.tmp`, and `*.partial`.
+
+If your job writes scratch folders inside `/content/work`, either add a `.colabignore` file at the root of your repo (standard `rclone` exclude syntax, one pattern per line) or pass repeatable `--exclude` flags.
+
+---
+
+## 4. Shipping Code to the VM
+
+Choose one of four modes depending on your workflow:
+
+| Mode | Flags | Best For |
+|---|---|---|
+| **Git archive (Recommended)** | `--git-repo /path/to/repo --git-ref HEAD` (or a commit SHA / tag / branch) | Clean, reproducible runs. Uses `git archive` → zero untracked/gitignored junk, pins exact commit SHA, uploads **1 `.tar.gz`** in ~1–5 s. *(Omitting `--git-repo` when `--git-ref` is set defaults `--git-repo` to `.`.)* |
+| **Local directory tar-pack** | `--local-dir /path/to/dir` | Fast iteration with **uncommitted edits** or non-git folders. Respects `.gitignore` (when inside a git repo) + excludes, packs into **1 `.tar.gz`**. |
+| **Resume existing Drive workdir** | `--remote gdrive:colab-work/<existing>` *(omit `--git-repo` & `--local-dir`)* | Continuing a previously stopped/interrupted job without overwriting its saved `code.tar.gz` or checkpoints. |
+| **Clone inside `--setup`** | `--setup "[ -d app ] \|\| git clone <url> app; ..."` | Public remote repos not checked out locally. |
+
+> **Why single-archive upload matters:** Google Drive caps individual file creation at ~`6 files/s`. `colab-runner` uploads your repo as **one** `.colab-runner/code.tar.gz`, unpacks it on every fresh VM, records a `(size, mtime_ns)` baseline, and automatically excludes unchanged source files from periodic `rclone sync`. Only new outputs and modified files are synced back to Drive.
+
+---
+
+## 5. Complete CLI Reference
+
+### `colab-runner start`
+Provision (or attach to) a Colab VM, upload code, restore workdir from Drive, run `--setup` and `--cmd` inside `tmux`, maintain kernel heartbeats, auto-recover on failure, and auto-stop on completion.
+
+| Flag | Default | Description |
+|---|---|---|
+| `-s`, `--session` | *(required)* | Unique Colab session name (also names default Drive folder & local state dir) |
+| `--cmd` | *(required)* | Shell command executed inside `--workdir` (written verbatim to `.colab-runner/user_cmd.sh`, safe with `$VAR`, quotes, pipes, subshells) |
+| `--git-repo` | `""` | Local git repo path to export via `git archive` (mutually exclusive with `--local-dir`) |
+| `--git-ref` | `HEAD` *(if `--git-repo` set)* | Commit SHA, branch, or tag to archive (if set without `--git-repo`, uses `.`) |
+| `--local-dir` | `""` | Local directory to tar-pack (mutually exclusive with `--git-repo`/`--git-ref`) |
+| `--setup` | `""` | Idempotent shell command run in `--workdir` on every fresh/recovered VM before `--cmd` |
+| `--remote` | `gdrive:colab-work/<session>` | Any `rclone` remote path (`gdrive:`, `gcs:`, `r2:`, `b2:`, `s3:`) |
+| `--workdir` | `/content/work` | Remote working directory on VM NVMe |
+| `--gpu` | `""` *(CPU)* | GPU or comma-separated fallback list: `T4`, `L4`, `G4`, `A100`, `H100` (e.g. `A100,L4,T4`) |
+| `--tpu` | `""` | TPU accelerator: `v5e1`, `v6e1` |
+| `--high-mem` | `false` | Request High-RAM shape (avoid on scarce `A100`/`H100` unless required) |
+| `--min-vram-gb` | `0` | Reject & retry VM if `nvidia-smi` reports `< N` GiB VRAM (e.g. `70` to force 80 GB A100) |
+| `--acquire-retries` | `20` | Max GPU acquisition retry rounds (`0` = retry indefinitely until `Ctrl-C` / `stop`) |
+| `--acquire-interval` | `30` | Base wait seconds between acquisition retries (backs off linearly up to `120 s`) |
+| `--heartbeat-interval` | `300` | Max seconds between Jupyter kernel heartbeats |
+| `--sync-interval` | `300` | Seconds between VM-side periodic `rclone sync` runs |
+| `--poll-interval` | `30` | Seconds between health probes (effective heartbeat tick is `min(poll, heartbeat)`) |
+| `--failure-threshold` | `3` | Consecutive failed probes before checking backend & triggering recovery |
+| `--max-restarts` | `10` | Max automatic VM reprovisions/restarts before alerting & failing |
+| `--retry-nonzero` | `false` | Also retry if `--cmd` exits with a non-zero exit code (default: stop & alert immediately to avoid burning CUs on code bugs) |
+| `--keep` | `false` | Leave VM running after `--cmd` finishes (default: auto-stop to protect CUs) |
+| `--no-drive-sync` | `false` | Disable `rclone` Drive sync (ephemeral testing only) |
+| `-d`, `--detach` | `false` | Run watchdog detached in background (logs to `~/.local/state/colab-runner/<session>/watchdog.log`) |
+| `--no-prevent-sleep` | `false` | Disable macOS `caffeinate -i` sleep prevention |
+| `--exclude` | *(repeatable)* | Extra `rclone` exclude patterns (appended to defaults) |
+| `--ssh-key` | `~/.ssh/colab_ed25519` | Dedicated SSH key path for `colab-runner ssh` |
+| `--rclone-config` | `~/.config/rclone/rclone.conf` | Path to local `rclone.conf` |
+| `--no-macos-notify` | `false` | Disable macOS Notification Center alerts |
+| `--slack-webhook` | `$COLAB_SLACK_WEBHOOK_URL` | Slack Incoming Webhook URL |
+| `--webhook` | `$COLAB_WEBHOOK_URL` | Discord / ntfy.sh / Slack / generic JSON webhook URL |
+
+### `colab-runner status -s <session>`
+Shows local watchdog PID/status/restarts/heartbeat/last sync, Colab backend assignment, live CU balance & burn rate, remote `tmux` health (`job` & `sync`), and the last 10 lines of `job.log`.
+
+### `colab-runner logs -s <session> [-n 50] [-f] [--watchdog]`
+- Default: fetches remote `/content/work/.colab-runner/job.log` (over `colab exec`, never collides with SSH). Pass `-f` to poll every 5 s.
+- `--watchdog`: reads or tails (`-f`) the local watchdog log at `~/.local/state/colab-runner/<session>/watchdog.log`.
+
+### `colab-runner ssh -s <session> [--attach] [--ssh-key PATH]`
+Opens an interactive SSH session into the VM using `~/.ssh/colab_ed25519` (auto-generated if missing).
+- Pass `--attach` to jump straight into `tmux attach -t job` (detach safely with `Ctrl-B` then `D`).
+- **Note:** Colab allows only **1** concurrent `colab ssh` connection per VM (`HTTP 429` if a second SSH opens). Because `colab-runner` uses `colab exec` for all watchdog operations, your interactive SSH slot stays free.
+
+### `colab-runner sync -s <session>`
+Triggers an immediate `flock`-locked `rclone sync` from `/content/work` to Google Drive on the running VM.
+
+### `colab-runner ls -s <session> [--path SUBPATH] [--remote REMOTE]`
+Lists files saved on Google Drive (works while running **and** after the VM stops).
+
+### `colab-runner pull -s <session> [DEST_DIR] [--path SUBPATH] [--include-meta] [--remote REMOTE]`
+Downloads outputs from Google Drive back to your Mac using multi-stream `rclone copy` (defaults to `./<session>-out`, excludes `.colab-runner/` metadata unless `--include-meta` is passed). Works anytime, even after the VM has stopped.
+
+### `colab-runner stop -s <session> [--no-sync]`
+Safely closes a job early before completion:
+1. Stops the local detached watchdog (`SIGTERM`).
+2. Sends `SIGINT`/`SIGTERM` gracefully to the remote `tmux` `job` (giving your script up to 15 s to checkpoint).
+3. Runs a final `flock`-locked `rclone sync` to Google Drive (unless `--no-sync`).
+4. Calls `colab stop -s <session>`, prints `colab usage` (`Usage rate: 0.00/hr`, `Active assignments: 0`), and sends a **Stopped Manually** notification.
+
+### `colab-runner notify-test [-s label]`
+Sends a test alert to macOS Notification Center, Slack (`$COLAB_SLACK_WEBHOOK_URL`), and/or generic webhook (`$COLAB_WEBHOOK_URL`).
+
+---
+
+## 6. GPU Strategy & Cost Control
+
+| Accelerator | Approx. Burn Rate | VRAM | Practical Notes |
+|---|---|---|---|
+| `CPU` (omit `--gpu`) | `~0.08 CCU/hr` | — | Not free (`0.08/hr`); still auto-stopped cleanly |
+| `T4` | `~1.24 CCU/hr` | 15 GiB | Best value for 12–24h runs (~17 CU per 13.5 h); occasionally busy during peak US/EU hours |
+| `L4` | `~1.71 CCU/hr` | 24 GiB | Fast Ada GPU, FP8-capable, high availability — great fallback (`--gpu T4,L4`) |
+| `A100` | `~5.4–7.5 CCU/hr` | 40 or 80 GiB | Colab assigns 40 GB or 80 GB randomly; pass `--min-vram-gb 70` to guarantee 80 GB |
+| `G4` (RTX PRO 6000) | `~8.7–10.1 CCU/hr` | 96 GiB | Huge VRAM, FP8/FP4, often better value than `H100` |
+| `H100` | `~18+ CCU/hr` | 80 GiB | Scarcest & highest burn rate; use off-peak (`02:00–08:00 UTC`) with `--acquire-retries 0` |
+
+**Tips:**
+- Use comma-separated fallbacks when flexible: `--gpu A100,L4` or `--gpu T4,L4`.
+- For unattended overnight queuing when pools are busy, set `--acquire-retries 0 --acquire-interval 30` (backs off gently to 120 s so Colab won't rate-limit you).
+- Avoid `--high-mem` unless you actually exceed standard host RAM—it narrows the available host pool.
+- Always check `colab usage` if you ever kill a foreground `colab-runner` with `Ctrl-C` (local `Ctrl-C` intentionally leaves the remote VM intact; run `colab-runner stop -s <name>` to terminate and stop billing).
+
+---
+
+## 7. Storage & Throughput Characteristics
+
+Empirically measured on Colab VMs with a personal GCP OAuth `client_id` (`rclone v1.76.0`, incompressible AES-256-CTR data):
+- **Large shard upload:** `~98 MiB/s` sustained (~`350 GiB/hr`).
+- **Fresh-VM restore:** `~124 MiB/s` sustained (peak `198 MiB/s`; ~`13.5 min` per `100 GiB`).
+- **No-op periodic sync (`--fast-list`):** `< 1 s`.
+- **Small files:** ~`6 files/s` individually vs ~`19×` faster when packed as a `.tar` (avoid writing tens of thousands of tiny loose files inside `/content/work`; bundle them into `.tar`/Parquet/SQLite/JSONL).
+- **Google Drive hard cap:** **750 GB / rolling 24h** of *new uploads* per account (downloads are ~10–13 TB/day).
+  - If a project writes **>750 GB/day**, configure a GCS (`gcs:`), Cloudflare R2 (`r2:`), or Backblaze B2 (`b2:`) remote in `rclone` and pass `--remote gcs:my-bucket/myjob`. Everything else in `colab-runner` works identically.
+
+---
+
+## 8. Common Copy-Paste Recipes
+
+### A. Quick Foreground Dev Run (Fast Feedback)
+```bash
+colab-runner start -s dev-test --gpu T4,L4 \
+  --local-dir . \
+  --setup "uv pip install --system -q -r requirements.txt" \
+  --cmd "python3 -u train.py --epochs 3"
+```
+
+### B. Overnight 12–24h Unattended Production Run
+```bash
+colab-runner start -s exp-01 \
+  --gpu A100,L4 \
+  --min-vram-gb 20 \
+  --acquire-retries 0 \
+  --acquire-interval 30 \
+  --max-restarts 25 \
+  --heartbeat-interval 300 \
+  --sync-interval 600 \
+  --poll-interval 45 \
+  --failure-threshold 3 \
+  --git-repo . --git-ref HEAD \
+  --setup "uv pip install --system -q -r requirements.txt" \
+  --cmd "python3 -u train.py" \
+  --detach
+```
+
+### C. Resuming a Previously Stopped Run Later
+Omit `--git-repo` / `--local-dir` and point to the same `-s` (or `--remote`) so existing checkpoints & `code.tar.gz` on Drive are restored untouched:
+```bash
+colab-runner start -s exp-01 --gpu T4,L4 --detach \
+  --setup "uv pip install --system -q -r requirements.txt" \
+  --cmd "python3 -u train.py"
+```
+
+### D. Retrieving Results & Cleaning Up
+```bash
+colab-runner ls -s exp-01
+colab-runner pull -s exp-01 ./results
+# Optional: pull only one subfolder or checkpoint
+colab-runner pull -s exp-01 ./best-ckpt --path checkpoints/best.pt
+# When finished with Drive storage:
+rclone purge gdrive:colab-work/exp-01
+```
+
+### E. Drop-In Snippet for Other Projects' `Makefile` or `AGENTS.md` / `CLAUDE.md`
+You can paste this block into any other repo's `AGENTS.md` / `CLAUDE.md` so coding agents use `colab-runner` properly:
+
+```markdown
+## Running GPU Jobs on Google Colab
+Use the globally installed `colab-runner` CLI (`~/.local/bin/colab-runner`) instead of raw `colab` commands:
+- Always ship clean tracked code with `--git-repo . --git-ref HEAD` (or `--local-dir .` for uncommitted tests).
+- Put checkpoints & outputs under relative paths (`./checkpoints`, `./outputs`) and large public caches in `/tmp` (`HF_HOME=/tmp/hf_cache`).
+- Make training/batch scripts resumable (atomic `.tmp` + `os.replace`, auto-load `checkpoints/latest.pt` on startup) and pass `python3 -u`.
+- Use `--gpu T4,L4` (or `--gpu A100 --min-vram-gb 70` for 80 GB A100), `--acquire-retries 0`, `--detach`, and `--setup "uv pip install --system -q ..."`.
+- Monitor with `colab-runner status -s <name>` / `colab-runner logs -s <name>`, retrieve results with `colab-runner pull -s <name> ./out`, and stop early with `colab-runner stop -s <name>`.
+```
+
+---
+
+## 9. State Files & Troubleshooting
+
+### Local State (`~/.local/state/colab-runner/<session>/`)
+- `config.json` — full resolved `RunConfig` (including pinned `git_commit`, `remote`, `run_id`)
+- `state.json` — current status (`starting`, `running`, `recovering`, `completed`, `failed`, `stopped`, `detached`, `cancelled`), restart count, last heartbeat, last sync, last exit code
+- `watchdog.pid` — PID of active local watchdog
+- `watchdog.log` — full timestamped local watchdog timeline
+- `code.tar.gz` — cached copy of the last exported code archive
+
+### Remote State (`/content/work/.colab-runner/` & `/tmp/`)
+- `/content/work/.colab-runner/restored.ok` — safety sentinel (prevents an empty VM from wiping Drive)
+- `/content/work/.colab-runner/job.log` — combined stdout+stderr of your command
+- `/content/work/.colab-runner/status.json` — atomic `{run_id, exit_code, finished_at}`
+- `/content/work/.colab-runner/last_sync.txt` — UTC timestamp of last successful Drive sync
+- `/tmp/colab-runner-sync.log` — `rclone sync` log (stored in `/tmp` so sync never races on its own log)
+
+### Troubleshooting
+
+| Symptom | Cause & Fix |
+|---|---|
+| `rclone` returns `invalid_grant` / `token expired` after 7 days | Your GCP OAuth app is still in *Testing* mode. Switch it to **In production** in Google Cloud Console → Google Auth Platform → Audience, then run `rclone config reconnect gdrive:`. |
+| `rclone` slow (`<1 MiB/s`) or `403 Quota exceeded (project_number:202264815644)` | Using `rclone`'s retiring shared `client_id`. Configure your own free personal GCP Desktop `client_id` via `rclone config update gdrive client_id ... client_secret ...`. |
+| `HTTP 429: Already-active SSH session` | Another `colab ssh` terminal is open to that VM. Close the other SSH session and retry (watchdog probes use `colab exec` and never cause this). |
+| `ImportError: Found an incompatible version of torchao` | Colab's preinstalled `torchao==0.10.0` clashes with latest `peft`. Add `uv pip uninstall --system -q torchao \|\| true` to `--setup`. |
+| `colab-runner start` stuck on `acquiring VM` | Colab's requested GPU pool is temporarily out of capacity. Pass a fallback list (`--gpu A100,L4,T4`), drop `--high-mem`, or let `--acquire-retries 0` wait for off-peak capacity. |
+| Want to verify zero active billing | Run `colab usage` and confirm `Usage rate: 0.00/hr` and `Active assignments: 0`. |

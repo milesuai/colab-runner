@@ -1,0 +1,151 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag in SemVer format (e.g. v0.1.0)'
+        required: true
+        type: string
+      prerelease:
+        description: 'Mark release as pre-release'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build and publish release
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Resolve release tag
+        id: meta
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -eu
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            TAG="$INPUT_TAG"
+          else
+            TAG="$REF_NAME"
+          fi
+          case "$TAG" in
+            v[0-9]*.[0-9]*.[0-9]*) ;;
+            *)
+              echo "Invalid SemVer tag: $TAG (expected vX.Y.Z)" >&2
+              exit 1
+              ;;
+          esac
+          VERSION="${TAG#v}"
+          DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "date=${DATE}" >> "$GITHUB_OUTPUT"
+          echo "Releasing ${TAG} (version ${VERSION}, commit ${GITHUB_SHA})"
+
+      - name: Run vet and unit tests
+        run: |
+          go vet ./...
+          go test -race ./...
+
+      - name: Build cross-platform release archives
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          BUILD_DATE: ${{ steps.meta.outputs.date }}
+        run: |
+          set -eu
+          rm -rf dist
+          mkdir -p dist
+
+          LDFLAGS="-s -w -X main.version=${VERSION} -X main.commit=${GITHUB_SHA} -X main.date=${BUILD_DATE}"
+
+          for target in darwin/arm64 darwin/amd64 linux/amd64 linux/arm64 windows/amd64; do
+            GOOS="${target%/*}"
+            GOARCH="${target#*/}"
+            STAGE="dist/stage_${GOOS}_${GOARCH}"
+            mkdir -p "$STAGE"
+
+            BIN_NAME="colab-runner"
+            [ "$GOOS" = "windows" ] && BIN_NAME="colab-runner.exe"
+
+            echo "Building ${GOOS}/${GOARCH}..."
+            CGO_ENABLED=0 GOOS="$GOOS" GOARCH="$GOARCH" \
+              go build -trimpath -ldflags="$LDFLAGS" -o "${STAGE}/${BIN_NAME}" ./cmd/colab-runner
+
+            cp LICENSE README.md MANUAL.md "$STAGE/"
+
+            ARCHIVE_BASE="colab-runner_${VERSION}_${GOOS}_${GOARCH}"
+            if [ "$GOOS" = "windows" ]; then
+              (cd "$STAGE" && zip -q -r "../${ARCHIVE_BASE}.zip" .)
+            else
+              tar -C "$STAGE" -czf "dist/${ARCHIVE_BASE}.tar.gz" .
+            fi
+            rm -rf "$STAGE"
+          done
+
+          (cd dist && sha256sum colab-runner_* | sort -k2 > checksums.txt)
+          cat dist/checksums.txt
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          PRERELEASE: ${{ inputs.prerelease || false }}
+        run: |
+          set -eu
+          NOTES_FILE="dist/release_notes.md"
+          cat > "$NOTES_FILE" <<EOF
+          ## Install / Download
+
+          ### Quick Install (macOS & Linux)
+          \`\`\`bash
+          curl -fsSL https://milesuai.github.io/colab-runner/install.sh | VERSION=${TAG} sh
+          \`\`\`
+
+          ### Go Install
+          \`\`\`bash
+          go install github.com/milesuai/colab-runner/cmd/colab-runner@${TAG}
+          \`\`\`
+
+          ### Direct Binaries & Checksums
+          Download the archive for your OS/architecture below and verify against \`checksums.txt\`.
+
+          - **Docs (Human & AI Agents):** https://milesuai.github.io/colab-runner/
+          - **Agent Reference (\`llms.txt\`):** https://milesuai.github.io/colab-runner/llms.txt
+          EOF
+
+          PRE_FLAG=""
+          if [ "$PRERELEASE" = "true" ] || echo "$TAG" | grep -q '-'; then
+            PRE_FLAG="--prerelease"
+          fi
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/colab-runner_* dist/checksums.txt --clobber
+          else
+            gh release create "$TAG" \
+              dist/colab-runner_* dist/checksums.txt \
+              --target "$GITHUB_SHA" \
+              --title "colab-runner ${TAG}" \
+              --notes-file "$NOTES_FILE" \
+              --generate-notes \
+              $PRE_FLAG
+          fi

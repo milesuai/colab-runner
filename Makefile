@@ -1,10 +1,14 @@
 BINARY := colab-runner
 INSTALL_DIR := $(HOME)/.local/bin
+VERSION ?= $(shell git describe --tags --exact-match 2>/dev/null || echo 0.1.0-dev)
+COMMIT ?= $(shell git rev-parse --short HEAD 2>/dev/null || echo none)
+DATE ?= $(shell date -u +%Y-%m-%dT%H:%M:%SZ)
+LDFLAGS := -s -w -X main.version=$(VERSION) -X main.commit=$(COMMIT) -X main.date=$(DATE)
 
-.PHONY: build install test vet clean
+.PHONY: build install test vet clean release-local
 
 build:
-	go build -o bin/$(BINARY) ./cmd/colab-runner
+	go build -ldflags "$(LDFLAGS)" -o bin/$(BINARY) ./cmd/colab-runner
 
 install: build
 	mkdir -p $(INSTALL_DIR)
@@ -17,4 +21,4 @@ vet:
 	go vet ./...
 
 clean:
-	rm -rf bin
+	rm -rf bin dist

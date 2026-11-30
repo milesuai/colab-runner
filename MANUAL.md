@@ -45,12 +45,11 @@ colab-runner start --detach                    tmux session "job"               
 
 1. **Install `colab-runner` binary** (installs to `~/.local/bin/colab-runner`):
    ```bash
-   git clone https://github.com/milesuai/colab-runner.git
-   cd colab-runner
-   make install
+   # Prebuilt binary (macOS & Linux, verifies SHA-256 against GitHub Releases)
+   curl -fsSL https://milesuai.github.io/colab-runner/install.sh | sh
    colab-runner version
    ```
-   *(Or install directly with Go: `go install github.com/milesuai/colab-runner/cmd/colab-runner@latest`.)*
+   *(Or install via Go: `go install github.com/milesuai/colab-runner/cmd/colab-runner@latest`, download an archive from [GitHub Releases](https://github.com/milesuai/colab-runner/releases), or build from source with `git clone https://github.com/milesuai/colab-runner.git && cd colab-runner && make install`.)*
 2. **Google Colab CLI (`colab`)** authenticated (`colab sessions` / `colab usage` should succeed).
 3. **`rclone` configured** at `~/.config/rclone/rclone.conf` with a remote (default `gdrive:`):
    - **Important for Google Drive:** Always use your **own personal Google Cloud OAuth `client_id`**, never `rclone`'s shared default `client_id` (which is throttled to `<1 MiB/s` and being retired).

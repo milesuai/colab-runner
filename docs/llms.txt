@@ -1,0 +1,56 @@
+# colab-runner
+
+> Standalone Go CLI watchdog & Google Drive/object-store workdir synchronizer for running reliable 12–24h+ unattended GPU/TPU workloads on Google Colab via `google-colab-cli`.
+
+## Machine-Readable Docs for AI Agents
+- [Full Operator Manual (Markdown)](https://milesuai.github.io/colab-runner/llms-full.txt): Complete flag reference, resumable script templates, GPU/cost tables, storage benchmarks, and troubleshooting.
+- [Agent Skill File (SKILL.md)](https://milesuai.github.io/colab-runner/SKILL.md): Drop-in skill file (with YAML frontmatter) for Claude Code, Codex, Cursor, and Antigravity.
+- [Human Documentation Site](https://milesuai.github.io/colab-runner/): Interactive command builder, architecture diagram, and release downloads.
+- [Installer Script (POSIX sh)](https://milesuai.github.io/colab-runner/install.sh): Auto-detects OS/arch, verifies SHA-256 checksum, installs into `~/.local/bin/colab-runner`.
+- [GitHub Repository](https://github.com/milesuai/colab-runner)
+- [GitHub Releases](https://github.com/milesuai/colab-runner/releases)
+
+## Install
+
+```bash
+# macOS / Linux prebuilt binary (verifies SHA-256)
+curl -fsSL https://milesuai.github.io/colab-runner/install.sh | sh
+
+# Or install via Go
+go install github.com/milesuai/colab-runner/cmd/colab-runner@latest
+```
+
+## Core Rules When Using colab-runner
+
+1. **Never use raw `colab` commands for long jobs.** Always launch through `colab-runner start` so kernel heartbeats (`colab exec`), periodic `flock`-locked `rclone` sync, auto-resume, macOS `caffeinate`, and auto-stop (`0.00/hr`) are guaranteed.
+2. **Separate durable outputs from ephemeral caches.** Your command runs in `/content/work`. Save checkpoints/outputs under relative paths (`./checkpoints`, `./outputs`). Put large public caches/datasets in `/tmp` (e.g. `HF_HOME=/tmp/hf_cache`, `/tmp/data`).
+3. **Make scripts resumable & atomic.** Auto-load latest checkpoint on startup, write checkpoints to `.tmp` then `os.replace()`, handle `SIGTERM`, and run Python unbuffered (`python3 -u`).
+4. **Ship code as 1 archive.** Use `--git-repo . --git-ref HEAD` for clean tracked commits or `--local-dir .` for uncommitted edits. Omit both when resuming an existing Drive workdir.
+5. **Keep `--setup` idempotent.** Reinstall Python packages on every fresh/recovered VM with `uv pip install --system -q ...`. For `peft`/`diffusers`, prefix with `uv pip uninstall --system -q torchao || true;`.
+
+## Essential Commands
+
+```bash
+# Start unattended GPU run (with fallback & overnight retry)
+colab-runner start -s myjob \
+  --gpu A100,L4 --acquire-retries 0 --detach \
+  --git-repo . --git-ref HEAD \
+  --setup "uv pip install --system -q -r requirements.txt" \
+  --cmd "python3 -u train.py"
+
+# Monitor (uses colab exec — never blocks SSH slot)
+colab-runner status -s myjob
+colab-runner logs -s myjob -n 80
+colab-runner logs -s myjob --watchdog -f
+
+# Interactive shell / tmux attach (isolated ~/.ssh/colab_ed25519 key)
+colab-runner ssh -s myjob --attach
+
+# Trigger immediate Drive sync / inspect / download outputs (works even after VM stops)
+colab-runner sync -s myjob
+colab-runner ls -s myjob
+colab-runner pull -s myjob ./results
+
+# Graceful stop + final Drive sync + terminate VM + confirm 0.00/hr billing
+colab-runner stop -s myjob
+```

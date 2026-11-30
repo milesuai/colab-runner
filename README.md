@@ -2,7 +2,10 @@
 
 A standalone Go CLI supervisor for [`google-colab-cli`](https://github.com/googlecolab/google-colab-cli) built for long-running (12–24h+) general workloads on Google Colab.
 
-> **Full Operator & Project Integration Manual:** see [MANUAL.md](./MANUAL.md) for the complete flag reference, resumable script templates, GPU/cost strategies, storage tuning, and drop-in `AGENTS.md` / `CLAUDE.md` integration snippets for other repositories.
+- **Docs Site (Humans & AI Agents):** https://milesuai.github.io/colab-runner/
+- **For AI Agents:** [`llms.txt`](https://milesuai.github.io/colab-runner/llms.txt) · [`llms-full.txt`](https://milesuai.github.io/colab-runner/llms-full.txt) · [`SKILL.md`](https://milesuai.github.io/colab-runner/SKILL.md)
+- **Full Operator Manual:** [MANUAL.md](./MANUAL.md)
+- **Prebuilt Binaries:** [GitHub Releases](https://github.com/milesuai/colab-runner/releases)
 
 ## Features
 
@@ -20,15 +23,29 @@ A standalone Go CLI supervisor for [`google-colab-cli`](https://github.com/googl
 - **macOS Overnight Sleep Prevention:** Automatically runs `caffeinate -i -w <pid>` on macOS (disable with `--no-prevent-sleep`) so idle sleep won't pause heartbeats during 12–24h runs while still allowing your display to sleep.
 - **Dedicated SSH Key Isolation:** `colab-runner ssh` uses `~/.ssh/colab_ed25519` exclusively and never touches your other SSH keys.
 
-## Build & Install
+## Install & Download
 
 ```bash
-# Install directly with Go
+# 1. Prebuilt binary installer (macOS & Linux, verifies SHA-256)
+curl -fsSL https://milesuai.github.io/colab-runner/install.sh | sh
+
+# 2. Or install directly with Go (1.24+)
 go install github.com/milesuai/colab-runner/cmd/colab-runner@latest
 
-# Or clone and install into ~/.local/bin/colab-runner
+# 3. Or build from source into ~/.local/bin/colab-runner
 make install
 colab-runner version
+```
+
+Prebuilt archives for `darwin/arm64`, `darwin/amd64`, `linux/amd64`, `linux/arm64`, `windows/amd64`, and `checksums.txt` are published automatically on [GitHub Releases](https://github.com/milesuai/colab-runner/releases).
+
+## Cutting a New Release
+
+Push a SemVer tag (or trigger **Actions → Release → Run workflow** in GitHub):
+
+```bash
+git tag v0.1.0
+git push origin v0.1.0
 ```
 
 ## Quick Start

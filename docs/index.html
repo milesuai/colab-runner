@@ -1,0 +1,624 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>colab-runner — Unattended 12–24h+ Google Colab Watchdog &amp; Workdir Sync</title>
+  <meta name="description" content="Standalone Go CLI supervisor for google-colab-cli: kernel heartbeats, rclone Drive/object-store sync, GPU fallback retries, auto-resume, and billing protection. Docs for humans and AI agents." />
+  <link rel="alternate" type="text/plain" title="LLM Documentation Index (llms.txt)" href="./llms.txt" />
+  <link rel="alternate" type="text/plain" title="Full LLM Manual (llms-full.txt)" href="./llms-full.txt" />
+  <link rel="stylesheet" href="./style.css" />
+</head>
+<body>
+  <header class="site-header">
+    <div class="container header-inner">
+      <a class="brand" href="#">
+        <span class="brand-mark">cr</span>
+        <span>colab-runner</span>
+      </a>
+      <nav class="nav-links" aria-label="Primary">
+        <a href="#install">Install</a>
+        <a href="#builder">Builder</a>
+        <a href="#architecture">Architecture</a>
+        <a href="#rules">5 Rules</a>
+        <a href="#cli">CLI</a>
+        <a href="#gpus">GPUs</a>
+        <a href="#agents">For Agents</a>
+        <a href="#releases">CI &amp; Releases</a>
+      </nav>
+      <div class="header-actions">
+        <button id="theme-toggle" class="btn btn-ghost" type="button">Light</button>
+        <a class="btn" href="https://github.com/milesuai/colab-runner/releases" target="_blank" rel="noopener">Releases</a>
+        <a class="btn btn-primary" href="https://github.com/milesuai/colab-runner" target="_blank" rel="noopener">GitHub</a>
+      </div>
+    </div>
+  </header>
+
+  <main>
+    <!-- HERO -->
+    <section class="hero" id="install">
+      <div class="container">
+        <div class="hero-top">
+          <div class="badges">
+            <span class="badge badge-accent" id="latest-version-badge">Standalone Go CLI</span>
+            <span class="badge badge-success">Proven 13.5h+ Continuous Run</span>
+            <span class="badge">MIT License</span>
+          </div>
+          <div class="audience-switch" role="tablist" aria-label="Documentation audience">
+            <button class="audience-btn active" type="button" data-audience="human">For Humans</button>
+            <button class="audience-btn" type="button" data-audience="agent">For AI Agents</button>
+          </div>
+        </div>
+
+        <h1>Turn ephemeral Google Colab VMs into reliable 12–24h+ compute runners.</h1>
+        <p class="hero-lead">
+          <code>colab-runner</code> wraps <code>google-colab-cli</code> with kernel heartbeats, single-archive code upload,
+          locked <code>rclone</code> Drive/object-store sync, GPU fallback retries, automatic disconnect recovery,
+          notifications, and guaranteed <code>0.00/hr</code> auto-stop billing protection.
+        </p>
+
+        <!-- HUMAN HERO PANEL -->
+        <div class="hero-panel" id="panel-human" data-tab-group>
+          <div class="tabs">
+            <button class="tab-btn active" type="button" data-tab="script">Quick Install (macOS / Linux)</button>
+            <button class="tab-btn" type="button" data-tab="download">Download Binaries</button>
+            <button class="tab-btn" type="button" data-tab="go">Go Install</button>
+            <button class="tab-btn" type="button" data-tab="source">From Source</button>
+          </div>
+
+          <div data-tab-pane="script">
+            <p style="margin:0 0 8px;color:var(--text-muted);font-size:0.9rem;">
+              Auto-detects OS/architecture, downloads the latest GitHub Release archive, verifies SHA-256 checksum, and installs into <code>~/.local/bin/colab-runner</code>.
+            </p>
+            <div class="code-block"><pre>curl -fsSL https://milesuai.github.io/colab-runner/install.sh | sh</pre></div>
+            <p style="margin:8px 0 0;color:var(--text-muted);font-size:0.84rem;">
+              Pin a version with <code>VERSION=v0.1.0</code> or change target directory with <code>INSTALL_DIR=/usr/local/bin</code>.
+            </p>
+          </div>
+
+          <div data-tab-pane="download" class="hidden">
+            <p style="margin:0;color:var(--text-muted);font-size:0.9rem;">
+              Prebuilt static binaries are published automatically by GitHub Actions on every tagged release:
+            </p>
+            <div class="download-grid">
+              <a class="download-card" data-asset-suffix="darwin_arm64.tar.gz" href="https://github.com/milesuai/colab-runner/releases/latest" target="_blank" rel="noopener">
+                <strong>macOS (Apple Silicon)</strong>
+                <span>darwin_arm64.tar.gz</span>
+              </a>
+              <a class="download-card" data-asset-suffix="darwin_amd64.tar.gz" href="https://github.com/milesuai/colab-runner/releases/latest" target="_blank" rel="noopener">
+                <strong>macOS (Intel)</strong>
+                <span>darwin_amd64.tar.gz</span>
+              </a>
+              <a class="download-card" data-asset-suffix="linux_amd64.tar.gz" href="https://github.com/milesuai/colab-runner/releases/latest" target="_blank" rel="noopener">
+                <strong>Linux (x86_64)</strong>
+                <span>linux_amd64.tar.gz</span>
+              </a>
+              <a class="download-card" data-asset-suffix="linux_arm64.tar.gz" href="https://github.com/milesuai/colab-runner/releases/latest" target="_blank" rel="noopener">
+                <strong>Linux (ARM64)</strong>
+                <span>linux_arm64.tar.gz</span>
+              </a>
+              <a class="download-card" data-asset-suffix="windows_amd64.zip" href="https://github.com/milesuai/colab-runner/releases/latest" target="_blank" rel="noopener">
+                <strong>Windows (x86_64)</strong>
+                <span>windows_amd64.zip</span>
+              </a>
+              <a class="download-card" data-asset-suffix="checksums.txt" href="https://github.com/milesuai/colab-runner/releases/latest" target="_blank" rel="noopener">
+                <strong>SHA-256 Checksums</strong>
+                <span>checksums.txt</span>
+              </a>
+            </div>
+            <div class="release-meta">
+              <span id="release-meta-text">Download archives and <code>checksums.txt</code> from <a href="https://github.com/milesuai/colab-runner/releases" target="_blank" rel="noopener">GitHub Releases →</a></span>
+            </div>
+          </div>
+
+          <div data-tab-pane="go" class="hidden">
+            <p style="margin:0 0 8px;color:var(--text-muted);font-size:0.9rem;">
+              Requires Go 1.24+:
+            </p>
+            <div class="code-block"><pre>go install github.com/milesuai/colab-runner/cmd/colab-runner@latest
+colab-runner version</pre></div>
+          </div>
+
+          <div data-tab-pane="source" class="hidden">
+            <div class="code-block"><pre>git clone https://github.com/milesuai/colab-runner.git
+cd colab-runner
+make install
+colab-runner version</pre></div>
+          </div>
+        </div>
+
+        <!-- AGENT HERO PANEL -->
+        <div class="hero-panel hidden" id="panel-agent">
+          <p style="margin:0 0 6px;font-weight:600;">Machine-Readable Endpoints (Zero HTML Noise)</p>
+          <p style="margin:0 0 12px;color:var(--text-muted);font-size:0.9rem;">
+            Point Claude Code, Codex, Cursor, Antigravity, or any MCP/web-capable agent to these plain-text URLs:
+          </p>
+          <div class="endpoint-grid">
+            <a class="endpoint-card" href="./llms.txt">
+              <span class="ep-path">/llms.txt</span>
+              <span class="ep-desc">Concise index, 5 rules, install &amp; essential CLI commands (~2 KB).</span>
+            </a>
+            <a class="endpoint-card" href="./llms-full.txt">
+              <span class="ep-path">/llms-full.txt</span>
+              <span class="ep-desc">Complete self-contained Markdown manual with all flags &amp; templates.</span>
+            </a>
+            <a class="endpoint-card" href="./SKILL.md">
+              <span class="ep-path">/SKILL.md</span>
+              <span class="ep-desc">Drop-in Agent Skill file with YAML frontmatter for project/global skills.</span>
+            </a>
+            <a class="endpoint-card" href="./install.sh">
+              <span class="ep-path">/install.sh</span>
+              <span class="ep-desc">POSIX installer script with SHA-256 verification.</span>
+            </a>
+          </div>
+          <p style="margin:6px 0 4px;font-size:0.86rem;font-weight:600;">Install as a local Agent Skill in any repository:</p>
+          <div class="code-block"><pre>mkdir -p .agents/skills/colab-runner
+curl -fsSL https://milesuai.github.io/colab-runner/SKILL.md -o .agents/skills/colab-runner/SKILL.md</pre></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- INTERACTIVE COMMAND BUILDER -->
+    <section class="doc-section" id="builder">
+      <div class="container">
+        <div class="section-header">
+          <span class="section-kicker">Interactive Quick Start</span>
+          <h2>Command Builder</h2>
+          <p>Configure your GPU fallback order, code shipping mode, setup, and command to generate a ready-to-run invocation.</p>
+        </div>
+
+        <div class="card">
+          <div class="builder-grid">
+            <div class="field">
+              <label for="b-session">Session Name (-s)</label>
+              <input id="b-session" type="text" value="exp-01" />
+            </div>
+            <div class="field">
+              <label for="b-gpu">GPU Fallback (--gpu)</label>
+              <select id="b-gpu">
+                <option value="T4,L4">T4,L4 (Best value overnight)</option>
+                <option value="A100,L4">A100,L4 (High compute + fallback)</option>
+                <option value="A100">A100 only</option>
+                <option value="L4">L4 (24 GiB Ada)</option>
+                <option value="G4">G4 (96 GiB RTX PRO 6000)</option>
+                <option value="H100">H100 (80 GiB)</option>
+                <option value="CPU">CPU (no --gpu)</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="b-code-mode">Code Shipping Mode</label>
+              <select id="b-code-mode">
+                <option value="git">Git archive (--git-repo . --git-ref HEAD)</option>
+                <option value="local">Local dir (--local-dir ., includes uncommitted)</option>
+                <option value="resume">Resume existing Drive workdir</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="b-setup">Setup Command (--setup)</label>
+              <input id="b-setup" type="text" value="uv pip install --system -q -r requirements.txt" />
+            </div>
+            <div class="field" style="grid-column: 1 / -1;">
+              <label for="b-cmd">Job Command (--cmd)</label>
+              <input id="b-cmd" type="text" value="python3 -u train.py" />
+            </div>
+          </div>
+
+          <div class="checks-row">
+            <label><input id="b-detach" type="checkbox" checked /> Run detached (<code>--detach</code>)</label>
+            <label><input id="b-retry-inf" type="checkbox" checked /> Retry capacity indefinitely (<code>--acquire-retries 0</code>)</label>
+            <label><input id="b-min-vram" type="checkbox" /> Force 80 GB GPU (<code>--min-vram-gb 70</code>)</label>
+          </div>
+
+          <div class="code-block"><pre id="builder-output"></pre></div>
+
+          <div class="grid-3" style="margin-top:16px;">
+            <div>
+              <strong style="font-size:0.86rem;">Monitor status &amp; logs</strong>
+              <div class="code-block"><pre>colab-runner status -s exp-01
+colab-runner logs -s exp-01 -f</pre></div>
+            </div>
+            <div>
+              <strong style="font-size:0.86rem;">Pull outputs anytime</strong>
+              <div class="code-block"><pre>colab-runner ls -s exp-01
+colab-runner pull -s exp-01 ./results</pre></div>
+            </div>
+            <div>
+              <strong style="font-size:0.86rem;">Stop early &amp; verify 0.00/hr</strong>
+              <div class="code-block"><pre>colab-runner stop -s exp-01</pre></div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ARCHITECTURE -->
+    <section class="doc-section" id="architecture">
+      <div class="container">
+        <div class="section-header">
+          <span class="section-kicker">Mental Model</span>
+          <h2>Architecture &amp; Division of Responsibilities</h2>
+          <p><code>colab-runner</code> handles provisioning, heartbeats, Drive synchronization, disconnect recovery, and billing shutoff—so your project scripts only need to save checkpoints inside <code>/content/work</code>.</p>
+        </div>
+
+        <div class="diagram-box">
+          <svg viewBox="0 0 960 270" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="colab-runner architecture diagram">
+            <defs>
+              <marker id="arr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                <path d="M 0 1 L 10 5 L 0 9 z" fill="#38bdf8" />
+              </marker>
+              <marker id="arr-amber" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                <path d="M 0 1 L 10 5 L 0 9 z" fill="#f59e0b" />
+              </marker>
+            </defs>
+
+            <!-- Local Machine -->
+            <rect x="14" y="18" width="275" height="234" rx="12" fill="#111827" stroke="#334155" stroke-width="1.5" />
+            <text x="32" y="45" fill="#f59e0b" font-family="ui-monospace, monospace" font-size="13" font-weight="700">LOCAL HOST (macOS / Linux)</text>
+            <text x="32" y="72" fill="#e2e8f0" font-family="ui-monospace, monospace" font-size="12">colab-runner start --detach</text>
+            <text x="32" y="96" fill="#94a3b8" font-family="sans-serif" font-size="12">• caffeinate -i (prevents Mac sleep)</text>
+            <text x="32" y="118" fill="#94a3b8" font-family="sans-serif" font-size="12">• Exports 1 code.tar.gz archive</text>
+            <text x="32" y="140" fill="#94a3b8" font-family="sans-serif" font-size="12">• GPU fallback + nvidia-smi check</text>
+            <text x="32" y="162" fill="#94a3b8" font-family="sans-serif" font-size="12">• Heartbeats via colab exec (no SSH)</text>
+            <text x="32" y="184" fill="#94a3b8" font-family="sans-serif" font-size="12">• Auto-reprovisions on VM death</text>
+            <text x="32" y="206" fill="#94a3b8" font-family="sans-serif" font-size="12">• macOS + Slack / webhook alerts</text>
+            <text x="32" y="228" fill="#34d399" font-family="sans-serif" font-size="12">• Auto-stops VM (0.00/hr verified)</text>
+
+            <!-- Colab VM -->
+            <rect x="345" y="18" width="275" height="234" rx="12" fill="#111827" stroke="#38bdf8" stroke-width="1.5" />
+            <text x="363" y="45" fill="#38bdf8" font-family="ui-monospace, monospace" font-size="13" font-weight="700">GOOGLE COLAB VM (Ephemeral)</text>
+            <rect x="363" y="60" width="239" height="62" rx="8" fill="#0f172a" stroke="#334155" />
+            <text x="375" y="81" fill="#e2e8f0" font-family="ui-monospace, monospace" font-size="12">tmux: job  (/content/work)</text>
+            <text x="375" y="102" fill="#94a3b8" font-family="sans-serif" font-size="11.5">run_job.sh → --setup → user_cmd.sh</text>
+
+            <rect x="363" y="132" width="239" height="52" rx="8" fill="#0f172a" stroke="#334155" />
+            <text x="375" y="153" fill="#e2e8f0" font-family="ui-monospace, monospace" font-size="12">tmux: sync</text>
+            <text x="375" y="172" fill="#94a3b8" font-family="sans-serif" font-size="11.5">flock + rclone sync (restored.ok guard)</text>
+
+            <rect x="363" y="194" width="239" height="44" rx="8" fill="#0f172a" stroke="#334155" stroke-dasharray="4 3" />
+            <text x="375" y="214" fill="#cbd5e1" font-family="ui-monospace, monospace" font-size="11.5">/tmp/ (ephemeral, NOT synced)</text>
+            <text x="375" y="230" fill="#94a3b8" font-family="sans-serif" font-size="11">HF_HOME, public datasets, sync.log</text>
+
+            <!-- Drive / Object Store -->
+            <rect x="676" y="18" width="270" height="234" rx="12" fill="#111827" stroke="#34d399" stroke-width="1.5" />
+            <text x="694" y="45" fill="#34d399" font-family="ui-monospace, monospace" font-size="13" font-weight="700">DRIVE / GCS / R2 / B2</text>
+            <text x="694" y="74" fill="#e2e8f0" font-family="ui-monospace, monospace" font-size="12">gdrive:colab-work/&lt;session&gt;/</text>
+            <text x="694" y="102" fill="#94a3b8" font-family="ui-monospace, monospace" font-size="11.5">├─ .colab-runner/code.tar.gz</text>
+            <text x="694" y="124" fill="#94a3b8" font-family="ui-monospace, monospace" font-size="11.5">├─ .colab-runner/job.log</text>
+            <text x="694" y="146" fill="#94a3b8" font-family="ui-monospace, monospace" font-size="11.5">├─ checkpoints/latest.pt</text>
+            <text x="694" y="168" fill="#94a3b8" font-family="ui-monospace, monospace" font-size="11.5">└─ outputs/...</text>
+            <text x="694" y="206" fill="#cbd5e1" font-family="sans-serif" font-size="11.5">Pull anytime (even after VM stops):</text>
+            <text x="694" y="226" fill="#34d399" font-family="ui-monospace, monospace" font-size="11.5">colab-runner pull -s &lt;name&gt;</text>
+
+            <!-- Arrows -->
+            <line x1="291" y1="92" x2="341" y2="92" stroke="#38bdf8" stroke-width="2" marker-end="url(#arr)" />
+            <text x="295" y="83" fill="#38bdf8" font-family="ui-monospace, monospace" font-size="10">exec</text>
+            <line x1="622" y1="158" x2="672" y2="158" stroke="#f59e0b" stroke-width="2" marker-end="url(#arr-amber)" marker-start="url(#arr-amber)" />
+            <text x="625" y="148" fill="#f59e0b" font-family="ui-monospace, monospace" font-size="10">rclone</text>
+          </svg>
+        </div>
+      </div>
+    </section>
+
+    <!-- 5 RULES -->
+    <section class="doc-section" id="rules">
+      <div class="container">
+        <div class="section-header">
+          <span class="section-kicker">Project Conventions</span>
+          <h2>5 Rules for Unattended Resumable Jobs</h2>
+          <p>Follow these 5 conventions in any ML, imagegen, or batch repo so <code>colab-runner</code> can recover seamlessly across VM restarts.</p>
+        </div>
+
+        <div class="grid-3">
+          <div class="card">
+            <h3>1. Durable vs. Ephemeral</h3>
+            <p>Your command runs in <code>/content/work</code>. Save checkpoints &amp; outputs to relative paths (<code>./checkpoints</code>, <code>./outputs</code>). Put public caches &amp; datasets in <code>/tmp</code> (<code>HF_HOME=/tmp/hf_cache</code>).</p>
+          </div>
+          <div class="card">
+            <h3>2. Atomic Checkpoints</h3>
+            <p>Auto-load your latest checkpoint on startup. Always save to <code>.tmp</code> then <code>os.replace()</code> so periodic <code>rclone sync</code> never captures a half-written file. Trap <code>SIGTERM</code>.</p>
+          </div>
+          <div class="card">
+            <h3>3. Idempotent <code>--setup</code></h3>
+            <p>Fresh VMs restore <code>/content/work</code>, not system Python packages. Reinstall via <code>uv pip install --system -q ...</code>. For <code>peft</code>/<code>diffusers</code>, uninstall Colab's older <code>torchao</code> first.</p>
+          </div>
+          <div class="card">
+            <h3>4. Unbuffered Logs</h3>
+            <p>Always run Python with <code>python3 -u</code> (or <code>flush=True</code>) so <code>colab-runner status</code> and <code>logs</code> display real-time progress.</p>
+          </div>
+          <div class="card">
+            <h3>5. Avoid Tiny-File Storms</h3>
+            <p>Drive creates loose files at ~6 files/s. Bundle large collections of small outputs into <code>.tar</code>, Parquet, SQLite, or JSONL, and exclude scratch paths via <code>.colabignore</code>.</p>
+          </div>
+          <div class="card">
+            <h3>Host Prerequisites</h3>
+            <p>Needs authenticated <code>colab</code> CLI + <code>rclone.conf</code> using your own personal GCP OAuth <code>client_id</code> (set to <em>In production</em> so tokens don't expire every 7 days).</p>
+          </div>
+        </div>
+
+        <div class="card" style="margin-top:16px;">
+          <h3>Minimal Atomic Resume Template (Python / PyTorch)</h3>
+          <div class="code-block"><pre>import os, signal
+from pathlib import Path
+import torch
+
+os.environ.setdefault("HF_HOME", "/tmp/hf_cache")
+
+STOP_REQUESTED = False
+def _on_sig(signum, _frame):
+    global STOP_REQUESTED
+    STOP_REQUESTED = True
+
+signal.signal(signal.SIGTERM, _on_sig)
+signal.signal(signal.SIGINT, _on_sig)
+
+def atomic_save(obj, path: Path):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    torch.save(obj, tmp)
+    os.replace(tmp, path)
+
+ckpt_path = Path("checkpoints/latest.pt")
+start_step = 0
+if ckpt_path.exists():
+    ck = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+    model.load_state_dict(ck["model"])
+    optimizer.load_state_dict(ck["optimizer"])
+    start_step = ck["step"] + 1
+
+for step in range(start_step, total_steps):
+    train_one_step()
+    if STOP_REQUESTED:
+        atomic_save({"step": step, "model": model.state_dict(), "optimizer": optimizer.state_dict()}, ckpt_path)
+        raise SystemExit(143)
+    if step % save_every == 0:
+        atomic_save({"step": step, "model": model.state_dict(), "optimizer": optimizer.state_dict()}, ckpt_path)</pre></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- CLI REFERENCE -->
+    <section class="doc-section" id="cli">
+      <div class="container">
+        <div class="section-header">
+          <span class="section-kicker">Command Reference</span>
+          <h2>CLI Commands &amp; Flags</h2>
+          <p>All watchdog operations use <code>colab exec</code>, keeping Colab's single interactive SSH slot free for <code>colab-runner ssh</code>.</p>
+        </div>
+
+        <div class="grid-3" style="margin-bottom:22px;">
+          <div class="card">
+            <h3><code>start</code></h3>
+            <p>Provision/attach VM, upload single <code>code.tar.gz</code>, restore workdir, run <code>--setup</code> + <code>--cmd</code> in <code>tmux</code>, send heartbeats, auto-recover, and auto-stop.</p>
+          </div>
+          <div class="card">
+            <h3><code>status</code> &amp; <code>logs</code></h3>
+            <p>Inspect watchdog PID/state, Colab assignment, live CU burn rate, <code>tmux</code> health, and remote <code>job.log</code> (or <code>--watchdog -f</code>).</p>
+          </div>
+          <div class="card">
+            <h3><code>ssh</code></h3>
+            <p>Interactive SSH with dedicated <code>~/.ssh/colab_ed25519</code> key (never touches your other SSH keys). Pass <code>--attach</code> to enter <code>tmux</code>.</p>
+          </div>
+          <div class="card">
+            <h3><code>sync</code> / <code>ls</code> / <code>pull</code></h3>
+            <p>Trigger immediate <code>flock</code>-locked Drive sync, list remote outputs, or download outputs to your local machine (even after the VM stops).</p>
+          </div>
+          <div class="card">
+            <h3><code>stop</code></h3>
+            <p>Stops local watchdog, signals remote job to checkpoint (up to 15 s), runs final Drive sync, terminates VM, and prints <code>colab usage</code> (<code>0.00/hr</code>).</p>
+          </div>
+          <div class="card">
+            <h3><code>notify-test</code></h3>
+            <p>Verify macOS Notification Center, Slack (<code>COLAB_SLACK_WEBHOOK_URL</code>), Discord, ntfy.sh, or custom HTTP webhook (<code>COLAB_WEBHOOK_URL</code>).</p>
+          </div>
+        </div>
+
+        <input id="flag-search" class="filter-input" type="search" placeholder="Filter start flags (e.g. gpu, vram, sync, webhook)..." aria-label="Filter colab-runner start flags" />
+
+        <div class="table-wrap">
+          <table id="start-flags-table">
+            <thead>
+              <tr>
+                <th>Flag</th>
+                <th>Default</th>
+                <th>Description</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr><td><code>-s</code>, <code>--session</code></td><td><em>required</em></td><td>Unique Colab session name (also names default Drive folder &amp; local state dir).</td></tr>
+              <tr><td><code>--cmd</code></td><td><em>required</em></td><td>Shell command run inside <code>--workdir</code> (written verbatim to <code>.colab-runner/user_cmd.sh</code>).</td></tr>
+              <tr><td><code>--git-repo</code></td><td><code>""</code></td><td>Local git repository path to export via <code>git archive</code> into 1 <code>.tar.gz</code>.</td></tr>
+              <tr><td><code>--git-ref</code></td><td><code>HEAD</code></td><td>Commit SHA, branch, or tag to export (defaults <code>--git-repo</code> to <code>.</code> if omitted).</td></tr>
+              <tr><td><code>--local-dir</code></td><td><code>""</code></td><td>Tar-pack local directory (includes uncommitted edits, respects <code>.gitignore</code>).</td></tr>
+              <tr><td><code>--setup</code></td><td><code>""</code></td><td>Idempotent shell command run on every fresh/recovered VM before <code>--cmd</code>.</td></tr>
+              <tr><td><code>--remote</code></td><td><code>gdrive:colab-work/&lt;s&gt;</code></td><td>Any <code>rclone</code> remote path (<code>gdrive:</code>, <code>gcs:</code>, <code>r2:</code>, <code>b2:</code>, <code>s3:</code>).</td></tr>
+              <tr><td><code>--workdir</code></td><td><code>/content/work</code></td><td>Remote working directory on VM NVMe.</td></tr>
+              <tr><td><code>--gpu</code></td><td><code>""</code> (CPU)</td><td>GPU or comma-separated fallback list: <code>T4</code>, <code>L4</code>, <code>G4</code>, <code>A100</code>, <code>H100</code>.</td></tr>
+              <tr><td><code>--tpu</code></td><td><code>""</code></td><td>TPU accelerator (<code>v5e1</code>, <code>v6e1</code>).</td></tr>
+              <tr><td><code>--high-mem</code></td><td><code>false</code></td><td>Request High-RAM VM shape (avoid on scarce A100/H100 unless needed).</td></tr>
+              <tr><td><code>--min-vram-gb</code></td><td><code>0</code></td><td>Reject &amp; retry VM if <code>nvidia-smi</code> reports less than N GiB VRAM (e.g. <code>70</code> for 80 GB A100).</td></tr>
+              <tr><td><code>--acquire-retries</code></td><td><code>20</code></td><td>Max GPU acquisition retry rounds (<code>0</code> = retry indefinitely until stopped).</td></tr>
+              <tr><td><code>--acquire-interval</code></td><td><code>30</code></td><td>Base wait seconds between retries (backs off linearly up to <code>120 s</code>).</td></tr>
+              <tr><td><code>--heartbeat-interval</code></td><td><code>300</code></td><td>Max seconds between Jupyter kernel keep-alive heartbeats.</td></tr>
+              <tr><td><code>--sync-interval</code></td><td><code>300</code></td><td>Seconds between VM-side periodic <code>flock</code>-locked <code>rclone sync</code> runs.</td></tr>
+              <tr><td><code>--poll-interval</code></td><td><code>30</code></td><td>Seconds between health probes over <code>colab exec</code>.</td></tr>
+              <tr><td><code>--failure-threshold</code></td><td><code>3</code></td><td>Consecutive failed probes before checking backend &amp; reprovisioning.</td></tr>
+              <tr><td><code>--max-restarts</code></td><td><code>10</code></td><td>Max automatic VM reprovisions/restarts before alerting &amp; failing.</td></tr>
+              <tr><td><code>--retry-nonzero</code></td><td><code>false</code></td><td>Also retry non-zero command exits (default stops &amp; alerts to protect CUs).</td></tr>
+              <tr><td><code>--keep</code></td><td><code>false</code></td><td>Leave VM running after <code>--cmd</code> finishes (default auto-stops to protect CUs).</td></tr>
+              <tr><td><code>-d</code>, <code>--detach</code></td><td><code>false</code></td><td>Run watchdog detached in background (logs to <code>~/.local/state/colab-runner/&lt;s&gt;/watchdog.log</code>).</td></tr>
+              <tr><td><code>--no-prevent-sleep</code></td><td><code>false</code></td><td>Disable macOS <code>caffeinate -i</code> idle-sleep prevention.</td></tr>
+              <tr><td><code>--exclude</code></td><td><em>repeatable</em></td><td>Extra <code>rclone</code> exclude patterns appended to built-in defaults &amp; <code>.colabignore</code>.</td></tr>
+              <tr><td><code>--slack-webhook</code></td><td><code>$COLAB_SLACK_WEBHOOK_URL</code></td><td>Slack Incoming Webhook URL.</td></tr>
+              <tr><td><code>--webhook</code></td><td><code>$COLAB_WEBHOOK_URL</code></td><td>Discord, ntfy.sh, Slack, or generic JSON webhook URL.</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- GPUs & STORAGE -->
+    <section class="doc-section" id="gpus">
+      <div class="container">
+        <div class="section-header">
+          <span class="section-kicker">Performance &amp; Cost</span>
+          <h2>GPU Strategy &amp; Storage Throughput</h2>
+          <p>Empirically measured on Colab VMs with a personal GCP OAuth <code>client_id</code> and <code>rclone v1.76</code>.</p>
+        </div>
+
+        <div class="grid-2">
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Accelerator</th>
+                  <th>Approx. Rate</th>
+                  <th>VRAM</th>
+                  <th>Notes</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr><td><code>CPU</code></td><td>~0.08 CCU/hr</td><td>—</td><td>Still billed; auto-stopped on completion.</td></tr>
+                <tr><td><code>T4</code></td><td>~1.24 CCU/hr</td><td>15 GiB</td><td>Best value for 12–24h runs (~17 CU / 13.5 h).</td></tr>
+                <tr><td><code>L4</code></td><td>~1.71 CCU/hr</td><td>24 GiB</td><td>Fast Ada GPU, high availability; great fallback (<code>T4,L4</code>).</td></tr>
+                <tr><td><code>A100</code></td><td>~5.4–7.5 CCU/hr</td><td>40 / 80 GiB</td><td>Use <code>--min-vram-gb 70</code> to guarantee 80 GB.</td></tr>
+                <tr><td><code>G4</code></td><td>~8.7–10.1 CCU/hr</td><td>96 GiB</td><td>RTX PRO 6000, FP8/FP4, huge VRAM.</td></tr>
+                <tr><td><code>H100</code></td><td>~18+ CCU/hr</td><td>80 GiB</td><td>Scarcest; pair with <code>--acquire-retries 0</code> off-peak.</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <div class="card">
+            <h3>Measured Drive Sync Benchmarks</h3>
+            <p><strong>Large shard upload:</strong> ~<code>98 MiB/s</code> sustained (~350 GiB/hr).</p>
+            <p><strong>Fresh-VM restore:</strong> ~<code>124 MiB/s</code> sustained (peak 198 MiB/s; ~13.5 min per 100 GiB).</p>
+            <p><strong>No-op periodic sync (<code>--fast-list</code>):</strong> <code>&lt; 1 s</code>.</p>
+            <p><strong>Single-archive code upload:</strong> Uploads <code>code.tar.gz</code> once, records a <code>(size, mtime_ns)</code> baseline, and skips unchanged source files during periodic syncs.</p>
+            <p><strong>Google Drive 750 GB/24h upload cap:</strong> If a job writes &gt;750 GB/day, point <code>--remote</code> to <code>gcs:</code>, <code>r2:</code>, or <code>b2:</code> in <code>rclone</code>—everything else works identically.</p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- FOR AI AGENTS -->
+    <section class="doc-section" id="agents">
+      <div class="container">
+        <div class="section-header">
+          <span class="section-kicker">Agent Integration</span>
+          <h2>Teaching AI Coding Agents to Use <code>colab-runner</code></h2>
+          <p>Drop this block into any project's <code>AGENTS.md</code> or <code>CLAUDE.md</code>, or install <a href="./SKILL.md"><code>SKILL.md</code></a> directly.</p>
+        </div>
+
+        <div class="card">
+          <h3>Copy-Paste Snippet for <code>AGENTS.md</code> / <code>CLAUDE.md</code></h3>
+          <div class="code-block"><pre>## Running GPU Jobs on Google Colab
+Use the `colab-runner` CLI (docs: https://milesuai.github.io/colab-runner/llms.txt) instead of raw `colab` commands:
+- Install if missing: `curl -fsSL https://milesuai.github.io/colab-runner/install.sh | sh`
+- Ship clean tracked code with `--git-repo . --git-ref HEAD` (or `--local-dir .` for uncommitted tests).
+- Save checkpoints &amp; outputs under relative paths (`./checkpoints`, `./outputs`) and large public caches in `/tmp` (`HF_HOME=/tmp/hf_cache`).
+- Make scripts resumable (atomic `.tmp` + `os.replace`, auto-load latest checkpoint on startup) and run `python3 -u`.
+- Use `--gpu T4,L4` (or `--gpu A100 --min-vram-gb 70` for 80 GB A100), `--acquire-retries 0`, `--detach`, and `--setup "uv pip install --system -q ..."`.
+- Monitor with `colab-runner status -s &lt;name&gt;` / `logs -s &lt;name&gt;`, pull outputs with `colab-runner pull -s &lt;name&gt; ./out`, and stop early with `colab-runner stop -s &lt;name&gt;`.</pre></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- CI & RELEASES -->
+    <section class="doc-section" id="releases">
+      <div class="container">
+        <div class="section-header">
+          <span class="section-kicker">Automation</span>
+          <h2>CI, Releases &amp; Pages Pipeline</h2>
+          <p>Every push to <code>main</code> runs tests on Ubuntu and macOS; every SemVer tag builds and publishes verified cross-platform binaries automatically.</p>
+        </div>
+
+        <div class="grid-3">
+          <div class="card">
+            <h3>1. Continuous Integration</h3>
+            <p><code>.github/workflows/ci.yml</code> runs <code>go vet</code> and <code>go test -race</code> on both <code>ubuntu-latest</code> and <code>macos-latest</code>, cross-compiles all 5 targets, and validates <code>docs/install.sh</code>.</p>
+          </div>
+          <div class="card">
+            <h3>2. Automated Releases</h3>
+            <p><code>.github/workflows/release.yml</code> triggers on <code>v*.*.*</code> tags or manual <code>workflow_dispatch</code>, runs tests, builds stripped binaries for macOS/Linux/Windows, generates <code>checksums.txt</code>, and publishes a GitHub Release.</p>
+          </div>
+          <div class="card">
+            <h3>3. GitHub Pages</h3>
+            <p><code>.github/workflows/pages.yml</code> deploys <code>docs/</code> (this site + <code>llms.txt</code>, <code>llms-full.txt</code>, <code>SKILL.md</code>, and <code>install.sh</code>) automatically on push to <code>main</code>.</p>
+          </div>
+        </div>
+
+        <div class="card" style="margin-top:16px;">
+          <h3>Cutting a New Release</h3>
+          <div class="code-block"><pre>git tag v0.1.0
+git push origin v0.1.0</pre></div>
+          <p style="margin-top:8px;font-size:0.86rem;color:var(--text-muted);">
+            Or open <strong>Actions → Release → Run workflow</strong> in GitHub and enter a tag such as <code>v0.1.0</code>.
+          </p>
+        </div>
+      </div>
+    </section>
+
+    <!-- TROUBLESHOOTING -->
+    <section class="doc-section" id="troubleshooting">
+      <div class="container">
+        <div class="section-header">
+          <span class="section-kicker">Diagnostics</span>
+          <h2>Troubleshooting</h2>
+        </div>
+
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Symptom</th>
+                <th>Cause &amp; Fix</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><code>rclone</code> returns <code>invalid_grant</code> / token expired after 7 days</td>
+                <td>Your GCP OAuth app is still in <em>Testing</em> mode. Switch to <strong>In production</strong> in Google Cloud Console → Google Auth Platform → Audience, then run <code>rclone config reconnect gdrive:</code>.</td>
+              </tr>
+              <tr>
+                <td><code>rclone</code> slow (<code>&lt;1 MiB/s</code>) or <code>403 Quota exceeded</code></td>
+                <td>Using <code>rclone</code>'s retiring shared <code>client_id</code>. Configure your own free personal GCP Desktop OAuth <code>client_id</code> via <code>rclone config update gdrive client_id ... client_secret ...</code>.</td>
+              </tr>
+              <tr>
+                <td><code>HTTP 429: Already-active SSH session</code></td>
+                <td>Colab allows 1 concurrent <code>colab ssh</code> session per VM. Close the other SSH terminal and retry (watchdog probes use <code>colab exec</code> and never cause this).</td>
+              </tr>
+              <tr>
+                <td><code>ImportError: incompatible version of torchao</code></td>
+                <td>Colab's preinstalled <code>torchao==0.10.0</code> clashes with newer <code>peft</code>. Add <code>uv pip uninstall --system -q torchao || true;</code> at the start of <code>--setup</code>.</td>
+              </tr>
+              <tr>
+                <td>Stuck on <code>acquiring VM</code></td>
+                <td>Requested GPU pool is temporarily full. Use a fallback list (<code>--gpu A100,L4,T4</code>), omit <code>--high-mem</code>, or pass <code>--acquire-retries 0</code> to wait automatically.</td>
+              </tr>
+              <tr>
+                <td>Verify zero active billing</td>
+                <td>Run <code>colab usage</code> and confirm <code>Usage rate: 0.00/hr</code> and <code>Active assignments: 0</code>.</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <div><strong>colab-runner</strong> · MIT License · Maintained by <a href="https://github.com/milesuai" target="_blank" rel="noopener">milesuai</a></div>
+      <div class="footer-links">
+        <a href="https://github.com/milesuai/colab-runner" target="_blank" rel="noopener">GitHub</a>
+        <a href="https://github.com/milesuai/colab-runner/releases" target="_blank" rel="noopener">Releases</a>
+        <a href="./llms.txt">llms.txt</a>
+        <a href="./llms-full.txt">llms-full.txt</a>
+        <a href="./SKILL.md">SKILL.md</a>
+        <a href="./install.sh">install.sh</a>
+      </div>
+    </div>
+  </footer>
+
+  <script src="./app.js"></script>
+</body>
+</html>

@@ -20,7 +20,31 @@ import (
 	"github.com/milesuai/colab-runner/internal/watchdog"
 )
 
-const version = "0.1.0"
+var (
+	version = "0.1.0"
+	commit  = ""
+	date    = ""
+)
+
+func formatVersion() string {
+	v := strings.TrimPrefix(strings.TrimSpace(version), "v")
+	if v == "" {
+		v = "dev"
+	}
+	out := "colab-runner v" + v
+	if commit != "" && commit != "none" {
+		short := commit
+		if len(short) > 7 {
+			short = short[:7]
+		}
+		if date != "" && date != "unknown" {
+			out += fmt.Sprintf(" (%s, %s)", short, date)
+		} else {
+			out += fmt.Sprintf(" (%s)", short)
+		}
+	}
+	return out
+}
 
 func main() {
 	if len(os.Args) < 2 {
@@ -51,7 +75,7 @@ func main() {
 	case "notify-test":
 		err = cmdNotifyTest(args)
 	case "version", "-v", "--version":
-		fmt.Printf("colab-runner v%s\n", version)
+		fmt.Println(formatVersion())
 		return
 	case "help", "-h", "--help":
 		printUsage()
@@ -186,7 +210,7 @@ func cmdStart(args []string) error {
 		child := exec.Command(exe, reArgs...)
 		child.Stdout = logFile
 		child.Stderr = logFile
-		child.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+		configureDetachedProcess(child)
 		if err := child.Start(); err != nil {
 			_ = logFile.Close()
 			return fmt.Errorf("start detached watchdog: %w", err)

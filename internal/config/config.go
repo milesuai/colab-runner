@@ -10,7 +10,6 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
-	"syscall"
 	"time"
 )
 
@@ -304,11 +303,7 @@ func (s *SessionStore) IsWatchdogAlive() (int, bool) {
 	if err != nil || pid <= 0 {
 		return 0, false
 	}
-	err = syscall.Kill(pid, 0)
-	if err == nil || err == syscall.EPERM {
-		return pid, true
-	}
-	return pid, false
+	return pid, processAlive(pid)
 }
 
 func atomicWriteJSON(path string, v any) error {

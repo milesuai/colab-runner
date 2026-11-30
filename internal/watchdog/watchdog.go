@@ -8,7 +8,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/milesuai/colab-runner/internal/archive"
@@ -572,7 +571,7 @@ func GracefulStop(ctx context.Context, session string, store *config.SessionStor
 	// 1. Stop local watchdog process if alive.
 	if pid, alive := store.IsWatchdogAlive(); alive && pid != os.Getpid() {
 		_, _ = fmt.Fprintf(out, "Stopping local watchdog (pid %d)...\n", pid)
-		_ = syscall.Kill(pid, syscall.SIGTERM)
+		_ = config.TerminateProcess(pid)
 		for range 10 {
 			if _, still := store.IsWatchdogAlive(); !still {
 				break

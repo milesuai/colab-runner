@@ -6,7 +6,7 @@ import (
 	"fmt"
 	"strings"
 
-	"colab-runner/internal/config"
+	"github.com/milesuai/colab-runner/internal/config"
 )
 
 // ProbeResult is returned by the lightweight remote health/heartbeat check over `colab exec`.

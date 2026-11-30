@@ -4,7 +4,7 @@ import (
 	"strings"
 	"testing"
 
-	"colab-runner/internal/config"
+	"github.com/milesuai/colab-runner/internal/config"
 )
 
 func TestParseProbeOutput(t *testing.T) {

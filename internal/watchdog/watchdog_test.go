@@ -10,9 +10,9 @@ import (
 	"testing"
 	"time"
 
-	"colab-runner/internal/colab"
-	"colab-runner/internal/config"
-	"colab-runner/internal/notify"
+	"github.com/milesuai/colab-runner/internal/colab"
+	"github.com/milesuai/colab-runner/internal/config"
+	"github.com/milesuai/colab-runner/internal/notify"
 )
 
 type fakeClient struct {

@@ -23,7 +23,11 @@ A standalone Go CLI supervisor for [`google-colab-cli`](https://github.com/googl
 ## Build & Install
 
 ```bash
-make install          # builds and installs ~/.local/bin/colab-runner
+# Install directly with Go
+go install github.com/milesuai/colab-runner/cmd/colab-runner@latest
+
+# Or clone and install into ~/.local/bin/colab-runner
+make install
 colab-runner version
 ```
 

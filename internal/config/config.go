@@ -16,7 +16,8 @@ import (
 const (
 	DefaultWorkdir          = "/content/work"
 	DefaultRemotePrefix     = "gdrive:colab-work"
-	DefaultBootstrapTimeout = 600 // 10 minutes max per bootstrap exec
+	DefaultBootstrapTimeout = 600  // 10 minutes max per bootstrap exec
+	DefaultGraceTimeoutSec  = 60   // 60 seconds graceful SIGTERM checkpoint wait before SIGKILL
 	MaxSafeIdleTimeoutSec   = 3600 // 60 minutes guardrail unless --allow-long-idle
 	MaxFailureIdleCapSec    = 900  // 15 minutes cap when entering idle after non-zero exit
 	DefaultCancelIdleSec    = 900  // 15 minutes default idle hold on `cancel` if session had 0
@@ -69,9 +70,11 @@ type RunConfig struct {
 	IdleTimeoutSec      int      `json:"idle_timeout_sec,omitempty"`
 	AllowLongIdle       bool     `json:"allow_long_idle,omitempty"`
 	NoDriveSync         bool     `json:"no_drive_sync"`
+	BaseNoDriveSync     *bool    `json:"base_no_drive_sync,omitempty"`
 	SSHKey              string   `json:"ssh_key"`
 	RcloneConfig        string   `json:"rclone_config"`
 	Excludes            []string `json:"excludes"`
+	BaseExcludes        []string `json:"base_excludes,omitempty"`
 	MacOSNotify         bool     `json:"macos_notify"`
 	SlackWebhook        string   `json:"slack_webhook,omitempty"`
 	Webhook             string   `json:"webhook,omitempty"`
@@ -180,6 +183,13 @@ func (c *RunConfig) Normalize() {
 	if len(c.Excludes) == 0 {
 		c.Excludes = append([]string(nil), DefaultExcludes...)
 	}
+	if len(c.BaseExcludes) == 0 {
+		c.BaseExcludes = append([]string(nil), c.Excludes...)
+	}
+	if c.BaseNoDriveSync == nil {
+		v := c.NoDriveSync
+		c.BaseNoDriveSync = &v
+	}
 	if c.SlackWebhook == "" {
 		c.SlackWebhook = os.Getenv("COLAB_SLACK_WEBHOOK_URL")
 	}
@@ -232,34 +242,74 @@ type JobRecord struct {
 	FinishedAt string `json:"finished_at,omitempty"`
 }
 
+// PendingTransition records an intentional mid-flight replace or cancel transition
+// persisted BEFORE sending SIGTERM so the watchdog never treats the resulting stop
+// as an unexpected crash of the previous job.
+type PendingTransition struct {
+	Action        ControlAction `json:"action"`
+	CommandID     string        `json:"command_id,omitempty"`
+	OpID          string        `json:"op_id"`
+	Phase         string        `json:"phase"` // starting_stop, stopping_job, syncing, launching
+	Detail        string        `json:"detail,omitempty"`
+	StopStarted   bool          `json:"stop_started,omitempty"`
+	KillPrevOp    bool          `json:"kill_prev_op,omitempty"`
+	PreviousRunID string        `json:"previous_run_id,omitempty"`
+	PreviousJobID string        `json:"previous_job_id,omitempty"`
+	TargetJob     *JobSpec      `json:"target_job,omitempty"`
+	NoSync        bool          `json:"no_sync,omitempty"`
+	Force         bool          `json:"force,omitempty"`
+	GraceSec      int           `json:"grace_sec,omitempty"`
+	ClearQueue    bool          `json:"clear_queue,omitempty"`
+	AdvanceNext   bool          `json:"advance_next,omitempty"`
+	StartedAt     string        `json:"started_at"`
+}
+
+// CachedProbe holds the most recent lightweight remote probe snapshot saved by the watchdog
+// so `status` and `logs --cached` remain responsive even when the Jupyter kernel is busy.
+type CachedProbe struct {
+	CapturedAt  string  `json:"captured_at"`
+	JobAlive    bool    `json:"job_alive"`
+	SyncAlive   bool    `json:"sync_alive"`
+	Restored    bool    `json:"restored"`
+	LastSync    string  `json:"last_sync,omitempty"`
+	LogFile     string  `json:"log_file,omitempty"`
+	DiskTotalGB float64 `json:"disk_total_gb,omitempty"`
+	DiskUsedGB  float64 `json:"disk_used_gb,omitempty"`
+	DiskFreeGB  float64 `json:"disk_free_gb,omitempty"`
+}
+
 // SessionState tracks local watchdog runtime state for a session.
 // All fields added for server-reuse are strictly additive with omitempty so
 // existing state.json files remain 100% compatible.
 type SessionState struct {
-	Session          string      `json:"session"`
-	RunID            string      `json:"run_id"`
-	Status           string      `json:"status"` // starting, running, idle, recovering, completed, failed, stopped, detached, cancelled
-	VMState          string      `json:"vm_state,omitempty"` // starting, running, idle, recovering, stopping, stopped
-	ControlVersion   int         `json:"control_version,omitempty"`
-	GPUName          string      `json:"gpu_name,omitempty"`
-	VRAMGB           float64     `json:"vram_gb,omitempty"`
-	CURate           string      `json:"cu_rate,omitempty"`
-	JobSeq           int         `json:"job_seq,omitempty"`
-	CurrentJob       *JobRecord  `json:"current_job,omitempty"`
-	LastJob          *JobRecord  `json:"last_job,omitempty"`
-	JobHistory       []JobRecord `json:"job_history,omitempty"`
-	QueueLen         int         `json:"queue_len,omitempty"`
-	QueuePaused      bool        `json:"queue_paused,omitempty"`
-	QueuePauseReason string      `json:"queue_pause_reason,omitempty"`
-	IdleTimeoutSec   int         `json:"idle_timeout_sec,omitempty"`
-	IdleSince        string      `json:"idle_since,omitempty"`
-	IdleExpiresAt    string      `json:"idle_expires_at,omitempty"`
-	Restarts         int         `json:"restarts"`
-	LastHeartbeatAt  string      `json:"last_heartbeat_at,omitempty"`
-	LastSyncAt       string      `json:"last_sync_at,omitempty"`
-	LastExitCode     *int        `json:"last_exit_code,omitempty"`
-	LastError        string      `json:"last_error,omitempty"`
-	UpdatedAt        string      `json:"updated_at"`
+	Session           string             `json:"session"`
+	RunID             string             `json:"run_id"`
+	Status            string             `json:"status"`             // starting, running, idle, replacing, cancelling, recovering, completed, failed, stopped, detached, cancelled
+	VMState           string             `json:"vm_state,omitempty"` // starting, running, idle, replacing, cancelling, recovering, stopping, stopped
+	ControlVersion    int                `json:"control_version,omitempty"`
+	GPUName           string             `json:"gpu_name,omitempty"`
+	VRAMGB            float64            `json:"vram_gb,omitempty"`
+	CURate            string             `json:"cu_rate,omitempty"`
+	DiskTotalGB       float64            `json:"disk_total_gb,omitempty"`
+	DiskUsedGB        float64            `json:"disk_used_gb,omitempty"`
+	DiskFreeGB        float64            `json:"disk_free_gb,omitempty"`
+	PendingTransition *PendingTransition `json:"pending_transition,omitempty"`
+	JobSeq            int                `json:"job_seq,omitempty"`
+	CurrentJob        *JobRecord         `json:"current_job,omitempty"`
+	LastJob           *JobRecord         `json:"last_job,omitempty"`
+	JobHistory        []JobRecord        `json:"job_history,omitempty"`
+	QueueLen          int                `json:"queue_len,omitempty"`
+	QueuePaused       bool               `json:"queue_paused,omitempty"`
+	QueuePauseReason  string             `json:"queue_pause_reason,omitempty"`
+	IdleTimeoutSec    int                `json:"idle_timeout_sec,omitempty"`
+	IdleSince         string             `json:"idle_since,omitempty"`
+	IdleExpiresAt     string             `json:"idle_expires_at,omitempty"`
+	Restarts          int                `json:"restarts"`
+	LastHeartbeatAt   string             `json:"last_heartbeat_at,omitempty"`
+	LastSyncAt        string             `json:"last_sync_at,omitempty"`
+	LastExitCode      *int               `json:"last_exit_code,omitempty"`
+	LastError         string             `json:"last_error,omitempty"`
+	UpdatedAt         string             `json:"updated_at"`
 }
 
 // SessionStore manages per-session files under ~/.local/state/colab-runner/<session>.
@@ -272,6 +322,9 @@ type SessionStore struct {
 	LogPath       string
 	QueuePath     string
 	QueueLockPath string
+	ExecLockPath  string
+	LastProbePath string
+	LastLogPath   string
 	CommandsDir   string
 	AcksDir       string
 	JobsDir       string
@@ -294,6 +347,9 @@ func NewSessionStore(session string, root string) (*SessionStore, error) {
 		LogPath:       filepath.Join(dir, "watchdog.log"),
 		QueuePath:     filepath.Join(dir, "queue.json"),
 		QueueLockPath: filepath.Join(dir, "queue.lock"),
+		ExecLockPath:  filepath.Join(dir, "exec.lock"),
+		LastProbePath: filepath.Join(dir, "last_probe.json"),
+		LastLogPath:   filepath.Join(dir, "last_log_tail.txt"),
 		CommandsDir:   filepath.Join(dir, "commands"),
 		AcksDir:       filepath.Join(dir, "acks"),
 		JobsDir:       filepath.Join(dir, "jobs"),
@@ -363,6 +419,80 @@ func (s *SessionStore) IsWatchdogAlive() (int, bool) {
 		return 0, false
 	}
 	return pid, processAlive(pid)
+}
+
+// SaveCachedProbe atomically stores the latest probe metadata and log tail for fast local fallback.
+func (s *SessionStore) SaveCachedProbe(p *CachedProbe, logTail string) error {
+	if p == nil {
+		return nil
+	}
+	if p.CapturedAt == "" {
+		p.CapturedAt = time.Now().UTC().Format(time.RFC3339)
+	}
+	if err := atomicWriteJSON(s.LastProbePath, p); err != nil {
+		return err
+	}
+	tmp := s.LastLogPath + ".tmp"
+	if err := os.WriteFile(tmp, []byte(logTail), 0o600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, s.LastLogPath)
+}
+
+// LoadCachedProbe reads the last cached probe snapshot and log tail written by the watchdog.
+func (s *SessionStore) LoadCachedProbe() (*CachedProbe, string, error) {
+	data, err := os.ReadFile(s.LastProbePath)
+	if err != nil {
+		return nil, "", err
+	}
+	var p CachedProbe
+	if err := json.Unmarshal(data, &p); err != nil {
+		return nil, "", err
+	}
+	logBytes, _ := os.ReadFile(s.LastLogPath)
+	return &p, string(logBytes), nil
+}
+
+// MergeUniqueExcludes merges base and extra exclude patterns preserving order without duplicates.
+func MergeUniqueExcludes(base, extra []string) []string {
+	seen := make(map[string]struct{}, len(base)+len(extra))
+	var out []string
+	for _, list := range [][]string{base, extra} {
+		for _, raw := range list {
+			pat := strings.TrimSpace(raw)
+			if pat == "" {
+				continue
+			}
+			if _, ok := seen[pat]; ok {
+				continue
+			}
+			seen[pat] = struct{}{}
+			out = append(out, pat)
+		}
+	}
+	return out
+}
+
+// ParseDurationFlag parses a CLI duration like "15m", "90s", "0", or integer seconds ("300").
+func ParseDurationFlag(raw string) (time.Duration, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" || s == "0" || s == "0s" || s == "0m" {
+		return 0, nil
+	}
+	if n, err := strconv.Atoi(s); err == nil {
+		if n < 0 {
+			return 0, fmt.Errorf("duration must be >= 0 (got %q)", raw)
+		}
+		return time.Duration(n) * time.Second, nil
+	}
+	d, err := time.ParseDuration(s)
+	if err != nil {
+		return 0, fmt.Errorf("invalid duration %q (use e.g. 60s, 15m, 1h, or 0): %w", raw, err)
+	}
+	if d < 0 {
+		return 0, fmt.Errorf("duration must be >= 0 (got %q)", raw)
+	}
+	return d, nil
 }
 
 func atomicWriteJSON(path string, v any) error {

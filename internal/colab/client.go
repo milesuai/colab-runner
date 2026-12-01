@@ -7,8 +7,11 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/milesuai/colab-runner/internal/config"
 )
 
 // CmdResult holds captured stdout/stderr and exit code from a subprocess.
@@ -44,6 +47,8 @@ type ExecClient struct {
 	RequestTimeout int
 	AssignRetries  int
 	RetryBackoff   int
+	StateRoot      string        // per-session lock directory root (default ~/.local/state/colab-runner; empty disables locking)
+	LockWait       time.Duration // max time to wait for per-session exec.lock before returning ErrExecLockBusy
 }
 
 func NewExecClient() *ExecClient {
@@ -51,7 +56,49 @@ func NewExecClient() *ExecClient {
 		RequestTimeout: 60,
 		AssignRetries:  2,
 		RetryBackoff:   5,
+		StateRoot:      config.DefaultStateRoot(),
+		LockWait:       45 * time.Second,
 	}
+}
+
+// IsTransientExecError reports whether a `colab exec` failure looks like a transient
+// websocket drop, kernel contention, or read timeout that is safe to retry for read-only/idempotent calls.
+func IsTransientExecError(res CmdResult, extraErr error) bool {
+	if errors.Is(res.Err, ErrExecLockBusy) || errors.Is(extraErr, ErrExecLockBusy) {
+		return false
+	}
+	var parts []string
+	if res.Stdout != "" {
+		parts = append(parts, res.Stdout)
+	}
+	if res.Stderr != "" {
+		parts = append(parts, res.Stderr)
+	}
+	if res.Err != nil {
+		parts = append(parts, res.Err.Error())
+	}
+	if extraErr != nil {
+		parts = append(parts, extraErr.Error())
+	}
+	lower := strings.ToLower(strings.Join(parts, " "))
+	for _, marker := range []string{
+		"connection was lost",
+		"read timed out",
+		"readtimeout",
+		"connection reset",
+		"broken pipe",
+		"unexpected eof",
+		"websocket",
+		"probe marker not found",
+		"stop status marker not found",
+		"log list marker not found",
+		"gpu info marker not found",
+	} {
+		if strings.Contains(lower, marker) {
+			return true
+		}
+	}
+	return false
 }
 
 func (c *ExecClient) env() []string {
@@ -142,6 +189,18 @@ func (c *ExecClient) Upload(ctx context.Context, session, localPath, remotePath 
 }
 
 func (c *ExecClient) ExecPython(ctx context.Context, session, code string, kernelTimeoutSec int) CmdResult {
+	if c.StateRoot != "" && session != "" {
+		lockPath := filepath.Join(c.StateRoot, session, "exec.lock")
+		wait := c.LockWait
+		if wait <= 0 {
+			wait = 45 * time.Second
+		}
+		release, err := AcquireSessionExecLock(ctx, lockPath, wait)
+		if err != nil {
+			return CmdResult{ExitCode: -1, Stderr: err.Error(), Err: err}
+		}
+		defer release()
+	}
 	procTimeout := time.Duration(kernelTimeoutSec+30) * time.Second
 	if kernelTimeoutSec == 0 {
 		procTimeout = 30 * time.Minute

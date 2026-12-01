@@ -29,15 +29,30 @@ type Watchdog struct {
 	Out                     io.Writer
 	SleepFn                 func(context.Context, time.Duration) bool // overridable for fast unit tests
 	NowFn                   func() time.Time                          // overridable for deterministic idle TTL tests
-	ReplaceExistingOnAttach bool                                      // if attaching to an already-running VM without a watchdog, gracefully stop its tmux job first
+	ReplaceExistingOnAttach bool          // if attaching to an already-running VM without a watchdog, stop its tmux job first
+	ReplaceNoSyncOnAttach   bool          // skip Drive sync when stopping existing job on attach
+	ReplaceForceOnAttach    bool          // force-kill existing job on attach without waiting for SIGTERM
+	StopPollInterval        time.Duration // poll interval while a detached remote stop/sync op is running (default 3s)
 
-	localArchivePath string // set when seeding without Drive sync
-	hasNewCode       bool   // true when a fresh code archive was prepared for the current launch
-	gpuName          string
-	vramGB           float64
-	jobSeq           int
-	idleSince        time.Time
-	idleExpiresAt    time.Time
+	localArchivePath    string // set when seeding without Drive sync
+	hasNewCode          bool   // true when a fresh code archive was prepared for the current launch
+	rcloneUploaded      bool   // true once rclone.conf has been uploaded to the current VM
+	lowDiskNotified     bool   // throttles low-disk warning to once per job
+	gpuName             string
+	vramGB              float64
+	jobSeq              int
+	idleSince           time.Time
+	idleExpiresAt       time.Time
+	lastTransitionLog   time.Time
+	lastTransitionPhase string
+}
+
+// StopOptions configures remote job stop and Drive sync behavior for full VM shutdown (`stop`).
+type StopOptions struct {
+	DoSync   bool
+	Force    bool
+	GraceSec int
+	Timeout  time.Duration
 }
 
 func New(cfg *config.RunConfig, store *config.SessionStore, client colab.Client, notifier *notify.Notifier, out io.Writer) *Watchdog {
@@ -244,21 +259,126 @@ func isPermanentProvisionError(combined string) bool {
 }
 
 func isTransientConnectionError(combined string) bool {
-	lower := strings.ToLower(combined)
-	for _, marker := range []string{
-		"connection was lost",
-		"read timed out",
-		"readtimeout",
-		"connection reset",
-		"broken pipe",
-		"unexpected eof",
-		"websocket",
-	} {
-		if strings.Contains(lower, marker) {
-			return true
+	return colab.IsTransientExecError(colab.CmdResult{Stderr: combined}, nil)
+}
+
+// RunDetachedStopOp launches a non-blocking detached stop/sync worker on the remote VM and polls
+// it with short kernel-friendly RPCs until completion, error, or timeout.
+func RunDetachedStopOp(
+	ctx context.Context,
+	client colab.Client,
+	session string,
+	opts colab.StopOpOptions,
+	timeout time.Duration,
+	sleepFn func(context.Context, time.Duration) bool,
+	progressFn func(*colab.StopOpStatus),
+) (*colab.StopOpStatus, error) {
+	if opts.OpID == "" {
+		opts.OpID = config.NewRunID()
+	}
+	if opts.Kind == "" {
+		opts.Kind = "stop"
+	}
+	if opts.Workdir == "" {
+		opts.Workdir = config.DefaultWorkdir
+	}
+	if opts.GraceSec <= 0 {
+		opts.GraceSec = config.DefaultGraceTimeoutSec
+	}
+	doSleep := sleepFn
+	if doSleep == nil {
+		doSleep = sleepCtx
+	}
+
+	var status *colab.StopOpStatus
+	var startErr error
+	startScript := colab.BuildStartStopOpPython(opts)
+	for try := 1; try <= 3; try++ {
+		res := client.ExecPython(ctx, session, startScript, 45)
+		st, parseErr := colab.ParseStopOpStatus(res.Stdout)
+		if res.OK() && parseErr == nil {
+			status = st
+			startErr = nil
+			break
+		}
+		startErr = fmt.Errorf("start remote %s op (exit %d): %s %s", opts.Kind, res.ExitCode, strings.TrimSpace(res.Stderr), errString(parseErr))
+		if try < 3 && colab.IsTransientExecError(res, parseErr) {
+			if !doSleep(ctx, 2*time.Second) {
+				return nil, ctx.Err()
+			}
+			continue
+		}
+		return nil, startErr
+	}
+	if status == nil {
+		return nil, startErr
+	}
+	if progressFn != nil {
+		progressFn(status)
+	}
+	if status.Phase == "done" {
+		return status, nil
+	}
+	if status.Phase == "error" {
+		msg := status.Error
+		if msg == "" {
+			msg = fmt.Sprintf("remote %s op failed (rc=%d)", opts.Kind, status.ExitCode)
+		}
+		return status, fmt.Errorf("%s", msg)
+	}
+
+	var deadline time.Time
+	if timeout > 0 {
+		deadline = time.Now().Add(timeout)
+	}
+	consecutiveFailures := 0
+	pollScript := colab.BuildPollStopOpPython(opts.OpID, opts.Kind, opts.Workdir)
+
+	for {
+		if !deadline.IsZero() && time.Now().After(deadline) {
+			return status, fmt.Errorf("timed out after %s waiting for remote %s op (last phase=%s)", timeout, opts.Kind, status.Phase)
+		}
+		if !doSleep(ctx, 3*time.Second) {
+			return status, ctx.Err()
+		}
+		res := client.ExecPython(ctx, session, pollScript, 45)
+		st, parseErr := colab.ParseStopOpStatus(res.Stdout)
+		if !res.OK() || parseErr != nil {
+			consecutiveFailures++
+			if consecutiveFailures >= 6 {
+				return status, fmt.Errorf("lost contact polling remote %s op after %d failures: %s %s",
+					opts.Kind, consecutiveFailures, strings.TrimSpace(res.Stderr), errString(parseErr))
+			}
+			if consecutiveFailures >= 3 {
+				if exists, uncertain := client.SessionExists(ctx, session); !exists && !uncertain {
+					return status, fmt.Errorf("Colab VM session %q is no longer active during %s op", session, opts.Kind)
+				}
+			}
+			continue
+		}
+		consecutiveFailures = 0
+		status = st
+		if progressFn != nil {
+			progressFn(status)
+		}
+		if status.Phase == "done" {
+			return status, nil
+		}
+		if status.Phase == "error" {
+			msg := status.Error
+			if msg == "" {
+				msg = fmt.Sprintf("remote %s op failed (rc=%d)", opts.Kind, status.ExitCode)
+			}
+			return status, fmt.Errorf("%s", msg)
 		}
 	}
-	return false
+}
+
+func errString(err error) string {
+	if err == nil {
+		return ""
+	}
+	return err.Error()
 }
 
 // GPUMatchesRequested reports whether an nvidia-smi GPU name matches a requested Colab GPU tier.
@@ -478,10 +598,12 @@ func (w *Watchdog) ProvisionAndLaunch(ctx context.Context, forceNew bool) error 
 		exists = false
 		w.gpuName = ""
 		w.vramGB = 0
+		w.rcloneUploaded = false
 	}
 
 	warmReuse := false
 	if !exists {
+		w.rcloneUploaded = false
 		if _, err := w.acquireVM(ctx); err != nil {
 			return err
 		}
@@ -492,10 +614,18 @@ func (w *Watchdog) ProvisionAndLaunch(ctx context.Context, forceNew bool) error 
 				return fmt.Errorf("%w; refusing to tear down live VM without --reprovision", err)
 			}
 			w.logf("live VM does not meet requirements (%v) and --reprovision set; syncing and replacing VM...", err)
-			_ = w.Client.ExecPython(ctx, w.Cfg.Session, colab.BuildGracefulShutdownPython(!w.Cfg.NoDriveSync), 300)
+			_, _ = RunDetachedStopOp(ctx, w.Client, w.Cfg.Session, colab.StopOpOptions{
+				Kind:         "stop",
+				Workdir:      w.Cfg.Workdir,
+				StopJob:      true,
+				StopSyncLoop: true,
+				DoSync:       !w.Cfg.NoDriveSync,
+				KillPrevOp:   true,
+			}, 30*time.Minute, w.sleep, nil)
 			_ = w.Client.StopSession(ctx, w.Cfg.Session)
 			w.gpuName = ""
 			w.vramGB = 0
+			w.rcloneUploaded = false
 			if _, acqErr := w.acquireVM(ctx); acqErr != nil {
 				return acqErr
 			}
@@ -503,9 +633,16 @@ func (w *Watchdog) ProvisionAndLaunch(ctx context.Context, forceNew bool) error 
 			warmReuse = true
 			if w.ReplaceExistingOnAttach {
 				w.logf("stopping any active remote tmux job on reused VM before launch...")
-				sh := w.Client.ExecPython(ctx, w.Cfg.Session, colab.BuildStopJobOnlyPython(!w.Cfg.NoDriveSync), 300)
-				if !sh.OK() {
-					w.logf("WARN: stop-job before attach returned exit %d: %s %s", sh.ExitCode, strings.TrimSpace(sh.Stdout), strings.TrimSpace(sh.Stderr))
+				if _, stopErr := RunDetachedStopOp(ctx, w.Client, w.Cfg.Session, colab.StopOpOptions{
+					Kind:         "stop",
+					Workdir:      w.Cfg.Workdir,
+					StopJob:      true,
+					StopSyncLoop: false,
+					DoSync:       !w.ReplaceNoSyncOnAttach && !w.Cfg.NoDriveSync,
+					Force:        w.ReplaceForceOnAttach,
+					KillPrevOp:   true,
+				}, 30*time.Minute, w.sleep, nil); stopErr != nil {
+					w.logf("WARN: stop-job before attach failed: %v", stopErr)
 				}
 				w.ReplaceExistingOnAttach = false
 			}
@@ -521,13 +658,14 @@ func (w *Watchdog) bootstrapAndStartJob(ctx context.Context, warmReuse bool, upl
 		if _, err := os.Stat(w.Cfg.RcloneConfig); err != nil {
 			return fmt.Errorf("rclone config not found at %s (run `rclone config` or pass --no-drive-sync): %w", w.Cfg.RcloneConfig, err)
 		}
-		if uploadRclone {
+		if uploadRclone || !w.rcloneUploaded {
 			w.logf("uploading rclone config...")
 			up := w.Client.Upload(ctx, w.Cfg.Session, w.Cfg.RcloneConfig, "/content/.colab_runner_rclone.conf")
 			if !up.OK() {
 				return fmt.Errorf("upload rclone.conf failed (exit %d): %s %s", up.ExitCode, strings.TrimSpace(up.Stdout), strings.TrimSpace(up.Stderr))
 			}
 			rcloneUploaded = true
+			w.rcloneUploaded = true
 		}
 	}
 
@@ -647,31 +785,7 @@ func (w *Watchdog) enterIdle(ctx context.Context, st *config.SessionState, reaso
 		config.FormatDurationSec(ttl), w.idleExpiresAt.Format("15:04:05"), dashEmpty(st.GPUName), dashEmpty(st.CURate), reason)
 }
 
-func (w *Watchdog) launchJobOnWarmVM(ctx context.Context, job *config.JobSpec, st *config.SessionState, stopExisting bool, noSyncBeforeStop bool) error {
-	if job == nil || strings.TrimSpace(job.Cmd) == "" {
-		return fmt.Errorf("job command is required")
-	}
-
-	// Validate GPU/VRAM BEFORE touching any running job so an incompatible request is non-destructive.
-	if err := w.verifyLiveVMRequirements(ctx, job.GPU, job.MinVRAMGB); err != nil {
-		return err
-	}
-	if w.gpuName != "" {
-		st.GPUName = w.gpuName
-		st.VRAMGB = w.vramGB
-	}
-
-	if stopExisting {
-		w.logf("gracefully stopping current remote job (%s) before switching to %s...", st.RunID, jobLabel(job))
-		doSync := !noSyncBeforeStop && !w.Cfg.NoDriveSync
-		sh := w.Client.ExecPython(ctx, w.Cfg.Session, colab.BuildStopJobOnlyPython(doSync), 300)
-		if !sh.OK() {
-			return fmt.Errorf("failed to stop running remote job (exit %d): %s %s", sh.ExitCode, strings.TrimSpace(sh.Stdout), strings.TrimSpace(sh.Stderr))
-		}
-		archiveJob(st, "replaced", nil, w.now().UTC().Format(time.RFC3339))
-	}
-
-	// Update config for the new job so crash recovery & status stay accurate.
+func (w *Watchdog) prepareJobConfigAndArchive(ctx context.Context, job *config.JobSpec, st *config.SessionState) (string, error) {
 	newRunID := config.NewRunID()
 	w.jobSeq++
 	w.Cfg.RunID = newRunID
@@ -692,8 +806,27 @@ func (w *Watchdog) launchJobOnWarmVM(ctx context.Context, job *config.JobSpec, s
 	if job.IdleTimeoutSec != nil {
 		w.Cfg.IdleTimeoutSec = *job.IdleTimeoutSec
 		w.Cfg.AllowLongIdle = job.AllowLongIdle
-		st.IdleTimeoutSec = *job.IdleTimeoutSec
+		if st != nil {
+			st.IdleTimeoutSec = *job.IdleTimeoutSec
+		}
 	}
+	// Apply per-job excludes on top of session baseline excludes (never bleeds into subsequent jobs).
+	if len(w.Cfg.BaseExcludes) == 0 {
+		w.Cfg.BaseExcludes = append([]string(nil), w.Cfg.Excludes...)
+	}
+	w.Cfg.Excludes = config.MergeUniqueExcludes(w.Cfg.BaseExcludes, job.Excludes)
+
+	// Apply per-job --no-drive-sync override (reverting to session baseline on subsequent jobs).
+	if w.Cfg.BaseNoDriveSync == nil {
+		v := w.Cfg.NoDriveSync
+		w.Cfg.BaseNoDriveSync = &v
+	}
+	if job.NoDriveSync != nil {
+		w.Cfg.NoDriveSync = *job.NoDriveSync
+	} else {
+		w.Cfg.NoDriveSync = *w.Cfg.BaseNoDriveSync
+	}
+
 	if job.LocalDir != "" {
 		w.Cfg.LocalDir = job.LocalDir
 		w.Cfg.GitRepo = ""
@@ -719,12 +852,48 @@ func (w *Watchdog) launchJobOnWarmVM(ctx context.Context, job *config.JobSpec, s
 		}
 		if !w.Cfg.NoDriveSync {
 			if err := w.uploadArchiveToDrive(ctx, w.localArchivePath); err != nil {
-				return err
+				return "", err
 			}
 		}
 		if job.ArchivePath != latestArchive {
 			_ = os.Remove(job.ArchivePath)
 		}
+	}
+	return newRunID, nil
+}
+
+func (w *Watchdog) launchJobOnWarmVM(ctx context.Context, job *config.JobSpec, st *config.SessionState, stopExisting bool, noSyncBeforeStop bool) error {
+	if job == nil || strings.TrimSpace(job.Cmd) == "" {
+		return fmt.Errorf("job command is required")
+	}
+
+	// Validate GPU/VRAM BEFORE touching any running job so an incompatible request is non-destructive.
+	if err := w.verifyLiveVMRequirements(ctx, job.GPU, job.MinVRAMGB); err != nil {
+		return err
+	}
+	if w.gpuName != "" {
+		st.GPUName = w.gpuName
+		st.VRAMGB = w.vramGB
+	}
+
+	if stopExisting {
+		w.logf("gracefully stopping current remote job (%s) before switching to %s...", st.RunID, jobLabel(job))
+		doSync := !noSyncBeforeStop && !w.Cfg.NoDriveSync
+		if _, err := RunDetachedStopOp(ctx, w.Client, w.Cfg.Session, colab.StopOpOptions{
+			Kind:         "stop",
+			Workdir:      w.Cfg.Workdir,
+			StopJob:      true,
+			StopSyncLoop: false,
+			DoSync:       doSync,
+		}, 30*time.Minute, w.sleep, nil); err != nil {
+			return fmt.Errorf("failed to stop running remote job: %w", err)
+		}
+		archiveJob(st, "replaced", nil, w.now().UTC().Format(time.RFC3339))
+	}
+
+	newRunID, err := w.prepareJobConfigAndArchive(ctx, job, st)
+	if err != nil {
+		return err
 	}
 
 	if err := w.bootstrapAndStartJob(ctx, true, false); err != nil {
@@ -733,6 +902,7 @@ func (w *Watchdog) launchJobOnWarmVM(ctx context.Context, job *config.JobSpec, s
 
 	w.idleSince = time.Time{}
 	w.idleExpiresAt = time.Time{}
+	w.lowDiskNotified = false
 	w.startNewJobRecord(st, job.ID, job.Name)
 	w.refreshQueueMeta(st)
 	st.LastHeartbeatAt = w.now().Format(time.RFC3339)
@@ -760,6 +930,402 @@ func (w *Watchdog) tryPopAndLaunchQueued(ctx context.Context, st *config.Session
 		return false, err
 	}
 	return true, nil
+}
+
+func currentJobID(st *config.SessionState) string {
+	if st != nil && st.CurrentJob != nil {
+		return st.CurrentJob.ID
+	}
+	return ""
+}
+
+func (w *Watchdog) supersedePendingTransition(st *config.SessionState, newAction config.ControlAction, newCmdID string, newArchivePath string) {
+	if st.PendingTransition == nil {
+		return
+	}
+	old := st.PendingTransition
+	if old.CommandID != "" {
+		_ = w.Store.WriteAck(&config.ControlAck{
+			ID:      old.CommandID,
+			OK:      false,
+			Error:   fmt.Sprintf("superseded by newer %s request (%s)", newAction, newCmdID),
+			VMState: st.VMState,
+		})
+	}
+	if old.TargetJob != nil && old.TargetJob.ArchivePath != "" && old.TargetJob.ArchivePath != newArchivePath {
+		_ = os.Remove(old.TargetJob.ArchivePath)
+	}
+	st.PendingTransition = nil
+}
+
+func (w *Watchdog) beginPendingTransition(ctx context.Context, st *config.SessionState, tr *config.PendingTransition) {
+	if tr.OpID == "" {
+		tr.OpID = config.NewRunID()
+	}
+	if tr.GraceSec <= 0 {
+		tr.GraceSec = config.DefaultGraceTimeoutSec
+	}
+	if tr.StartedAt == "" {
+		tr.StartedAt = w.now().UTC().Format(time.RFC3339)
+	}
+	if tr.Action == config.ActionReplace {
+		st.VMState = "replacing"
+		st.Status = "replacing"
+	} else {
+		st.VMState = "cancelling"
+		st.Status = "cancelling"
+	}
+	st.PendingTransition = tr
+	w.lastTransitionPhase = ""
+	w.lastTransitionLog = time.Time{}
+
+	// CRITICAL: persist PendingTransition BEFORE sending SIGTERM so the watchdog
+	// never misclassifies the intentional stop as an unexpected crash of the old job.
+	_ = w.Store.SaveState(st)
+
+	// Immediately trigger the fast (<1s) detached stop/sync start RPC; if it completes
+	// immediately (e.g. --no-sync --force or idle job), finish the transition right away.
+	_, _, _ = w.stepPendingTransition(ctx, st, nil, nil)
+}
+
+func (w *Watchdog) stepPendingTransition(ctx context.Context, st *config.SessionState, consecutiveFailures *int, lastExitCode *int) (exitNow bool, exitRC int, exitErr error) {
+	tr := st.PendingTransition
+	if tr == nil {
+		return false, 0, nil
+	}
+
+	doSync := !tr.NoSync && !w.Cfg.NoDriveSync
+	var res colab.CmdResult
+	if !tr.StopStarted {
+		res = w.Client.ExecPython(ctx, w.Cfg.Session, colab.BuildStartStopOpPython(colab.StopOpOptions{
+			OpID:         tr.OpID,
+			Kind:         "stop",
+			Workdir:      w.Cfg.Workdir,
+			StopJob:      true,
+			StopSyncLoop: false,
+			DoSync:       doSync,
+			Force:        tr.Force,
+			GraceSec:     tr.GraceSec,
+			KillPrevOp:   tr.KillPrevOp,
+		}), 45)
+	} else {
+		res = w.Client.ExecPython(ctx, w.Cfg.Session, colab.BuildPollStopOpPython(tr.OpID, "stop", w.Cfg.Workdir), 45)
+	}
+
+	stopRes, parseErr := colab.ParseStopOpStatus(res.Stdout)
+	if !res.OK() || parseErr != nil {
+		errDetail := lastLine(res.Stderr)
+		if errDetail == "(no output yet)" && parseErr != nil {
+			errDetail = parseErr.Error()
+		}
+		if consecutiveFailures == nil {
+			// Initial kick inside processControlCommands hit a transient blip;
+			// OpID makes retry 100% idempotent on the next main-loop tick.
+			w.logf("transient error starting detached %s stop op (will retry): %s", tr.Action, truncate(errDetail, 180))
+			return false, 0, nil
+		}
+		*consecutiveFailures++
+		w.logf("transition (%s) stop/sync poll failed (%d/%d): %s", tr.Action, *consecutiveFailures, w.Cfg.FailureThreshold, truncate(errDetail, 180))
+		if *consecutiveFailures < w.Cfg.FailureThreshold {
+			return false, 0, nil
+		}
+
+		exists, uncertain := w.Client.SessionExists(ctx, w.Cfg.Session)
+		aliveLimit := maxInt(w.Cfg.FailureThreshold*3, 6)
+		if exists && *consecutiveFailures < aliveLimit {
+			w.logf("VM still listed on Colab backend during %s transition; retrying poll (%d/%d)", tr.Action, *consecutiveFailures, aliveLimit)
+			return false, 0, nil
+		}
+		if uncertain && *consecutiveFailures < w.Cfg.FailureThreshold*2 {
+			w.logf("cannot reach Colab API during %s transition; waiting (%d/%d)", tr.Action, *consecutiveFailures, w.Cfg.FailureThreshold*2)
+			return false, 0, nil
+		}
+
+		// VM genuinely disappeared/preempted while stopping old job — NEVER relaunch the old aborted job!
+		return w.handleVMLostDuringTransition(ctx, st, tr, errDetail, lastExitCode)
+	}
+
+	if consecutiveFailures != nil {
+		*consecutiveFailures = 0
+	}
+	tr.StopStarted = true
+	tr.Phase = stopRes.Phase
+	if stopRes.Phase == "syncing" && stopRes.LogTail != "" {
+		tr.Detail = stopRes.LogTail
+	} else if stopRes.Detail != "" {
+		tr.Detail = stopRes.Detail
+	}
+
+	now := w.now()
+	st.LastHeartbeatAt = now.Format(time.RFC3339)
+	if stopRes.LastSync != "" {
+		st.LastSyncAt = stopRes.LastSync
+	}
+	if stopRes.DiskTotalGB > 0 {
+		st.DiskTotalGB = stopRes.DiskTotalGB
+		st.DiskUsedGB = stopRes.DiskUsedGB
+		st.DiskFreeGB = stopRes.DiskFreeGB
+	}
+	_ = w.Store.SaveState(st)
+	_ = w.Store.SaveCachedProbe(&config.CachedProbe{
+		CapturedAt:  now.UTC().Format(time.RFC3339),
+		JobAlive:    stopRes.JobAlive,
+		SyncAlive:   stopRes.SyncAlive,
+		Restored:    true,
+		LastSync:    st.LastSyncAt,
+		DiskTotalGB: stopRes.DiskTotalGB,
+		DiskUsedGB:  stopRes.DiskUsedGB,
+		DiskFreeGB:  stopRes.DiskFreeGB,
+	}, stopRes.LogTail)
+
+	if tr.Phase != w.lastTransitionPhase || now.Sub(w.lastTransitionLog) >= 30*time.Second {
+		w.lastTransitionPhase = tr.Phase
+		w.lastTransitionLog = now
+		if tr.Action == config.ActionReplace {
+			w.logf("replace transition (%s): phase=%s | %s", jobLabel(tr.TargetJob), tr.Phase, dashEmpty(truncate(tr.Detail, 140)))
+		} else {
+			w.logf("cancel transition: phase=%s | %s", tr.Phase, dashEmpty(truncate(tr.Detail, 140)))
+		}
+	}
+
+	switch stopRes.Phase {
+	case "done":
+		w.completePendingTransition(ctx, st, tr)
+	case "error":
+		errMsg := stopRes.Error
+		if errMsg == "" {
+			errMsg = fmt.Sprintf("remote %s stop/sync failed (rc=%d)", tr.Action, stopRes.ExitCode)
+		}
+		w.logf("remote %s stop/sync failed: %s (job_alive=%v)", tr.Action, errMsg, stopRes.JobAlive)
+		st.PendingTransition = nil
+		if tr.TargetJob != nil && tr.TargetJob.ArchivePath != "" {
+			_ = os.Remove(tr.TargetJob.ArchivePath)
+		}
+		if !stopRes.JobAlive {
+			// Old job is ALREADY stopped: archive it and hold VM warm in idle so we NEVER
+			// misclassify it as an unexpected crash or relaunch the old aborted job!
+			archiveStatus := "cancelled"
+			if tr.Action == config.ActionReplace {
+				archiveStatus = "replaced"
+			}
+			archiveJob(st, archiveStatus, nil, w.now().UTC().Format(time.RFC3339))
+			if w.Cfg.IdleTimeoutSec <= 0 {
+				w.Cfg.IdleTimeoutSec = config.DefaultCancelIdleSec
+			}
+			w.enterIdle(ctx, st, fmt.Sprintf("%s stop/sync failed after stopping old job; holding VM warm", tr.Action), config.MaxFailureIdleCapSec)
+		} else {
+			st.VMState = "running"
+			st.Status = "running"
+			st.LastError = errMsg
+			_ = w.Store.SaveState(st)
+		}
+		if tr.CommandID != "" {
+			_ = w.Store.WriteAck(&config.ControlAck{
+				ID:      tr.CommandID,
+				OK:      false,
+				Error:   errMsg,
+				VMState: st.VMState,
+			})
+		}
+	}
+	return false, 0, nil
+}
+
+func (w *Watchdog) handleVMLostDuringTransition(ctx context.Context, st *config.SessionState, tr *config.PendingTransition, errDetail string, lastExitCode *int) (bool, int, error) {
+	rc := 0
+	if lastExitCode != nil {
+		rc = *lastExitCode
+	}
+	archiveStatus := "cancelled"
+	if tr.Action == config.ActionReplace {
+		archiveStatus = "replaced"
+	}
+	archiveJob(st, archiveStatus, nil, w.now().UTC().Format(time.RFC3339))
+	if tr.ClearQueue {
+		_, _ = w.Store.ClearQueue()
+	}
+
+	if tr.Action == config.ActionCancel {
+		w.logf("VM disconnected during cancel transition; exiting cleanly without reprovisioning old job.")
+		st.PendingTransition = nil
+		st.Status = "stopped"
+		st.VMState = "stopped"
+		st.IdleSince = ""
+		st.IdleExpiresAt = ""
+		_ = w.Store.SaveState(st)
+		if tr.CommandID != "" {
+			_ = w.Store.WriteAck(&config.ControlAck{
+				ID:      tr.CommandID,
+				OK:      true,
+				VMState: "stopped",
+				Message: "old job stopped; VM disconnected by Colab during cancel",
+			})
+		}
+		return true, rc, nil
+	}
+
+	// ActionReplace: VM disappeared while stopping the old job — recover directly onto TargetJob (NEVER the old job!).
+	if tr.TargetJob == nil || st.Restarts >= w.Cfg.MaxRestarts {
+		msg := fmt.Sprintf("VM lost during replace transition (%s)", truncate(errDetail, 180))
+		w.logf("FATAL: %s", msg)
+		st.PendingTransition = nil
+		st.Status = "failed"
+		st.VMState = "stopped"
+		st.LastError = msg
+		_ = w.Store.SaveState(st)
+		if tr.CommandID != "" {
+			_ = w.Store.WriteAck(&config.ControlAck{
+				ID:      tr.CommandID,
+				OK:      false,
+				Error:   msg,
+				VMState: "stopped",
+			})
+		}
+		w.notify("Replace Failed — VM Lost", msg, notify.LevelError)
+		return true, 1, fmt.Errorf("%s", msg)
+	}
+
+	w.logf("VM lost during replace transition; reprovisioning directly onto replacement job %s (never relaunching old job %s)...", jobLabel(tr.TargetJob), tr.PreviousRunID)
+	st.Restarts++
+	st.PendingTransition = nil
+	st.Status = "recovering"
+	st.VMState = "recovering"
+	st.LastError = truncate(errDetail, 300)
+	_ = w.Store.SaveState(st)
+
+	newRunID, prepErr := w.prepareJobConfigAndArchive(ctx, tr.TargetJob, st)
+	if prepErr != nil {
+		st.Status = "failed"
+		st.VMState = "stopped"
+		st.LastError = prepErr.Error()
+		_ = w.Store.SaveState(st)
+		if tr.CommandID != "" {
+			_ = w.Store.WriteAck(&config.ControlAck{ID: tr.CommandID, OK: false, Error: prepErr.Error(), VMState: "stopped"})
+		}
+		return true, 1, prepErr
+	}
+	if err := w.ProvisionAndLaunch(ctx, true); err != nil {
+		st.Status = "failed"
+		st.VMState = "stopped"
+		st.LastError = err.Error()
+		_ = w.Store.SaveState(st)
+		if tr.CommandID != "" {
+			_ = w.Store.WriteAck(&config.ControlAck{ID: tr.CommandID, OK: false, Error: err.Error(), VMState: "stopped"})
+		}
+		return true, 1, err
+	}
+
+	st.GPUName = w.gpuName
+	st.VRAMGB = w.vramGB
+	w.lowDiskNotified = false
+	w.startNewJobRecord(st, tr.TargetJob.ID, tr.TargetJob.Name)
+	st.LastHeartbeatAt = w.now().Format(time.RFC3339)
+	w.refreshCURate(ctx, st)
+	w.refreshQueueMeta(st)
+	_ = w.Store.SaveState(st)
+	if tr.CommandID != "" {
+		_ = w.Store.WriteAck(&config.ControlAck{
+			ID:      tr.CommandID,
+			OK:      true,
+			JobID:   st.CurrentJob.ID,
+			RunID:   newRunID,
+			VMState: st.VMState,
+			Message: fmt.Sprintf("VM was lost mid-replace; reprovisioned and started %s (log=%s)", jobLabel(tr.TargetJob), st.CurrentJob.LogFile),
+		})
+	}
+	w.notify("Replaced on Fresh VM", fmt.Sprintf("Session %q reprovisioned onto replacement %s.", w.Cfg.Session, jobLabel(tr.TargetJob)), notify.LevelInfo)
+	return false, 0, nil
+}
+
+func (w *Watchdog) completePendingTransition(ctx context.Context, st *config.SessionState, tr *config.PendingTransition) {
+	ack := &config.ControlAck{ID: tr.CommandID}
+	doSync := !tr.NoSync && !w.Cfg.NoDriveSync
+
+	if tr.Action == config.ActionReplace {
+		archiveJob(st, "replaced", nil, w.now().UTC().Format(time.RFC3339))
+		if tr.ClearQueue {
+			_, _ = w.Store.ClearQueue()
+		}
+		tr.Phase = "launching"
+		tr.Detail = fmt.Sprintf("launching %s on warm VM", jobLabel(tr.TargetJob))
+		_ = w.Store.SaveState(st)
+
+		if err := w.launchJobOnWarmVM(ctx, tr.TargetJob, st, false, false); err != nil {
+			st.PendingTransition = nil
+			if w.Cfg.IdleTimeoutSec <= 0 {
+				w.Cfg.IdleTimeoutSec = config.DefaultCancelIdleSec
+			}
+			w.enterIdle(ctx, st, "replace launch failed; holding VM for inspection", config.MaxFailureIdleCapSec)
+			ack.OK = false
+			ack.Error = err.Error()
+			ack.VMState = st.VMState
+			if tr.CommandID != "" {
+				_ = w.Store.WriteAck(ack)
+			}
+			return
+		}
+		st.PendingTransition = nil
+		_ = w.Store.SaveState(st)
+		ack.OK = true
+		if st.CurrentJob != nil {
+			ack.JobID = st.CurrentJob.ID
+		}
+		ack.RunID = st.RunID
+		ack.VMState = st.VMState
+		ack.Message = fmt.Sprintf("replaced job with %s on same VM (log=%s)", jobLabel(tr.TargetJob), st.CurrentJob.LogFile)
+		if tr.CommandID != "" {
+			_ = w.Store.WriteAck(ack)
+		}
+		return
+	}
+
+	// ActionCancel completion
+	archiveJob(st, "cancelled", nil, w.now().UTC().Format(time.RFC3339))
+	st.PendingTransition = nil
+	if tr.ClearQueue {
+		_, _ = w.Store.ClearQueue()
+	}
+	if tr.AdvanceNext {
+		_, _ = w.Store.SetQueuePaused(false, "")
+		launched, err := w.tryPopAndLaunchQueued(ctx, st)
+		if err != nil {
+			w.enterIdle(ctx, st, "next queued job failed to launch after cancel", config.MaxFailureIdleCapSec)
+			ack.OK = false
+			ack.Error = err.Error()
+			ack.VMState = st.VMState
+			if tr.CommandID != "" {
+				_ = w.Store.WriteAck(ack)
+			}
+			return
+		}
+		if launched && st.CurrentJob != nil {
+			ack.OK = true
+			ack.JobID = st.CurrentJob.ID
+			ack.RunID = st.RunID
+			ack.VMState = st.VMState
+			ack.Message = fmt.Sprintf("cancelled current job and started next queued job %s", st.CurrentJob.ID)
+			if tr.CommandID != "" {
+				_ = w.Store.WriteAck(ack)
+			}
+			return
+		}
+	} else {
+		if q, err := w.Store.LoadQueue(); err == nil && len(q.Jobs) > 0 {
+			_, _ = w.Store.SetQueuePaused(true, "paused after manual cancel")
+		}
+	}
+	if w.Cfg.IdleTimeoutSec <= 0 {
+		w.Cfg.IdleTimeoutSec = config.DefaultCancelIdleSec
+		_ = w.Store.SaveConfig(w.Cfg)
+	}
+	w.enterIdle(ctx, st, "active job cancelled; VM kept warm", 0)
+	w.notify("Job Cancelled — Holding VM Idle", fmt.Sprintf("Stopped job on %q (synced=%v); holding VM warm until %s.", w.Cfg.Session, doSync, w.idleExpiresAt.Format("15:04:05")), notify.LevelInfo)
+	ack.OK = true
+	ack.VMState = st.VMState
+	ack.Message = fmt.Sprintf("job cancelled; VM held idle for %s (expires %s)", config.FormatDurationSec(st.IdleTimeoutSec), w.idleExpiresAt.Format("15:04:05"))
+	if tr.CommandID != "" {
+		_ = w.Store.WriteAck(ack)
+	}
 }
 
 func (w *Watchdog) processControlCommands(ctx context.Context, st *config.SessionState) (stopNow bool) {
@@ -859,6 +1425,9 @@ func (w *Watchdog) processControlCommands(ctx context.Context, st *config.Sessio
 					ack.RunID = st.RunID
 					ack.Message = fmt.Sprintf("started queued job %s on warm VM", st.CurrentJob.ID)
 				}
+			} else if st.PendingTransition != nil {
+				_ = w.Store.SaveState(st)
+				ack.Message = fmt.Sprintf("transition in progress (%s: %s); queue has %d job(s)", st.PendingTransition.Action, st.PendingTransition.Phase, st.QueueLen)
 			} else {
 				_ = w.Store.SaveState(st)
 				ack.Message = fmt.Sprintf("queue updated (%d job(s) pending)", st.QueueLen)
@@ -874,54 +1443,26 @@ func (w *Watchdog) processControlCommands(ctx context.Context, st *config.Sessio
 				st.IdleTimeoutSec = *cmd.IdleTimeoutSec
 				_ = w.Store.SaveConfig(w.Cfg)
 			}
-			if st.VMState == "running" {
+			if st.VMState == "running" || st.PendingTransition != nil {
+				killPrev := st.PendingTransition != nil
+				if killPrev {
+					w.supersedePendingTransition(st, config.ActionCancel, cmd.ID, "")
+				}
 				doSync := !cmd.NoSync && !w.Cfg.NoDriveSync
-				w.logf("cancelling active job (%s) while keeping VM alive (sync=%v)...", st.RunID, doSync)
-				sh := w.Client.ExecPython(ctx, w.Cfg.Session, colab.BuildStopJobOnlyPython(doSync), 300)
-				if !sh.OK() {
-					ack.OK = false
-					ack.Error = fmt.Sprintf("remote cancel failed (exit %d): %s %s", sh.ExitCode, strings.TrimSpace(sh.Stdout), strings.TrimSpace(sh.Stderr))
-					_ = w.Store.WriteAck(ack)
-					continue
-				}
-				archiveJob(st, "cancelled", nil, w.now().UTC().Format(time.RFC3339))
-				if cmd.ClearQueue {
-					_, _ = w.Store.ClearQueue()
-				}
-				if cmd.AdvanceNext {
-					_, _ = w.Store.SetQueuePaused(false, "")
-					launched, err := w.tryPopAndLaunchQueued(ctx, st)
-					if err != nil {
-						w.enterIdle(ctx, st, "next queued job failed to launch after cancel", config.MaxFailureIdleCapSec)
-						ack.OK = false
-						ack.Error = err.Error()
-						_ = w.Store.WriteAck(ack)
-						continue
-					}
-					if launched && st.CurrentJob != nil {
-						ack.OK = true
-						ack.JobID = st.CurrentJob.ID
-						ack.RunID = st.RunID
-						ack.VMState = st.VMState
-						ack.Message = fmt.Sprintf("cancelled current job and started next queued job %s", st.CurrentJob.ID)
-						_ = w.Store.WriteAck(ack)
-						continue
-					}
-				} else {
-					if q, err := w.Store.LoadQueue(); err == nil && len(q.Jobs) > 0 {
-						_, _ = w.Store.SetQueuePaused(true, "paused after manual cancel")
-					}
-				}
-				if w.Cfg.IdleTimeoutSec <= 0 {
-					w.Cfg.IdleTimeoutSec = config.DefaultCancelIdleSec
-					_ = w.Store.SaveConfig(w.Cfg)
-				}
-				w.enterIdle(ctx, st, "active job cancelled; VM kept warm", 0)
-				w.notify("Job Cancelled — Holding VM Idle", fmt.Sprintf("Stopped job on %q (synced=%v); holding VM warm until %s.", w.Cfg.Session, doSync, w.idleExpiresAt.Format("15:04:05")), notify.LevelInfo)
-				ack.OK = true
-				ack.VMState = st.VMState
-				ack.Message = fmt.Sprintf("job cancelled; VM held idle for %s (expires %s)", config.FormatDurationSec(st.IdleTimeoutSec), w.idleExpiresAt.Format("15:04:05"))
-				_ = w.Store.WriteAck(ack)
+				w.logf("cancelling active job (%s) while keeping VM alive (sync=%v, force=%v)...", st.RunID, doSync, cmd.Force)
+				w.beginPendingTransition(ctx, st, &config.PendingTransition{
+					Action:        config.ActionCancel,
+					CommandID:     cmd.ID,
+					Phase:         "starting_stop",
+					KillPrevOp:    killPrev,
+					PreviousRunID: st.RunID,
+					PreviousJobID: currentJobID(st),
+					NoSync:        cmd.NoSync,
+					Force:         cmd.Force,
+					GraceSec:      cmd.GraceSec,
+					ClearQueue:    cmd.ClearQueue,
+					AdvanceNext:   cmd.AdvanceNext,
+				})
 			} else {
 				if cmd.ClearQueue {
 					_, _ = w.Store.ClearQueue()
@@ -938,9 +1479,9 @@ func (w *Watchdog) processControlCommands(ctx context.Context, st *config.Sessio
 			}
 
 		case config.ActionSubmit:
-			if st.VMState == "running" {
+			if st.VMState == "running" || st.PendingTransition != nil {
 				ack.OK = false
-				ack.Error = fmt.Sprintf("session %q is already running job %s; use 'replace' to swap or 'queue add' to run next", w.Cfg.Session, st.RunID)
+				ack.Error = fmt.Sprintf("session %q is currently %s (job %s); use 'replace' to swap or 'queue add' to run next", w.Cfg.Session, st.VMState, st.RunID)
 				_ = w.Store.WriteAck(ack)
 				continue
 			}
@@ -960,7 +1501,7 @@ func (w *Watchdog) processControlCommands(ctx context.Context, st *config.Sessio
 			_ = w.Store.WriteAck(ack)
 
 		case config.ActionReplace:
-			if cmd.Job == nil {
+			if cmd.Job == nil || strings.TrimSpace(cmd.Job.Cmd) == "" {
 				ack.OK = false
 				ack.Error = "missing job specification"
 				_ = w.Store.WriteAck(ack)
@@ -973,18 +1514,35 @@ func (w *Watchdog) processControlCommands(ctx context.Context, st *config.Sessio
 				_ = w.Store.WriteAck(ack)
 				continue
 			}
+
+			if st.VMState == "running" || st.PendingTransition != nil {
+				killPrev := st.PendingTransition != nil
+				if killPrev {
+					w.supersedePendingTransition(st, config.ActionReplace, cmd.ID, cmd.Job.ArchivePath)
+				}
+				doSync := !cmd.NoSync && !w.Cfg.NoDriveSync
+				w.logf("initiating non-blocking replace of job (%s) -> %s (sync=%v, force=%v)...", st.RunID, jobLabel(cmd.Job), doSync, cmd.Force)
+				w.beginPendingTransition(ctx, st, &config.PendingTransition{
+					Action:        config.ActionReplace,
+					CommandID:     cmd.ID,
+					Phase:         "starting_stop",
+					KillPrevOp:    killPrev,
+					PreviousRunID: st.RunID,
+					PreviousJobID: currentJobID(st),
+					TargetJob:     cmd.Job,
+					NoSync:        cmd.NoSync,
+					Force:         cmd.Force,
+					GraceSec:      cmd.GraceSec,
+					ClearQueue:    cmd.ClearQueue,
+				})
+				continue
+			}
+
+			// VM is already idle: launch replacement directly without stopping anything.
 			if cmd.ClearQueue {
 				_, _ = w.Store.ClearQueue()
 			}
-			wasRunning := st.VMState == "running"
-			if err := w.launchJobOnWarmVM(ctx, cmd.Job, st, wasRunning, cmd.NoSync); err != nil {
-				// If we already stopped the running job and launch failed, keep VM warm (capped 15m) so user can fix & retry.
-				if wasRunning && st.CurrentJob == nil {
-					if w.Cfg.IdleTimeoutSec <= 0 {
-						w.Cfg.IdleTimeoutSec = config.DefaultCancelIdleSec
-					}
-					w.enterIdle(ctx, st, "replace launch failed; holding VM for inspection", config.MaxFailureIdleCapSec)
-				}
+			if err := w.launchJobOnWarmVM(ctx, cmd.Job, st, false, false); err != nil {
 				ack.OK = false
 				ack.Error = err.Error()
 				_ = w.Store.WriteAck(ack)
@@ -1112,6 +1670,45 @@ func (w *Watchdog) Run(ctx context.Context) (int, error) {
 			return w.stopFromIdle(ctx, st, lastExitCode, "idle hold released")
 		}
 
+		// If a non-blocking replace or cancel transition is in progress, poll it at short
+		// intervals (3s) so the Jupyter kernel stays responsive, heartbeats remain fresh,
+		// superseding commands (--no-sync / --force) apply immediately, and the old job is
+		// NEVER misclassified as an unexpected crash.
+		if st.PendingTransition != nil {
+			pollDur := w.StopPollInterval
+			if pollDur <= 0 {
+				pollDur = 3 * time.Second
+			}
+			woken, ok := w.waitForTick(ctx, pollDur, wakeCh, false)
+			if !ok {
+				w.logf("watchdog interrupted locally during %s transition (VM left intact unless stopped via `colab-runner stop`)", st.PendingTransition.Action)
+				st.Status = "detached"
+				_ = w.Store.SaveState(st)
+				return 0, ctx.Err()
+			}
+			if woken {
+				if w.processControlCommands(ctx, st) {
+					return w.stopFromIdle(ctx, st, lastExitCode, "idle hold released")
+				}
+				if st.PendingTransition == nil {
+					consecutiveFailures = 0
+					lastLogTail = ""
+					lastProbeTime = w.now()
+					continue
+				}
+			}
+			exitNow, exitRC, exitErr := w.stepPendingTransition(ctx, st, &consecutiveFailures, &lastExitCode)
+			if exitNow {
+				return exitRC, exitErr
+			}
+			if st.PendingTransition == nil {
+				consecutiveFailures = 0
+				lastLogTail = ""
+				lastProbeTime = w.now()
+			}
+			continue
+		}
+
 		// If idle and an unpaused queued job exists, launch it immediately.
 		if st.VMState == "idle" {
 			launched, err := w.tryPopAndLaunchQueued(ctx, st)
@@ -1160,6 +1757,12 @@ func (w *Watchdog) Run(ctx context.Context) (int, error) {
 			return w.stopFromIdle(ctx, st, lastExitCode, "idle hold released")
 		}
 
+		// If a control command just started a non-blocking replace/cancel transition,
+		// loop directly into the transition poller instead of running a normal job probe.
+		if st.PendingTransition != nil {
+			continue
+		}
+
 		// If woken early (e.g., by `hold` or `queue add`), don't spam probes unless a tick elapsed
 		// or we transitioned from idle to running and want to resume normal cadence.
 		if woken && w.SleepFn == nil && w.now().Sub(lastProbeTime) < time.Duration(tickSec)*time.Second {
@@ -1173,7 +1776,7 @@ func (w *Watchdog) Run(ctx context.Context) (int, error) {
 
 		// Probe remote VM (keeps Colab Jupyter kernel alive in BOTH `running` AND `idle` states!).
 		lastProbeTime = w.now()
-		probeCode := colab.BuildProbePython(w.Cfg.Workdir, 15)
+		probeCode := colab.BuildProbePython(w.Cfg.Workdir, 100)
 		res := w.Client.ExecPython(ctx, w.Cfg.Session, probeCode, 45)
 		probe, parseErr := colab.ParseProbeOutput(res.Stdout)
 
@@ -1272,13 +1875,35 @@ func (w *Watchdog) Run(ctx context.Context) (int, error) {
 
 		// Probe succeeded — kernel heartbeat is fresh!
 		consecutiveFailures = 0
-		st.LastHeartbeatAt = w.now().Format(time.RFC3339)
+		now := w.now()
+		st.LastHeartbeatAt = now.Format(time.RFC3339)
 		if probe.LastSync != "" {
 			st.LastSyncAt = probe.LastSync
 		}
 		if probe.LogTail != "" {
 			lastLogTail = probe.LogTail
 		}
+		if probe.DiskTotalGB > 0 {
+			st.DiskTotalGB = probe.DiskTotalGB
+			st.DiskUsedGB = probe.DiskUsedGB
+			st.DiskFreeGB = probe.DiskFreeGB
+			if probe.DiskFreeGB < 10.0 && !w.lowDiskNotified {
+				w.lowDiskNotified = true
+				w.logf("WARN: low remote disk space on %s: %.1f GiB free (%.1f / %.1f GiB used)", w.Cfg.Workdir, probe.DiskFreeGB, probe.DiskUsedGB, probe.DiskTotalGB)
+				w.notify("Low Remote Disk Space", fmt.Sprintf("Session %q has only %.1f GiB free on %s (%.1f / %.1f GiB used).", w.Cfg.Session, probe.DiskFreeGB, w.Cfg.Workdir, probe.DiskUsedGB, probe.DiskTotalGB), notify.LevelWarning)
+			}
+		}
+		_ = w.Store.SaveCachedProbe(&config.CachedProbe{
+			CapturedAt:  now.UTC().Format(time.RFC3339),
+			JobAlive:    probe.JobAlive,
+			SyncAlive:   probe.SyncAlive,
+			Restored:    probe.Restored,
+			LastSync:    st.LastSyncAt,
+			LogFile:     probe.LogFile,
+			DiskTotalGB: probe.DiskTotalGB,
+			DiskUsedGB:  probe.DiskUsedGB,
+			DiskFreeGB:  probe.DiskFreeGB,
+		}, probe.LogTail)
 		w.refreshQueueMeta(st)
 
 		// In idle mode, heartbeat keeps the VM alive until new work arrives or idle TTL expires.
@@ -1291,8 +1916,12 @@ func (w *Watchdog) Run(ctx context.Context) (int, error) {
 					rem = 0
 				}
 			}
-			w.logf("idle heartbeat ok | vm=warm remaining=%s queue=%d (paused=%v) last_sync=%s",
-				rem, st.QueueLen, st.QueuePaused, dashEmpty(st.LastSyncAt))
+			diskSuffix := ""
+			if probe.DiskTotalGB > 0 {
+				diskSuffix = fmt.Sprintf(" disk_free=%.1fGiB", probe.DiskFreeGB)
+			}
+			w.logf("idle heartbeat ok | vm=warm remaining=%s queue=%d (paused=%v) last_sync=%s%s",
+				rem, st.QueueLen, st.QueuePaused, dashEmpty(st.LastSyncAt), diskSuffix)
 			continue
 		}
 
@@ -1418,6 +2047,12 @@ func (w *Watchdog) Run(ctx context.Context) (int, error) {
 				return rc, nil
 			}
 
+			// Belt-and-suspenders guard: only treat missing tmux job as an unexpected crash
+			// when we genuinely expect an active job to be running (never during/after an intentional replace or cancel).
+			if st.VMState != "running" || st.CurrentJob == nil || st.PendingTransition != nil {
+				continue
+			}
+
 			// Job tmux session vanished WITHOUT writing status.json for this run (e.g., OOM-killed tmux or kernel reset)!
 			w.logf("job tmux session missing without status.json — treating as unexpected crash")
 			if st.Restarts >= w.Cfg.MaxRestarts {
@@ -1445,20 +2080,45 @@ func (w *Watchdog) Run(ctx context.Context) (int, error) {
 		}
 
 		_ = w.Store.SaveState(st)
-		w.logf("heartbeat ok | job=alive sync=%v last_sync=%s restarts=%d queue=%d | tail: %s",
-			probe.SyncAlive, dashEmpty(st.LastSyncAt), st.Restarts, st.QueueLen, truncate(lastLine(probe.LogTail), 100))
+		diskSuffix := ""
+		if probe.DiskTotalGB > 0 {
+			diskSuffix = fmt.Sprintf(" disk_free=%.1fGiB", probe.DiskFreeGB)
+		}
+		w.logf("heartbeat ok | job=alive sync=%v last_sync=%s restarts=%d queue=%d%s | tail: %s",
+			probe.SyncAlive, dashEmpty(st.LastSyncAt), st.Restarts, st.QueueLen, diskSuffix, truncate(lastLine(probe.LogTail), 100))
 	}
 }
 
 func (w *Watchdog) stopFromIdle(ctx context.Context, st *config.SessionState, exitCode int, reason string) (int, error) {
 	w.logf("%s; running final Drive sync and stopping VM %s to verify 0.00/hr...", reason, w.Cfg.Session)
 	st.VMState = "stopping"
+	st.PendingTransition = nil
 	_ = w.Store.SaveState(st)
 
 	doSync := !w.Cfg.NoDriveSync
-	sh := w.Client.ExecPython(ctx, w.Cfg.Session, colab.BuildGracefulShutdownPython(doSync), 300)
-	if !sh.OK() {
-		w.logf("WARN: final idle shutdown sync returned exit %d: %s %s", sh.ExitCode, strings.TrimSpace(sh.Stdout), strings.TrimSpace(sh.Stderr))
+	lastPhase := ""
+	var lastProg time.Time
+	_, stopErr := RunDetachedStopOp(ctx, w.Client, w.Cfg.Session, colab.StopOpOptions{
+		Kind:         "stop",
+		Workdir:      w.Cfg.Workdir,
+		StopJob:      true,
+		StopSyncLoop: true,
+		DoSync:       doSync,
+		KillPrevOp:   true,
+	}, 30*time.Minute, w.sleep, func(s *colab.StopOpStatus) {
+		now := w.now()
+		if s.Phase != lastPhase || now.Sub(lastProg) >= 30*time.Second {
+			lastPhase = s.Phase
+			lastProg = now
+			detail := s.Detail
+			if s.Phase == "syncing" && s.LogTail != "" {
+				detail = s.LogTail
+			}
+			w.logf("idle shutdown: phase=%s | %s", s.Phase, dashEmpty(truncate(detail, 140)))
+		}
+	})
+	if stopErr != nil {
+		w.logf("WARN: final idle shutdown sync failed: %v", stopErr)
 	}
 
 	res := w.Client.StopSession(ctx, w.Cfg.Session)
@@ -1478,6 +2138,7 @@ func (w *Watchdog) stopFromIdle(ctx context.Context, st *config.SessionState, ex
 	st.VMState = "stopped"
 	st.IdleSince = ""
 	st.IdleExpiresAt = ""
+	st.PendingTransition = nil
 	_ = w.Store.SaveState(st)
 	w.notify("Idle Hold Ended — VM Stopped", fmt.Sprintf("Session %q (%s). %s", w.Cfg.Session, reason, usageMsg), notify.LevelInfo)
 	return exitCode, nil
@@ -1508,8 +2169,19 @@ func (w *Watchdog) finishVM(ctx context.Context, st *config.SessionState) string
 // flushes a final Drive sync on the VM, terminates the Colab VM, verifies billing rate,
 // and sends a Stopped notification. Always performs full teardown for billing safety.
 func GracefulStop(ctx context.Context, session string, store *config.SessionStore, client colab.Client, notifier *notify.Notifier, doSync bool, out io.Writer) error {
+	return GracefulStopWithOptions(ctx, session, store, client, notifier, StopOptions{
+		DoSync:  doSync,
+		Timeout: 30 * time.Minute,
+	}, out)
+}
+
+// GracefulStopWithOptions performs full teardown using a non-blocking detached remote stop/sync worker.
+func GracefulStopWithOptions(ctx context.Context, session string, store *config.SessionStore, client colab.Client, notifier *notify.Notifier, opts StopOptions, out io.Writer) error {
 	if out == nil {
 		out = os.Stdout
+	}
+	if opts.Timeout <= 0 {
+		opts.Timeout = 30 * time.Minute
 	}
 	// 1. Stop local watchdog process if alive.
 	if pid, alive := store.IsWatchdogAlive(); alive && pid != os.Getpid() {
@@ -1529,17 +2201,46 @@ func GracefulStop(ctx context.Context, session string, store *config.SessionStor
 		_, _ = fmt.Fprintf(out, "Cleared %d pending queued job(s).\n", cleared)
 	}
 
-	// 3. Gracefully stop remote tmux job + final locked sync if VM is active.
+	workdir := config.DefaultWorkdir
+	if cfg, err := store.LoadConfig(); err == nil && cfg != nil && cfg.Workdir != "" {
+		workdir = cfg.Workdir
+	}
+
+	// 3. Gracefully (or force) stop remote tmux job + final locked sync via detached worker if VM is active.
 	exists, _ := client.SessionExists(ctx, session)
 	if exists {
-		if doSync {
-			_, _ = fmt.Fprintf(out, "Gracefully stopping remote job and flushing final Drive sync on %q...\n", session)
+		if opts.DoSync {
+			_, _ = fmt.Fprintf(out, "Stopping remote job and flushing final Drive sync on %q (force=%v)...\n", session, opts.Force)
 		} else {
-			_, _ = fmt.Fprintf(out, "Stopping remote job on %q (skipping Drive sync)...\n", session)
+			_, _ = fmt.Fprintf(out, "Stopping remote job on %q (skipping Drive sync, force=%v)...\n", session, opts.Force)
 		}
-		sh := client.ExecPython(ctx, session, colab.BuildGracefulShutdownPython(doSync), 300)
-		if !sh.OK() {
-			_, _ = fmt.Fprintf(out, "WARN: remote graceful shutdown/sync returned exit %d: %s %s\n", sh.ExitCode, strings.TrimSpace(sh.Stdout), strings.TrimSpace(sh.Stderr))
+		lastPhase := ""
+		var lastProg time.Time
+		_, stopErr := RunDetachedStopOp(ctx, client, session, colab.StopOpOptions{
+			Kind:         "stop",
+			Workdir:      workdir,
+			StopJob:      true,
+			StopSyncLoop: true,
+			DoSync:       opts.DoSync,
+			Force:        opts.Force,
+			GraceSec:     opts.GraceSec,
+			KillPrevOp:   true,
+		}, opts.Timeout, nil, func(s *colab.StopOpStatus) {
+			now := time.Now()
+			if s.Phase != lastPhase || now.Sub(lastProg) >= 15*time.Second {
+				lastPhase = s.Phase
+				lastProg = now
+				detail := s.Detail
+				if s.Phase == "syncing" && s.LogTail != "" {
+					detail = s.LogTail
+				}
+				if s.Phase != "done" && detail != "" {
+					_, _ = fmt.Fprintf(out, "  [stop] phase=%s: %s\n", s.Phase, truncate(detail, 140))
+				}
+			}
+		})
+		if stopErr != nil {
+			_, _ = fmt.Fprintf(out, "WARN: remote shutdown/sync error: %v\n", stopErr)
 		} else {
 			_, _ = fmt.Fprintf(out, "Remote shutdown & sync complete.\n")
 		}
@@ -1570,6 +2271,7 @@ func GracefulStop(ctx context.Context, session string, store *config.SessionStor
 	st.VMState = "stopped"
 	st.IdleSince = ""
 	st.IdleExpiresAt = ""
+	st.PendingTransition = nil
 	st.QueueLen = 0
 	st.QueuePaused = false
 	st.QueuePauseReason = ""
@@ -1579,7 +2281,7 @@ func GracefulStop(ctx context.Context, session string, store *config.SessionStor
 	_ = store.SaveState(st)
 
 	if notifier != nil {
-		notifier.Send("Stopped Manually", fmt.Sprintf("Session %q stopped (synced=%v). %s", session, doSync, usageSummary), notify.LevelInfo)
+		notifier.Send("Stopped Manually", fmt.Sprintf("Session %q stopped (synced=%v). %s", session, opts.DoSync, usageSummary), notify.LevelInfo)
 	}
 	return nil
 }

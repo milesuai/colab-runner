@@ -38,16 +38,18 @@ colab-runner start -s myjob \
   --setup "uv pip install --system -q -r requirements.txt" \
   --cmd "python3 -u train.py"
 
-# Reuse acquired VM: hot-swap mid-flight, stop job only, queue follow-up stages, adjust hold
-colab-runner replace -s myjob --local-dir . --cmd "python3 -u train_v2.py"
+# Reuse acquired VM: hot-swap mid-flight (--no-sync --force for fast swap), stop job only, queue follow-up stages, adjust hold
+colab-runner replace -s myjob --local-dir . --exclude "**/optimizer.pt" --cmd "python3 -u train_v2.py"
+colab-runner replace -s myjob --no-sync --force --local-dir . --cmd "python3 -u train_v2_fix.py"
 colab-runner cancel -s myjob --idle-timeout 20m
 colab-runner queue add -s myjob --name eval --cmd "python3 -u eval.py"
 colab-runner queue ls -s myjob
 colab-runner hold -s myjob --idle-timeout 45m
 
-# Monitor (uses colab exec — never blocks SSH slot)
+# Monitor (uses locked colab exec — never blocks SSH slot; pass --cached for instant offline read)
 colab-runner status -s myjob
 colab-runner logs -s myjob -n 80
+colab-runner logs -s myjob --cached -n 80
 colab-runner logs -s myjob --list-jobs
 colab-runner logs -s myjob --watchdog -f
 

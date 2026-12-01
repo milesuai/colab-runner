@@ -1,9 +1,14 @@
 package colab
 
 import (
+	"context"
+	"errors"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/milesuai/colab-runner/internal/config"
 )
@@ -26,7 +31,7 @@ func TestSyncHelperContainsSafetyGuardAndFlock(t *testing.T) {
 	cfg := &config.RunConfig{Session: "s1", Cmd: "echo hi"}
 	cfg.Normalize()
 	script := BuildSyncHelperScript(cfg)
-	for _, must := range []string{"restored.ok", "flock -w 300", "rclone sync", "--drive-chunk-size 128M", "--local-no-check-updated", ".colabignore"} {
+	for _, must := range []string{"restored.ok", `LOCK_WAIT="${COLAB_SYNC_LOCK_WAIT:-300}"`, `flock -w "$LOCK_WAIT" 9`, "COLAB_SYNC_STATS", "rclone sync", "--drive-chunk-size 128M", "--local-no-check-updated", ".colabignore"} {
 		if !strings.Contains(script, must) {
 			t.Fatalf("sync helper missing %q", must)
 		}
@@ -37,7 +42,17 @@ func TestJobWrapperTrapsTermAndSyncs(t *testing.T) {
 	cfg := &config.RunConfig{Session: "s1", Cmd: `for i in 1 2; do echo "$i $(hostname)"; done`, RunID: "run42"}
 	cfg.Normalize()
 	script := BuildJobWrapperScript(cfg)
-	for _, must := range []string{"trap cleanup_trap TERM INT", "/usr/local/bin/colab-runner-sync", "run42", "status.json", `setsid bash -l "$USER_CMD"`} {
+	for _, must := range []string{
+		"trap cleanup_trap TERM INT",
+		"trap - TERM INT",
+		"CHILD_PID_FILE",
+		"/tmp/colab-runner-skip-trap-sync",
+		"/tmp/colab-runner-grace-sec",
+		"/usr/local/bin/colab-runner-sync",
+		"run42",
+		"status.json",
+		`setsid bash -l "$USER_CMD"`,
+	} {
 		if !strings.Contains(script, must) {
 			t.Fatalf("job wrapper missing %q", must)
 		}
@@ -96,14 +111,17 @@ func TestBootstrapWarmReuseAndCodeOrderingAndSmartSetup(t *testing.T) {
 	// Verify all generated Python scripts parse cleanly with python3 ast.parse (if python3 is on PATH).
 	if py, err := exec.LookPath("python3"); err == nil {
 		scripts := map[string]string{
-			"bootstrap":     boot,
-			"probe":         BuildProbePythonForLog(cfg.Workdir, 20, "job-002.log"),
-			"list_logs":     BuildListLogsPython(cfg.Workdir),
-			"restart_sync":  BuildRestartSyncLoopPython(cfg.Workdir),
-			"manual_sync":   BuildManualSyncPython(),
-			"shutdown":      BuildGracefulShutdownPython(true),
-			"stop_job_only": BuildStopJobOnlyPython(true),
-			"gpu_check":     BuildGPUCheckPython(),
+			"bootstrap":      boot,
+			"probe":          BuildProbePythonForLog(cfg.Workdir, 20, "job-002.log"),
+			"list_logs":      BuildListLogsPython(cfg.Workdir),
+			"restart_sync":   BuildRestartSyncLoopPython(cfg.Workdir),
+			"manual_sync":    BuildManualSyncPython(),
+			"shutdown":       BuildGracefulShutdownPython(true),
+			"stop_job_only":  BuildStopJobOnlyPython(true),
+			"start_stop_op":  BuildStartStopOpPython(StopOpOptions{OpID: "op-1", Kind: "stop", Workdir: cfg.Workdir, StopJob: true, DoSync: true}),
+			"poll_stop_op":   BuildPollStopOpPython("op-1", "stop", cfg.Workdir),
+			"stop_op_worker": stopOpWorkerPython,
+			"gpu_check":      BuildGPUCheckPython(),
 		}
 		for name, src := range scripts {
 			cmd := exec.Command(py, "-c", "import ast, sys; ast.parse(sys.stdin.read())")
@@ -159,5 +177,155 @@ func TestBootstrapWarmReuseAndCodeOrderingAndSmartSetup(t *testing.T) {
 	list, err := ParseRemoteLogList("COLAB_RUNNER_LOGS={\"current\":\"job-002.log\",\"logs\":[{\"name\":\"job-001.log\",\"size\":100},{\"name\":\"job-002.log\",\"size\":200}]}\n")
 	if err != nil || list.Current != "job-002.log" || len(list.Logs) != 2 {
 		t.Fatalf("ParseRemoteLogList: list=%+v err=%v", list, err)
+	}
+}
+
+func TestParseStopOpStatusAndProbeDiskFields(t *testing.T) {
+	raw := "COLAB_RUNNER_STOP={\"op_id\":\"op-42\",\"kind\":\"stop\",\"pid\":1234,\"phase\":\"syncing\",\"detail\":\"running rclone\",\"job_alive\":false,\"sync_alive\":true,\"last_sync\":\"2026-12-01T16:10:00Z\",\"log_tail\":\"Transferred: 12 GiB / 47 GiB\",\"disk_total_gb\":235.7,\"disk_used_gb\":142.3,\"disk_free_gb\":93.4}\n"
+	st, err := ParseStopOpStatus(raw)
+	if err != nil {
+		t.Fatalf("ParseStopOpStatus: %v", err)
+	}
+	if st.OpID != "op-42" || st.Phase != "syncing" || st.JobAlive || !st.SyncAlive || st.DiskFreeGB != 93.4 || !strings.Contains(st.LogTail, "12 GiB") {
+		t.Fatalf("unexpected stop op status: %+v", st)
+	}
+
+	probeRaw := "COLAB_RUNNER_PROBE={\"hb\":true,\"job_alive\":true,\"sync_alive\":true,\"restored\":true,\"disk_total_gb\":235.7,\"disk_used_gb\":180.0,\"disk_free_gb\":55.7}\n"
+	p, err := ParseProbeOutput(probeRaw)
+	if err != nil || p.DiskTotalGB != 235.7 || p.DiskFreeGB != 55.7 {
+		t.Fatalf("expected disk metrics in probe: p=%+v err=%v", p, err)
+	}
+}
+
+func TestAcquireSessionExecLockMutualExclusion(t *testing.T) {
+	lockPath := filepath.Join(t.TempDir(), "s1", "exec.lock")
+	rel1, err := AcquireSessionExecLock(context.Background(), lockPath, time.Second)
+	if err != nil {
+		t.Fatalf("first AcquireSessionExecLock: %v", err)
+	}
+
+	// Second concurrent acquire must time out with ErrExecLockBusy while first holds lock.
+	_, err2 := AcquireSessionExecLock(context.Background(), lockPath, 150*time.Millisecond)
+	if !errors.Is(err2, ErrExecLockBusy) {
+		t.Fatalf("expected ErrExecLockBusy while locked, got: %v", err2)
+	}
+
+	rel1()
+
+	// After release, acquiring succeeds immediately.
+	rel2, err3 := AcquireSessionExecLock(context.Background(), lockPath, time.Second)
+	if err3 != nil {
+		t.Fatalf("AcquireSessionExecLock after release: %v", err3)
+	}
+	rel2()
+}
+
+func TestIsTransientExecError(t *testing.T) {
+	if !IsTransientExecError(CmdResult{ExitCode: 1, Stderr: "RuntimeError: Connection was lost."}, nil) {
+		t.Fatalf("expected Connection was lost to be transient")
+	}
+	if !IsTransientExecError(CmdResult{ExitCode: 0}, errors.New("probe marker not found in output")) {
+		t.Fatalf("expected missing probe marker to be transient")
+	}
+	if IsTransientExecError(CmdResult{ExitCode: -1, Err: ErrExecLockBusy}, ErrExecLockBusy) {
+		t.Fatalf("ErrExecLockBusy should not be classified as remote transient websocket error")
+	}
+	if IsTransientExecError(CmdResult{ExitCode: 2, Stderr: "invalid session name"}, nil) {
+		t.Fatalf("permanent error should not be transient")
+	}
+}
+
+func TestGeneratedProbeAndDetachedStopExecuteEndToEnd(t *testing.T) {
+	py, err := exec.LookPath("python3")
+	if err != nil {
+		t.Skip("python3 not found")
+	}
+
+	tmp := t.TempDir()
+	meta := filepath.Join(tmp, ".colab-runner")
+	logsDir := filepath.Join(meta, "logs")
+	if err := os.MkdirAll(logsDir, 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	_ = os.WriteFile(filepath.Join(meta, "restored.ok"), []byte("run-e2e\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(meta, "last_sync.txt"), []byte("2026-12-01T16:30:00Z\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(logsDir, "job-001.log"), []byte("epoch 1\nepoch 2\n"), 0o644)
+	_ = os.Symlink("logs/job-001.log", filepath.Join(meta, "current.log"))
+
+	// 1. Run generated BuildProbePythonForLog end-to-end and verify disk metrics & log tail.
+	probeCmd := exec.Command(py, "-")
+	probeCmd.Stdin = strings.NewReader(BuildProbePythonForLog(tmp, 10, ""))
+	probeOut, err := probeCmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("probe python failed: %v\n%s", err, string(probeOut))
+	}
+	probe, err := ParseProbeOutput(string(probeOut))
+	if err != nil {
+		t.Fatalf("ParseProbeOutput: %v\nout:\n%s", err, string(probeOut))
+	}
+	if !probe.Heartbeat || !probe.Restored || probe.LogFile != "job-001.log" || !strings.Contains(probe.LogTail, "epoch 2") {
+		t.Fatalf("unexpected probe result: %+v", probe)
+	}
+	if probe.DiskTotalGB <= 0 || probe.DiskFreeGB <= 0 {
+		t.Fatalf("expected positive disk metrics from shutil.disk_usage, got total=%.2f free=%.2f", probe.DiskTotalGB, probe.DiskFreeGB)
+	}
+
+	// 2. Run generated BuildStartStopOpPython + BuildPollStopOpPython end-to-end (no tmux job, no sync).
+	t.Cleanup(func() {
+		_ = os.Remove("/tmp/colab-runner-op-sync.json")
+		_ = os.Remove("/tmp/colab-runner-op-sync.log")
+		_ = os.Remove("/tmp/colab-runner-op-sync-worker.py")
+	})
+	opID := "test-e2e-" + config.NewRunID()
+	startSrc := BuildStartStopOpPython(StopOpOptions{
+		OpID:    opID,
+		Kind:    "sync",
+		Workdir: tmp,
+		StopJob: false,
+		DoSync:  false,
+	})
+	startCmd := exec.Command(py, "-")
+	startCmd.Stdin = strings.NewReader(startSrc)
+	startOut, err := startCmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("start stop op python failed: %v\n%s", err, string(startOut))
+	}
+	st, err := ParseStopOpStatus(string(startOut))
+	if err != nil {
+		t.Fatalf("ParseStopOpStatus(start): %v\nout:\n%s", err, string(startOut))
+	}
+	if st.OpID != opID || st.DiskTotalGB <= 0 {
+		t.Fatalf("unexpected start op status: %+v", st)
+	}
+
+	// Poll until done (should finish within <1s).
+	deadline := time.Now().Add(5 * time.Second)
+	for st.Phase != "done" && time.Now().Before(deadline) {
+		time.Sleep(100 * time.Millisecond)
+		pollCmd := exec.Command(py, "-")
+		pollCmd.Stdin = strings.NewReader(BuildPollStopOpPython(opID, "sync", tmp))
+		pollOut, err := pollCmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("poll stop op python failed: %v\n%s", err, string(pollOut))
+		}
+		st, err = ParseStopOpStatus(string(pollOut))
+		if err != nil {
+			t.Fatalf("ParseStopOpStatus(poll): %v\nout:\n%s", err, string(pollOut))
+		}
+	}
+	if st.Phase != "done" {
+		t.Fatalf("expected detached op to reach phase=done, got: %+v", st)
+	}
+
+	// Idempotent re-invocation with same OpID returns done without restarting.
+	idemCmd := exec.Command(py, "-")
+	idemCmd.Stdin = strings.NewReader(startSrc)
+	idemOut, err := idemCmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("idempotent start failed: %v\n%s", err, string(idemOut))
+	}
+	st2, err := ParseStopOpStatus(string(idemOut))
+	if err != nil || st2.Phase != "done" || st2.OpID != opID {
+		t.Fatalf("expected idempotent phase=done, got st=%+v err=%v", st2, err)
 	}
 }

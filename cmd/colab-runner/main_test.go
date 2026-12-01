@@ -1,9 +1,11 @@
 package main
 
 import (
+	"errors"
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/milesuai/colab-runner/internal/config"
 )
@@ -61,5 +63,47 @@ func TestEnsureLiveControlWatchdogProtectsLegacyWatchdog(t *testing.T) {
 	pid, st, err := ensureLiveControlWatchdog(store)
 	if err != nil || pid != os.Getpid() || st.VMState != "running" {
 		t.Fatalf("expected success for v1 watchdog, got pid=%d st=%+v err=%v", pid, st, err)
+	}
+}
+
+func TestSendControlAndWaitReturnsTypedTimeout(t *testing.T) {
+	tmp := t.TempDir()
+	store, err := config.NewSessionStore("timeout-test", tmp)
+	if err != nil {
+		t.Fatalf("NewSessionStore: %v", err)
+	}
+	if err := store.WritePID(os.Getpid()); err != nil {
+		t.Fatalf("WritePID: %v", err)
+	}
+	if err := store.SaveState(&config.SessionState{
+		Session:        "timeout-test",
+		RunID:          "run1",
+		Status:         "running",
+		VMState:        "running",
+		ControlVersion: config.ControlProtocolVersion,
+	}); err != nil {
+		t.Fatalf("SaveState: %v", err)
+	}
+
+	_, err = sendControlAndWait(store, &config.ControlCommand{
+		ID:     "cmd-t1",
+		Action: config.ActionReplace,
+	}, 250*time.Millisecond)
+	if !errors.Is(err, errControlWaitTimeout) {
+		t.Fatalf("expected errControlWaitTimeout, got: %v", err)
+	}
+}
+
+func TestFormatDiskLineAndTailLinesStr(t *testing.T) {
+	normal := formatDiskLine(100.0, 235.7, 135.7)
+	if strings.Contains(normal, "LOW DISK") || !strings.Contains(normal, "135.7 GiB free") {
+		t.Fatalf("unexpected normal disk line: %q", normal)
+	}
+	low := formatDiskLine(225.0, 235.7, 10.7)
+	if !strings.Contains(low, "[LOW DISK]") {
+		t.Fatalf("expected [LOW DISK] warning for <15 GiB free, got: %q", low)
+	}
+	if got := tailLinesStr("a\nb\nc\nd\n", 2); got != "c\nd" {
+		t.Fatalf("tailLinesStr = %q, want %q", got, "c\nd")
 	}
 }

@@ -208,16 +208,18 @@ Provision (or attach to) a Colab VM, upload code, restore workdir from Drive, ru
 ### `colab-runner replace -s <session> --cmd <cmd> [flags]`
 Hot-swap the running job on an already-acquired VM without releasing the GPU or losing `/tmp` caches:
 1. Pre-validates optional `--gpu` / `--min-vram-gb` against the live VM (fails fast without touching the running job if VRAM is insufficient).
-2. Gracefully stops ONLY the active remote `tmux job` (`SIGTERM` → checkpoint wait → `flock`-locked Drive sync, unless `--no-sync`).
-3. Uploads & unpacks optional fresh code (`--local-dir` or `--git-repo`/`--git-ref`) without letting Drive restore overwrite it, skips unchanged `--setup` on the warm VM (unless `--rerun-setup` or dependency manifests changed), and launches the new command with a fresh per-job log (`logs/job-002.log`).
-4. Optional flags: `--name`, `--setup`, `--no-setup`, `--rerun-setup`, `--idle-timeout`, `--allow-long-idle`, `--clear-queue`, `--no-sync`.
+2. Persists `pending_transition` state **before** sending `SIGTERM`, and runs the remote stop + optional Drive sync inside a **non-blocking detached worker** outside the Jupyter kernel (polling with short heartbeats so multi-GB `rclone` uploads never stall the kernel or trigger false crash alerts).
+3. Supports fast hot-swaps via `--no-sync` (alias `--skip-final-sync`, preserving local `/content/work` without waiting on Drive) and `--force` (alias `--kill-now`, immediately `SIGKILL`ing the old process group without waiting for graceful checkpoint save). Passing a new `replace --no-sync --force` while a slow sync is in flight supersedes and aborts the slow sync immediately.
+4. Streams live watchdog transition progress (`stopping_job` → `syncing` with `rclone` stats → `launching`) up to `--timeout` (default `15m`, `0` = wait indefinitely; `Ctrl-C` detaches locally while the watchdog completes the swap).
+5. Uploads & unpacks optional fresh code (`--local-dir` or `--git-repo`/`--git-ref`), applies per-job `--exclude` patterns to both archive packing and remote `rclone sync` (e.g. `--exclude '**/optimizer.pt'`), supports per-job `--no-drive-sync` for scratch runs, skips unchanged `--setup` on the warm VM (unless `--rerun-setup` or dependency manifests changed), and launches with a fresh per-job log (`logs/job-002.log`).
+6. Optional flags: `--name`, `--setup`, `--no-setup`, `--rerun-setup`, `--idle-timeout`, `--allow-long-idle`, `--clear-queue`, `--no-sync` / `--skip-final-sync`, `--force` / `--kill-now`, `--grace-timeout` (default `60s`), `--timeout` (default `15m`), `--exclude` (repeatable), `--no-drive-sync`.
 
-### `colab-runner cancel -s <session> [--idle-timeout 15m] [--next] [--clear-queue] [--no-sync]`
-*(Alias: `stop-job`)* Stops **only** the active remote `tmux job` (graceful `SIGTERM` + locked Drive sync) while keeping the VM, `/tmp` caches, and watchdog heartbeats alive in `idle` state (defaults to `15m` hold if session `idle_timeout` was `0`, pauses pending queued jobs unless `--next` is passed).
+### `colab-runner cancel -s <session> [--idle-timeout 15m] [--next] [--clear-queue] [--no-sync] [--force] [--grace-timeout 60s] [--timeout 15m]`
+*(Alias: `stop-job`)* Non-blockingly stops **only** the active remote `tmux job` (`SIGTERM` or immediate `--force` / `--kill-now`, plus optional locked Drive sync unless `--no-sync` / `--skip-final-sync`) while keeping the VM, `/tmp` caches, and watchdog heartbeats alive in `idle` state (defaults to `15m` hold if session `idle_timeout` was `0`, pauses pending queued jobs unless `--next` is passed).
 
 ### `colab-runner queue <add|ls|rm|clear|resume> -s <session>`
 Run multi-stage pipelines sequentially on the exact same acquired GPU VM:
-- `queue add -s <session> --cmd <cmd> [--name ...] [--local-dir ... | --git-repo ... --git-ref ...] [--setup ...] [--rerun-setup] [--continue-on-error] [--idle-timeout ...] [--resume]` — freezes any code snapshot immediately and appends to `queue.json` (starts right away if VM is `idle`).
+- `queue add -s <session> --cmd <cmd> [--name ...] [--local-dir ... | --git-repo ... --git-ref ...] [--setup ...] [--rerun-setup] [--exclude ...] [--no-drive-sync] [--continue-on-error] [--idle-timeout ...] [--resume]` — freezes any code snapshot immediately and appends to `queue.json` (starts right away if VM is `idle`). Per-job `--exclude` and `--no-drive-sync` apply only to that job and revert cleanly to the session baseline for subsequent jobs.
 - `queue ls -s <session>` — shows active job, pause status, and pending queue.
 - `queue rm -s <session> <job-id>` — removes one pending job and its staged snapshot.
 - `queue clear -s <session>` — removes all pending jobs.
@@ -227,11 +229,12 @@ Run multi-stage pipelines sequentially on the exact same acquired GPU VM:
 ### `colab-runner hold -s <session> --idle-timeout <dur> | --release`
 Set or extend the warm-idle hold timeout on a live session (e.g. `colab-runner hold -s exp --idle-timeout 30m`), or pass `--release` (`--idle-timeout 0`) to stop holding and immediately terminate if idle.
 
-### `colab-runner status -s <session>`
-Shows local watchdog PID, `vm_state` (`running` / `idle` / `stopping` / `stopped`), GPU/VRAM, live CU burn rate, current/last job, idle TTL countdown, pending queue count/pause state, heartbeat/last sync, Colab backend assignment, remote `tmux` health, and the last 10 lines of the active per-job log.
+### `colab-runner status -s <session> [--cached]`
+Shows local watchdog PID, `vm_state` (`running` / `idle` / `replacing` / `cancelling` / `stopping` / `stopped`), active transition progress, GPU/VRAM, remote `/content` NVMe disk usage/free space (with low-disk warnings), live CU burn rate, current/last job, idle TTL countdown, pending queue count/pause state, heartbeat/last sync, Colab backend assignment, remote `tmux` health, and the last 10 lines of the active per-job log. Coordinates locally via per-session `exec.lock` and falls back to the watchdog's cached probe snapshot if the kernel is busy (or pass `--cached` / `--local` for instant offline output).
 
-### `colab-runner logs -s <session> [-n 50] [-f] [--job <id|file>] [--list-jobs] [--watchdog]`
-- Default: fetches the active per-job log (`.colab-runner/current.log`, falling back to legacy `.colab-runner/job.log`). Pass `-f` to poll every 5 s.
+### `colab-runner logs -s <session> [-n 50] [-f] [--cached] [--job <id|file>] [--list-jobs] [--watchdog]`
+- Default: fetches the active per-job log (`.colab-runner/current.log`, falling back to legacy `.colab-runner/job.log`) with per-session `exec.lock` coordination, transient websocket retry, and automatic fallback to the watchdog's cached log tail if the kernel is busy. Pass `-f` to poll every 5 s (resilient to transient blips).
+- `--cached`: reads the watchdog's latest cached remote log tail locally with zero kernel contention.
 - `--job <id|file>`: reads a specific historical per-job log (e.g. `--job 001` or `--job job-001.log`).
 - `--list-jobs`: lists local job history and remote `.colab-runner/logs/*.log` files.
 - `--watchdog`: reads or tails (`-f`) the local watchdog log at `~/.local/state/colab-runner/<session>/watchdog.log`.
@@ -241,8 +244,8 @@ Opens an interactive SSH session into the VM using `~/.ssh/colab_ed25519` (auto-
 - Pass `--attach` to jump straight into `tmux attach -t job` (detach safely with `Ctrl-B` then `D`).
 - **Note:** Colab allows only **1** concurrent `colab ssh` connection per VM (`HTTP 429` if a second SSH opens). Because `colab-runner` uses `colab exec` for all watchdog operations, your interactive SSH slot stays free.
 
-### `colab-runner sync -s <session>`
-Triggers an immediate `flock`-locked `rclone sync` from `/content/work` to Google Drive on the running VM.
+### `colab-runner sync -s <session> [--timeout 30m]`
+Triggers an immediate non-blocking `flock`-locked `rclone sync` from `/content/work` to Google Drive via a detached remote worker (streaming transfer progress without blocking the Jupyter kernel).
 
 ### `colab-runner ls -s <session> [--path SUBPATH] [--remote REMOTE]`
 Lists files saved on Google Drive (works while running **and** after the VM stops).
@@ -250,11 +253,11 @@ Lists files saved on Google Drive (works while running **and** after the VM stop
 ### `colab-runner pull -s <session> [DEST_DIR] [--path SUBPATH] [--include-meta] [--remote REMOTE]`
 Downloads outputs from Google Drive back to your Mac using multi-stream `rclone copy` (defaults to `./<session>-out`, excludes `.colab-runner/` metadata unless `--include-meta` is passed). Works anytime, even after the VM has stopped.
 
-### `colab-runner stop -s <session> [--no-sync]`
+### `colab-runner stop -s <session> [--no-sync] [--force] [--grace-timeout 60s] [--timeout 30m]`
 Safely closes a job early before completion:
 1. Stops the local detached watchdog (`SIGTERM`).
-2. Sends `SIGINT`/`SIGTERM` gracefully to the remote `tmux` `job` (giving your script up to 15 s to checkpoint).
-3. Runs a final `flock`-locked `rclone sync` to Google Drive (unless `--no-sync`).
+2. Stops the remote `tmux` `job` via a detached worker (`SIGTERM` + `--grace-timeout` wait for checkpoint save, or immediate `SIGKILL` with `--force` / `--kill-now`).
+3. Runs a final `flock`-locked `rclone sync` to Google Drive without blocking the Jupyter kernel (unless `--no-sync` / `--skip-final-sync`).
 4. Calls `colab stop -s <session>`, prints `colab usage` (`Usage rate: 0.00/hr`, `Active assignments: 0`), and sends a **Stopped Manually** notification.
 
 ### `colab-runner notify-test [-s label]`

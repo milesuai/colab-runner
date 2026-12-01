@@ -95,14 +95,15 @@ colab-runner start -s <session> --gpu G4 --min-vram-gb 70 --idle-timeout 30m --d
   --cmd "python3 -u stage1.py"
 
 # While idle, calling `colab-runner start -s <session> ...` again seamlessly reuses the warm VM!
-# Hot-swap a running job mid-flight (graceful SIGTERM + Drive sync + fresh code + skip unchanged --setup):
-colab-runner replace -s <session> --local-dir . --cmd "python3 -u stage1_fast.py"
+# Hot-swap a running job mid-flight (non-blocking detached stop/sync; add --no-sync --force for instant warm swap):
+colab-runner replace -s <session> --local-dir . --exclude "**/optimizer.pt" --cmd "python3 -u stage1_fast.py"
+colab-runner replace -s <session> --no-sync --force --local-dir . --cmd "python3 -u stage1_fix.py"
 
 # Stop ONLY the running job while keeping the GPU & /tmp caches alive in idle hold:
 colab-runner cancel -s <session> --idle-timeout 20m
 
 # Queue approved sequential stages on the same VM (fail-stop by default; --continue-on-error opt-in):
-colab-runner queue add -s <session> --name train --local-dir . --cmd "python3 -u train.py"
+colab-runner queue add -s <session> --name train --local-dir . --exclude "**/optimizer.pt" --cmd "python3 -u train.py"
 colab-runner queue add -s <session> --name eval --cmd "python3 -u eval.py"
 colab-runner queue ls -s <session>
 colab-runner queue resume -s <session>
@@ -115,12 +116,14 @@ colab-runner hold -s <session> --release
 ## 4. Monitoring, Retrieving Outputs, and Stopping
 
 ```bash
-colab-runner status -s <session>               # watchdog + vm_state + GPU/VRAM + idle TTL + queue + log tail
-colab-runner logs -s <session> -n 100          # current per-job log (never collides with SSH)
+colab-runner status -s <session>               # watchdog + vm_state + GPU/VRAM + /content disk free + idle TTL + queue + log tail
+colab-runner status -s <session> --cached      # instant local status + last cached remote probe (zero kernel contention)
+colab-runner logs -s <session> -n 100          # current per-job log (locked against watchdog collisions, auto-falls back to cache)
+colab-runner logs -s <session> --cached -n 80  # instant cached log tail without touching the Jupyter kernel
 colab-runner logs -s <session> --list-jobs     # list all per-job logs (job-001.log, job-002.log, ...)
 colab-runner logs -s <session> --job 001       # inspect a specific prior job's log
 colab-runner logs -s <session> --watchdog -f   # local watchdog event stream
-colab-runner sync -s <session>                 # force immediate locked Drive sync
+colab-runner sync -s <session>                 # force immediate non-blocking locked Drive sync
 colab-runner ls -s <session>                   # list Drive outputs (works while stopped)
 colab-runner pull -s <session> ./results       # download outputs from Drive (works while stopped)
 colab-runner stop -s <session>                 # FULL teardown: stop job, clear queue, sync Drive, terminate VM, verify 0.00/hr

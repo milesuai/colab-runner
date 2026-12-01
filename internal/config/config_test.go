@@ -230,3 +230,83 @@ func TestLegacyStateJSONBackwardCompatibility(t *testing.T) {
 		t.Fatalf("unexpected legacy load: %+v", st)
 	}
 }
+
+func TestMergeUniqueExcludesAndParseDurationFlag(t *testing.T) {
+	merged := MergeUniqueExcludes([]string{"*.pyc", ".venv/**"}, []string{"**/optimizer.pt", "*.pyc", "  ", "**/scheduler.pt"})
+	want := []string{"*.pyc", ".venv/**", "**/optimizer.pt", "**/scheduler.pt"}
+	if strings.Join(merged, ",") != strings.Join(want, ",") {
+		t.Fatalf("MergeUniqueExcludes = %v, want %v", merged, want)
+	}
+
+	if d, err := ParseDurationFlag("15m"); err != nil || d.Seconds() != 900 {
+		t.Fatalf("15m -> (%v, %v)", d, err)
+	}
+	if d, err := ParseDurationFlag("120"); err != nil || d.Seconds() != 120 {
+		t.Fatalf("120 -> (%v, %v)", d, err)
+	}
+	if d, err := ParseDurationFlag("0"); err != nil || d != 0 {
+		t.Fatalf("0 -> (%v, %v)", d, err)
+	}
+	if _, err := ParseDurationFlag("-5s"); err == nil {
+		t.Fatalf("expected error on negative duration")
+	}
+}
+
+func TestCachedProbeAndPendingTransitionRoundTrip(t *testing.T) {
+	tmp := t.TempDir()
+	store, err := NewSessionStore("cachetest", tmp)
+	if err != nil {
+		t.Fatalf("NewSessionStore: %v", err)
+	}
+
+	wantProbe := &CachedProbe{
+		CapturedAt:  "2026-12-01T16:00:00Z",
+		JobAlive:    true,
+		SyncAlive:   true,
+		Restored:    true,
+		LastSync:    "2026-12-01T15:59:00Z",
+		LogFile:     "job-017.log",
+		DiskTotalGB: 235.7,
+		DiskUsedGB:  142.3,
+		DiskFreeGB:  93.4,
+	}
+	if err := store.SaveCachedProbe(wantProbe, "line 1\nline 2\n"); err != nil {
+		t.Fatalf("SaveCachedProbe: %v", err)
+	}
+	gotProbe, gotTail, err := store.LoadCachedProbe()
+	if err != nil {
+		t.Fatalf("LoadCachedProbe: %v", err)
+	}
+	if gotProbe.LogFile != "job-017.log" || gotProbe.DiskFreeGB != 93.4 || gotTail != "line 1\nline 2\n" {
+		t.Fatalf("cached probe mismatch: probe=%+v tail=%q", gotProbe, gotTail)
+	}
+
+	st := &SessionState{
+		Session:     "cachetest",
+		Status:      "replacing",
+		VMState:     "replacing",
+		DiskTotalGB: 235.7,
+		DiskFreeGB:  93.4,
+		PendingTransition: &PendingTransition{
+			Action:        ActionReplace,
+			CommandID:     "cmd-1",
+			OpID:          "op-1",
+			Phase:         "syncing",
+			PreviousRunID: "old-run",
+			TargetJob:     &JobSpec{ID: "j-new", Cmd: "python v2.py", Excludes: []string{"**/optimizer.pt"}},
+			NoSync:        false,
+			Force:         true,
+			StartedAt:     "2026-12-01T16:05:00Z",
+		},
+	}
+	if err := store.SaveState(st); err != nil {
+		t.Fatalf("SaveState: %v", err)
+	}
+	loaded, err := store.LoadState()
+	if err != nil {
+		t.Fatalf("LoadState: %v", err)
+	}
+	if loaded.PendingTransition == nil || loaded.PendingTransition.OpID != "op-1" || !loaded.PendingTransition.Force || loaded.DiskFreeGB != 93.4 {
+		t.Fatalf("unexpected state round-trip: %+v", loaded)
+	}
+}

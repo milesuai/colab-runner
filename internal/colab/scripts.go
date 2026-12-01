@@ -11,16 +11,52 @@ import (
 
 // ProbeResult is returned by the lightweight remote health/heartbeat check over `colab exec`.
 type ProbeResult struct {
-	Heartbeat  bool   `json:"hb"`
-	JobAlive   bool   `json:"job_alive"`
-	SyncAlive  bool   `json:"sync_alive"`
-	Restored   bool   `json:"restored"`
-	StatusRun  string `json:"status_run_id"`
-	ExitCode   *int   `json:"exit_code"`
-	FinishedAt string `json:"finished_at"`
-	LastSync   string `json:"last_sync"`
-	LogFile    string `json:"log_file,omitempty"`
-	LogTail    string `json:"log_tail"`
+	Heartbeat   bool    `json:"hb"`
+	JobAlive    bool    `json:"job_alive"`
+	SyncAlive   bool    `json:"sync_alive"`
+	Restored    bool    `json:"restored"`
+	StatusRun   string  `json:"status_run_id"`
+	ExitCode    *int    `json:"exit_code"`
+	FinishedAt  string  `json:"finished_at"`
+	LastSync    string  `json:"last_sync"`
+	LogFile     string  `json:"log_file,omitempty"`
+	LogTail     string  `json:"log_tail"`
+	DiskTotalGB float64 `json:"disk_total_gb,omitempty"`
+	DiskUsedGB  float64 `json:"disk_used_gb,omitempty"`
+	DiskFreeGB  float64 `json:"disk_free_gb,omitempty"`
+}
+
+// StopOpOptions configures a non-blocking detached remote stop and/or Drive sync operation.
+type StopOpOptions struct {
+	OpID         string // unique operation identifier (makes start idempotent across retries)
+	Kind         string // "stop" (default) or "sync"
+	Workdir      string // remote workdir (default /content/work)
+	StopJob      bool   // stop remote tmux session 'job'
+	StopSyncLoop bool   // stop remote tmux session 'sync' (true for VM shutdown; false for replace/cancel)
+	DoSync       bool   // run locked /usr/local/bin/colab-runner-sync
+	Force        bool   // skip graceful SIGTERM wait and SIGKILL job process group immediately
+	GraceSec     int    // graceful SIGTERM wait seconds before SIGKILL (default 60)
+	KillPrevOp   bool   // terminate any previous in-flight detached worker of the same Kind
+}
+
+// StopOpStatus is returned by BuildStartStopOpPython and BuildPollStopOpPython.
+type StopOpStatus struct {
+	OpID        string  `json:"op_id"`
+	Kind        string  `json:"kind,omitempty"`
+	PID         int     `json:"pid,omitempty"`
+	Phase       string  `json:"phase"` // starting, stopping_sync, stopping_job, syncing, done, error
+	Detail      string  `json:"detail,omitempty"`
+	Error       string  `json:"error,omitempty"`
+	ExitCode    int     `json:"rc,omitempty"`
+	JobAlive    bool    `json:"job_alive"`
+	SyncAlive   bool    `json:"sync_alive"`
+	StartedAt   string  `json:"started_at,omitempty"`
+	FinishedAt  string  `json:"finished_at,omitempty"`
+	LastSync    string  `json:"last_sync,omitempty"`
+	LogTail     string  `json:"log_tail,omitempty"`
+	DiskTotalGB float64 `json:"disk_total_gb,omitempty"`
+	DiskUsedGB  float64 `json:"disk_used_gb,omitempty"`
+	DiskFreeGB  float64 `json:"disk_free_gb,omitempty"`
 }
 
 // BootstrapOptions controls how BuildBootstrapPythonWithOptions configures a fresh or warm VM.
@@ -58,8 +94,12 @@ if [ ! -f "$GUARD" ]; then
 fi
 
 (
-  flock -w 300 9
+  LOCK_WAIT="${COLAB_SYNC_LOCK_WAIT:-300}"
+  flock -w "$LOCK_WAIT" 9
   EXTRA_ARGS=(--exclude "/.colab-runner/code.tar.gz")
+  if [ "${COLAB_SYNC_STATS:-0}" = "1" ]; then
+    EXTRA_ARGS+=(--stats 10s --stats-one-line -v)
+  fi
   if [ -L "$META/current.log" ]; then
     EXTRA_ARGS+=(--exclude "/.colab-runner/current.log")
   fi
@@ -150,14 +190,29 @@ mkdir -p "$META"
 %s
 
 CHILD_PID=""
+CHILD_PID_FILE="/tmp/colab-runner-job-child.pid"
+rm -f "$CHILD_PID_FILE" /tmp/colab-runner-skip-trap-sync /tmp/colab-runner-grace-sec
 cleanup_trap() {
+  trap - TERM INT
   echo "[colab-runner] $(date -u +%%Y-%%m-%%dT%%H:%%M:%%SZ) signal received, forwarding to job..." | tee -a "$LOG"
+  GRACE=30
+  if [ -f /tmp/colab-runner-grace-sec ]; then
+    GVAL="$(tr -dc '0-9' < /tmp/colab-runner-grace-sec)"
+    if [ -n "$GVAL" ]; then
+      GRACE="$GVAL"
+    fi
+  fi
   if [ -n "$CHILD_PID" ] && kill -0 "$CHILD_PID" 2>/dev/null; then
     kill -TERM -- -"$CHILD_PID" 2>/dev/null || kill -TERM "$CHILD_PID" 2>/dev/null || true
-    for _ in $(seq 1 20); do
+    for _ in $(seq 1 "$GRACE"); do
       kill -0 "$CHILD_PID" 2>/dev/null || break
       sleep 1
     done
+  fi
+  rm -f "$CHILD_PID_FILE"
+  if [ -f /tmp/colab-runner-skip-trap-sync ]; then
+    echo "[colab-runner] $(date -u +%%Y-%%m-%%dT%%H:%%M:%%SZ) skipping trap sync (managed by colab-runner stop/replace)." | tee -a "$LOG"
+    exit 143
   fi
   echo "[colab-runner] $(date -u +%%Y-%%m-%%dT%%H:%%M:%%SZ) running emergency final sync..." | tee -a "$LOG"
   %s
@@ -172,8 +227,10 @@ cd "$WORKDIR"
 set +e
 setsid bash -l "$USER_CMD" >> "$LOG" 2>&1 &
 CHILD_PID=$!
+echo "$CHILD_PID" > "$CHILD_PID_FILE"
 wait "$CHILD_PID"
 RC=$?
+rm -f "$CHILD_PID_FILE"
 set -e
 
 FINISHED_AT="$(date -u +%%Y-%%m-%%dT%%H:%%M:%%SZ)"
@@ -356,25 +413,28 @@ else:
 (meta / "restored.ok").write_text(P["run_id"] + "\n", encoding="utf-8")
 
 # Write excludes & helper scripts atomically.
-(meta / "excludes").write_bytes(base64.b64decode(P["excludes"]))
+def atomic_write_bytes(path, data, mode=None):
+    tmp = Path(str(path) + ".tmp")
+    tmp.write_bytes(data)
+    if mode is not None:
+        os.chmod(tmp, mode)
+    os.replace(tmp, path)
+
+atomic_write_bytes(meta / "excludes", base64.b64decode(P["excludes"]))
 
 sync_bin = Path("/usr/local/bin/colab-runner-sync")
-sync_bin.write_bytes(base64.b64decode(P["sync_helper"]))
-os.chmod(sync_bin, 0o755)
+atomic_write_bytes(sync_bin, base64.b64decode(P["sync_helper"]), 0o755)
 
 job_sh = meta / "run_job.sh"
-job_sh.write_bytes(base64.b64decode(P["job_script"]))
-os.chmod(job_sh, 0o755)
+atomic_write_bytes(job_sh, base64.b64decode(P["job_script"]), 0o755)
 
 user_cmd_sh = meta / "user_cmd.sh"
-user_cmd_sh.write_bytes(base64.b64decode(P["user_cmd"]))
-os.chmod(user_cmd_sh, 0o755)
+atomic_write_bytes(user_cmd_sh, base64.b64decode(P["user_cmd"]), 0o755)
 
 sync_sh = meta / "run_sync_loop.sh"
 new_sync_bytes = base64.b64decode(P["sync_loop"])
 sync_changed = (not sync_sh.exists()) or (sync_sh.read_bytes() != new_sync_bytes)
-sync_sh.write_bytes(new_sync_bytes)
-os.chmod(sync_sh, 0o755)
+atomic_write_bytes(sync_sh, new_sync_bytes, 0o755)
 
 # Optional user setup command: on warm VMs, skip when setup command & dependency manifests are unchanged
 # unless --rerun-setup is passed. Marker lives in /tmp so fresh/recovered VMs always run setup.
@@ -408,6 +468,9 @@ if not P["no_drive_sync"]:
     if (not is_warm) or sync_changed or (not sync_alive):
         subprocess.run(["tmux", "kill-session", "-t", "sync"], capture_output=True)
         sh(f"tmux new-session -d -s sync {json.dumps(str(sync_sh))}")
+else:
+    # Per-job --no-drive-sync on a warm VM: pause periodic Drive sync for this job.
+    subprocess.run(["tmux", "kill-session", "-t", "sync"], capture_output=True)
 
 # Start job in tmux session 'job' (fail cleanly if another job is still running).
 chk = subprocess.run(["tmux", "has-session", "-t", "job"], capture_output=True)
@@ -432,7 +495,7 @@ func BuildProbePythonForLog(workdir string, tailLines int, logFile string) strin
 	if tailLines <= 0 {
 		tailLines = 20
 	}
-	return fmt.Sprintf(`import json, subprocess
+	return fmt.Sprintf(`import json, shutil, subprocess
 from pathlib import Path
 
 workdir = Path(%q)
@@ -440,7 +503,10 @@ meta = workdir / ".colab-runner"
 req_log = %q
 
 def tmux_alive(name):
-    return subprocess.run(["tmux", "has-session", "-t", name], capture_output=True).returncode == 0
+    try:
+        return subprocess.run(["tmux", "has-session", "-t", name], capture_output=True).returncode == 0
+    except FileNotFoundError:
+        return False
 
 status = {}
 sp = meta / "status.json"
@@ -457,6 +523,20 @@ if ls_path.exists():
         last_sync = ls_path.read_text(encoding="utf-8").strip()
     except Exception:
         pass
+
+disk_total_gb = 0.0
+disk_used_gb = 0.0
+disk_free_gb = 0.0
+for target in (workdir, Path("/content"), Path("/")):
+    if target.exists():
+        try:
+            du = shutil.disk_usage(str(target))
+            disk_total_gb = round(du.total / (1024 ** 3), 2)
+            disk_used_gb = round(du.used / (1024 ** 3), 2)
+            disk_free_gb = round(du.free / (1024 ** 3), 2)
+            break
+        except Exception:
+            pass
 
 lp = None
 if req_log:
@@ -500,6 +580,9 @@ print("COLAB_RUNNER_PROBE=" + json.dumps({
     "last_sync": last_sync,
     "log_file": log_name,
     "log_tail": log_tail,
+    "disk_total_gb": disk_total_gb,
+    "disk_used_gb": disk_used_gb,
+    "disk_free_gb": disk_free_gb,
 }))
 `, workdir, logFile, tailLines)
 }
@@ -621,6 +704,8 @@ print("SHUTDOWN_OK")
 // BuildStopJobOnlyPython gracefully stops ONLY the remote tmux 'job' session (forwarding SIGTERM
 // for checkpoint flush and running an optional flock-locked Drive sync), while keeping the VM,
 // tmux 'sync' loop, installed packages, and /tmp caches completely intact.
+// Prefer BuildStartStopOpPython + BuildPollStopOpPython for non-blocking execution that keeps
+// Colab's single Jupyter kernel responsive during large Drive syncs.
 func BuildStopJobOnlyPython(doSync bool) string {
 	return fmt.Sprintf(`import os, subprocess, sys, time
 
@@ -650,6 +735,542 @@ if %s and os.path.exists("/usr/local/bin/colab-runner-sync"):
 
 print("JOB_STOP_OK")
 `, pyBool(doSync))
+}
+
+func normalizeStopOpKind(kind string) string {
+	switch strings.ToLower(strings.TrimSpace(kind)) {
+	case "sync":
+		return "sync"
+	default:
+		return "stop"
+	}
+}
+
+const stopOpWorkerPython = `import datetime, json, os, signal, subprocess, sys, time
+from pathlib import Path
+
+P = json.loads(sys.argv[1])
+op_id = P["op_id"]
+kind = P["kind"]
+state_path = Path(f"/tmp/colab-runner-op-{kind}.json")
+log_path = Path(f"/tmp/colab-runner-op-{kind}.log")
+skip_trap_path = Path("/tmp/colab-runner-skip-trap-sync")
+grace_path = Path("/tmp/colab-runner-grace-sec")
+child_pid_path = Path("/tmp/colab-runner-job-child.pid")
+
+my_pid = os.getpid()
+try:
+    my_pgid = os.getpgrp()
+except Exception:
+    my_pgid = my_pid
+
+def utc_now():
+    return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+started_at = utc_now()
+
+def is_superseded():
+    if not state_path.exists():
+        return False
+    try:
+        cur = json.loads(state_path.read_text(encoding="utf-8"))
+        return bool(cur.get("op_id")) and cur.get("op_id") != op_id
+    except Exception:
+        return False
+
+def write_state(phase, detail="", err="", rc=0, finished_at=""):
+    if is_superseded():
+        sys.exit(0)
+    payload = {
+        "op_id": op_id,
+        "kind": kind,
+        "pid": my_pid,
+        "phase": phase,
+        "detail": detail,
+        "error": err,
+        "rc": rc,
+        "started_at": started_at,
+        "finished_at": finished_at,
+    }
+    tmp = Path(f"{state_path}.{my_pid}.tmp")
+    tmp.write_text(json.dumps(payload), encoding="utf-8")
+    os.replace(tmp, state_path)
+
+def tmux_alive(name):
+    try:
+        return subprocess.run(["tmux", "has-session", "-t", name], capture_output=True).returncode == 0
+    except FileNotFoundError:
+        return False
+
+def collect_descendants(root_pids):
+    pids = set()
+    pgids = set()
+    for p in root_pids:
+        if p > 1 and p != my_pid:
+            pids.add(p)
+    if child_pid_path.exists():
+        try:
+            cp = int(child_pid_path.read_text(encoding="utf-8").strip())
+            if cp > 1 and cp != my_pid:
+                pids.add(cp)
+                pgids.add(cp)
+                try:
+                    g = os.getpgid(cp)
+                    if g > 1 and g != my_pgid:
+                        pgids.add(g)
+                except Exception:
+                    pass
+        except Exception:
+            pass
+    try:
+        out = subprocess.check_output(["ps", "-eo", "pid=,ppid=,pgid="], text=True, stderr=subprocess.DEVNULL)
+        children = {}
+        pid_pgid = {}
+        for line in out.splitlines():
+            parts = line.split()
+            if len(parts) >= 3:
+                try:
+                    pid, ppid, pgid = int(parts[0]), int(parts[1]), int(parts[2])
+                    children.setdefault(ppid, []).append(pid)
+                    pid_pgid[pid] = pgid
+                except ValueError:
+                    pass
+        queue = list(pids)
+        while queue:
+            cur = queue.pop(0)
+            g = pid_pgid.get(cur, 0)
+            if g > 1 and g != my_pgid:
+                pgids.add(g)
+            for ch in children.get(cur, []):
+                if ch > 1 and ch != my_pid and ch not in pids:
+                    pids.add(ch)
+                    queue.append(ch)
+    except Exception:
+        pass
+    return pids, pgids
+
+def force_kill_job(pane_pids, saved_pids, saved_pgids):
+    cur_pids, cur_pgids = collect_descendants(pane_pids)
+    all_pgids = saved_pgids | cur_pgids
+    all_pids = saved_pids | cur_pids
+    for g in all_pgids:
+        if g > 1 and g != my_pgid:
+            try:
+                os.killpg(g, signal.SIGKILL)
+            except Exception:
+                pass
+    for p in all_pids:
+        if p > 1 and p != my_pid:
+            try:
+                os.kill(p, signal.SIGKILL)
+            except Exception:
+                pass
+    subprocess.run(["tmux", "kill-session", "-t", "job"], capture_output=True)
+
+def read_log_tail():
+    if not log_path.exists():
+        return ""
+    try:
+        lines = log_path.read_text(encoding="utf-8", errors="replace").splitlines()
+        for line in reversed(lines):
+            s = line.strip()
+            if s:
+                return s[-240:]
+    except Exception:
+        pass
+    return ""
+
+try:
+    write_state("starting", "detached worker running")
+
+    if P.get("stop_sync_loop"):
+        write_state("stopping_sync", "stopping periodic sync loop")
+        subprocess.run(["tmux", "kill-session", "-t", "sync"], capture_output=True)
+
+    if P.get("stop_job"):
+        if tmux_alive("job"):
+            skip_trap_path.write_text(op_id + "\n", encoding="utf-8")
+            try:
+                pane = subprocess.run(["tmux", "list-panes", "-t", "job", "-F", "#{pane_pid}"], capture_output=True, text=True)
+                pane_pids = [int(x) for x in pane.stdout.split() if x.isdigit()]
+                saved_pids, saved_pgids = collect_descendants(pane_pids)
+
+                if P.get("force"):
+                    write_state("stopping_job", "force-killing job process group")
+                    force_kill_job(pane_pids, saved_pids, saved_pgids)
+                    for _ in range(5):
+                        if not tmux_alive("job"):
+                            break
+                        time.sleep(1)
+                else:
+                    grace_sec = max(int(P.get("grace_sec") or 60), 5)
+                    grace_path.write_text(str(grace_sec) + "\n", encoding="utf-8")
+                    write_state("stopping_job", f"sending SIGTERM (grace {grace_sec}s)")
+                    subprocess.run(["tmux", "send-keys", "-t", "job", "C-c"], capture_output=True)
+                    for pid in pane_pids:
+                        try:
+                            os.kill(pid, signal.SIGTERM)
+                        except Exception:
+                            pass
+                    for elapsed in range(grace_sec):
+                        if not tmux_alive("job"):
+                            break
+                        if elapsed > 0 and elapsed % 5 == 0:
+                            write_state("stopping_job", f"waiting for graceful job exit ({elapsed}s/{grace_sec}s)")
+                        time.sleep(1)
+                    if tmux_alive("job"):
+                        write_state("stopping_job", f"grace period ({grace_sec}s) elapsed; force-killing remaining job processes")
+                        force_kill_job(pane_pids, saved_pids, saved_pgids)
+                        for _ in range(3):
+                            if not tmux_alive("job"):
+                                break
+                            time.sleep(1)
+
+                # Reap any orphaned setsid child process groups that outlived tmux job.
+                for g in saved_pgids:
+                    if g > 1 and g != my_pgid:
+                        try:
+                            os.killpg(g, 0)
+                            os.killpg(g, signal.SIGKILL)
+                        except Exception:
+                            pass
+            finally:
+                skip_trap_path.unlink(missing_ok=True)
+                grace_path.unlink(missing_ok=True)
+                child_pid_path.unlink(missing_ok=True)
+
+    if P.get("do_sync") and os.path.exists("/usr/local/bin/colab-runner-sync"):
+        write_state("syncing", "running locked Drive sync (rclone)")
+        env = dict(os.environ)
+        env["COLAB_SYNC_LOCK_WAIT"] = "1800"
+        env["COLAB_SYNC_STATS"] = "1"
+        r = subprocess.run(["/usr/local/bin/colab-runner-sync"], env=env)
+        if r.returncode != 0:
+            tail = read_log_tail()
+            err = f"colab-runner-sync failed (rc={r.returncode})"
+            if tail:
+                err += f": {tail}"
+            write_state("error", detail="Drive sync failed", err=err, rc=r.returncode, finished_at=utc_now())
+            sys.exit(r.returncode)
+
+    write_state("done", "complete", rc=0, finished_at=utc_now())
+except Exception as exc:
+    write_state("error", detail="unexpected stop worker error", err=str(exc), rc=1, finished_at=utc_now())
+    sys.exit(1)
+`
+
+// BuildStartStopOpPython launches a detached remote stop/sync worker outside the Jupyter kernel
+// and returns immediately (<1s) with COLAB_RUNNER_STOP=<json>. Idempotent on opts.OpID.
+func BuildStartStopOpPython(opts StopOpOptions) string {
+	kind := normalizeStopOpKind(opts.Kind)
+	workdir := opts.Workdir
+	if workdir == "" {
+		workdir = config.DefaultWorkdir
+	}
+	graceSec := opts.GraceSec
+	if graceSec <= 0 {
+		graceSec = config.DefaultGraceTimeoutSec
+	}
+	workerParams := map[string]any{
+		"op_id":          opts.OpID,
+		"kind":           kind,
+		"workdir":        workdir,
+		"stop_job":       opts.StopJob,
+		"stop_sync_loop": opts.StopSyncLoop,
+		"do_sync":        opts.DoSync,
+		"force":          opts.Force,
+		"grace_sec":      graceSec,
+	}
+	paramsJSON, _ := json.Marshal(map[string]any{
+		"op_id":         opts.OpID,
+		"kind":          kind,
+		"workdir":       workdir,
+		"kill_prev_op":  opts.KillPrevOp,
+		"worker_b64":    b64(stopOpWorkerPython),
+		"worker_params": workerParams,
+	})
+
+	return fmt.Sprintf(`import base64, datetime, json, os, shutil, signal, subprocess, sys, time
+from pathlib import Path
+
+P = json.loads(%q)
+op_id = P["op_id"]
+kind = P["kind"]
+workdir = Path(P["workdir"])
+meta = workdir / ".colab-runner"
+state_path = Path(f"/tmp/colab-runner-op-{kind}.json")
+log_path = Path(f"/tmp/colab-runner-op-{kind}.log")
+worker_path = Path(f"/tmp/colab-runner-op-{kind}-worker.py")
+
+def tmux_alive(name):
+    try:
+        return subprocess.run(["tmux", "has-session", "-t", name], capture_output=True).returncode == 0
+    except FileNotFoundError:
+        return False
+
+def read_meta_extras():
+    last_sync = ""
+    ls_path = meta / "last_sync.txt"
+    if ls_path.exists():
+        try:
+            last_sync = ls_path.read_text(encoding="utf-8").strip()
+        except Exception:
+            pass
+    dt, du, df = 0.0, 0.0, 0.0
+    for target in (workdir, Path("/content"), Path("/")):
+        if target.exists():
+            try:
+                u = shutil.disk_usage(str(target))
+                dt = round(u.total / (1024 ** 3), 2)
+                du = round(u.used / (1024 ** 3), 2)
+                df = round(u.free / (1024 ** 3), 2)
+                break
+            except Exception:
+                pass
+    tail = ""
+    if log_path.exists():
+        try:
+            for line in reversed(log_path.read_text(encoding="utf-8", errors="replace").splitlines()):
+                s = line.strip()
+                if s:
+                    tail = s[-240:]
+                    break
+        except Exception:
+            pass
+    return last_sync, tail, dt, du, df
+
+def emit(state):
+    last_sync, tail, dt, du, df = read_meta_extras()
+    out = dict(state)
+    out["op_id"] = out.get("op_id") or op_id
+    out["kind"] = kind
+    out["job_alive"] = tmux_alive("job")
+    out["sync_alive"] = tmux_alive("sync")
+    out["last_sync"] = last_sync
+    out["log_tail"] = tail
+    out["disk_total_gb"] = dt
+    out["disk_used_gb"] = du
+    out["disk_free_gb"] = df
+    print("COLAB_RUNNER_STOP=" + json.dumps(out))
+
+existing = None
+if state_path.exists():
+    try:
+        existing = json.loads(state_path.read_text(encoding="utf-8"))
+    except Exception:
+        existing = None
+
+if existing and existing.get("op_id") == op_id:
+    emit(existing)
+    raise SystemExit(0)
+
+if P.get("kill_prev_op") and existing and existing.get("phase") not in ("done", "error"):
+    prev_pid = int(existing.get("pid") or 0)
+    if prev_pid > 1 and prev_pid != os.getpid():
+        try:
+            os.killpg(prev_pid, signal.SIGTERM)
+        except Exception:
+            try:
+                os.kill(prev_pid, signal.SIGTERM)
+            except Exception:
+                pass
+        for _ in range(15):
+            try:
+                os.kill(prev_pid, 0)
+                time.sleep(0.1)
+            except Exception:
+                break
+        try:
+            os.killpg(prev_pid, signal.SIGKILL)
+        except Exception:
+            try:
+                os.kill(prev_pid, signal.SIGKILL)
+            except Exception:
+                pass
+
+now = datetime.datetime.now(datetime.timezone.utc).strftime("%%Y-%%m-%%dT%%H:%%M:%%SZ")
+init_state = {
+    "op_id": op_id,
+    "kind": kind,
+    "pid": 0,
+    "phase": "starting",
+    "detail": "launching detached worker",
+    "error": "",
+    "rc": 0,
+    "started_at": now,
+    "finished_at": "",
+}
+tmp_state = Path(f"{state_path}.init.tmp")
+tmp_state.write_text(json.dumps(init_state), encoding="utf-8")
+os.replace(tmp_state, state_path)
+
+tmp_worker = Path(f"{worker_path}.tmp")
+tmp_worker.write_bytes(base64.b64decode(P["worker_b64"]))
+os.chmod(tmp_worker, 0o700)
+os.replace(tmp_worker, worker_path)
+
+# Spawn via a short-lived intermediate process that immediately exits so the detached
+# worker is reparented to PID 1 (preventing zombie accumulation in the Jupyter kernel).
+launcher = (
+    "import subprocess, sys; "
+    "lf = open(sys.argv[1], 'wb'); "
+    "subprocess.Popen(sys.argv[2:], stdin=subprocess.DEVNULL, stdout=lf, stderr=subprocess.STDOUT, start_new_session=True, close_fds=True)"
+)
+subprocess.run(
+    [sys.executable, "-c", launcher, str(log_path), sys.executable, str(worker_path), json.dumps(P["worker_params"])],
+    check=True,
+)
+
+time.sleep(0.2)
+cur = init_state
+if state_path.exists():
+    try:
+        loaded = json.loads(state_path.read_text(encoding="utf-8"))
+        if loaded.get("op_id") == op_id:
+            cur = loaded
+    except Exception:
+        pass
+emit(cur)
+`, string(paramsJSON))
+}
+
+// BuildPollStopOpPython polls the non-blocking detached stop/sync worker in <0.5s,
+// keeping Colab's Jupyter kernel alive and reporting live phase, rclone progress, and disk space.
+func BuildPollStopOpPython(opID, kind, workdir string) string {
+	k := normalizeStopOpKind(kind)
+	if workdir == "" {
+		workdir = config.DefaultWorkdir
+	}
+	return fmt.Sprintf(`import json, os, shutil, subprocess
+from pathlib import Path
+
+op_id = %q
+kind = %q
+workdir = Path(%q)
+meta = workdir / ".colab-runner"
+state_path = Path(f"/tmp/colab-runner-op-{kind}.json")
+log_path = Path(f"/tmp/colab-runner-op-{kind}.log")
+
+def tmux_alive(name):
+    try:
+        return subprocess.run(["tmux", "has-session", "-t", name], capture_output=True).returncode == 0
+    except FileNotFoundError:
+        return False
+
+def pid_alive(pid):
+    if not pid or pid <= 1:
+        return False
+    stat_path = Path(f"/proc/{pid}/stat")
+    if stat_path.exists():
+        try:
+            raw = stat_path.read_text(encoding="utf-8", errors="replace")
+            rparen = raw.rfind(")")
+            if rparen > 0:
+                fields = raw[rparen + 1:].split()
+                if fields and fields[0] == "Z":
+                    return False
+        except Exception:
+            pass
+    try:
+        os.kill(pid, 0)
+        return True
+    except PermissionError:
+        return True
+    except Exception:
+        return False
+
+def read_state():
+    if not state_path.exists():
+        return None
+    try:
+        return json.loads(state_path.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+
+st = read_state()
+if not st or st.get("op_id") != op_id:
+    st = {
+        "op_id": op_id,
+        "kind": kind,
+        "pid": 0,
+        "phase": "error",
+        "detail": "operation state missing or superseded",
+        "error": "remote stop/sync operation state missing or superseded",
+        "rc": 1,
+    }
+else:
+    phase = st.get("phase", "")
+    pid = int(st.get("pid") or 0)
+    if phase not in ("done", "error") and pid > 0 and not pid_alive(pid):
+        # Re-read once in case worker exited right after writing done/error.
+        st2 = read_state()
+        if st2 and st2.get("op_id") == op_id:
+            st = st2
+        if st.get("phase") not in ("done", "error"):
+            st["phase"] = "error"
+            st["error"] = f"remote detached {kind} worker (pid {pid}) exited unexpectedly"
+            st["rc"] = 1
+
+last_sync = ""
+ls_path = meta / "last_sync.txt"
+if ls_path.exists():
+    try:
+        last_sync = ls_path.read_text(encoding="utf-8").strip()
+    except Exception:
+        pass
+
+dt, du, df = 0.0, 0.0, 0.0
+for target in (workdir, Path("/content"), Path("/")):
+    if target.exists():
+        try:
+            u = shutil.disk_usage(str(target))
+            dt = round(u.total / (1024 ** 3), 2)
+            du = round(u.used / (1024 ** 3), 2)
+            df = round(u.free / (1024 ** 3), 2)
+            break
+        except Exception:
+            pass
+
+tail = ""
+if log_path.exists():
+    try:
+        for line in reversed(log_path.read_text(encoding="utf-8", errors="replace").splitlines()):
+            s = line.strip()
+            if s:
+                tail = s[-240:]
+                break
+        # Prefer last rclone progress line if available while syncing.
+    except Exception:
+        pass
+
+st["kind"] = kind
+st["job_alive"] = tmux_alive("job")
+st["sync_alive"] = tmux_alive("sync")
+st["last_sync"] = last_sync
+st["log_tail"] = tail
+st["disk_total_gb"] = dt
+st["disk_used_gb"] = du
+st["disk_free_gb"] = df
+
+print("COLAB_RUNNER_STOP=" + json.dumps(st))
+`, opID, k, workdir)
+}
+
+// ParseStopOpStatus extracts StopOpStatus from `colab exec` stdout.
+func ParseStopOpStatus(stdout string) (*StopOpStatus, error) {
+	const prefix = "COLAB_RUNNER_STOP="
+	for _, line := range strings.Split(stdout, "\n") {
+		line = strings.TrimSpace(line)
+		if idx := strings.Index(line, prefix); idx >= 0 {
+			raw := line[idx+len(prefix):]
+			var res StopOpStatus
+			if err := json.Unmarshal([]byte(raw), &res); err != nil {
+				return nil, fmt.Errorf("decode stop status JSON: %w", err)
+			}
+			return &res, nil
+		}
+	}
+	return nil, fmt.Errorf("stop status marker not found in output")
 }
 
 func pyBool(b bool) string {

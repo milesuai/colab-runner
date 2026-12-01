@@ -23,7 +23,7 @@ import (
 )
 
 var (
-	version = "0.2.0"
+	version = "0.3.0"
 	commit  = ""
 	date    = ""
 )
@@ -122,15 +122,15 @@ Usage:
 
 Commands:
   start        Provision/attach Colab VM, restore workdir, run command in tmux with heartbeat, idle hold & auto-resume
-  replace      Hot-swap the running job on an acquired VM (graceful stop + sync + optional code update, keeps GPU & /tmp)
-  cancel       Stop ONLY the active job (syncing Drive) and hold the VM warm in idle state (alias: stop-job)
+  replace      Hot-swap the running job on an acquired VM (non-blocking stop/sync, --no-sync, --force, per-job --exclude)
+  cancel       Stop ONLY the active job (optional --no-sync / --force) and hold the VM warm in idle state (alias: stop-job)
   queue        Manage sequential follow-up jobs on a live VM: queue <add|ls|rm|clear|resume>
   hold         Set, extend, or release (--release) the warm-idle hold timeout on a live VM
   stop         Full teardown: stop job, clear queue, flush final Drive sync, terminate VM, verify 0.00/hr billing
-  status       Show local watchdog/VM state, GPU/VRAM, CU rate, idle TTL, queue, and remote job health
-  logs         Show remote per-job logs (--job <id>, --list-jobs) or local watchdog logs (--watchdog)
+  status       Show watchdog/VM state, GPU/VRAM, /content disk free, CU rate, idle TTL, queue & remote health (--cached)
+  logs         Show remote per-job logs (--job <id>, --list-jobs, --cached) or local watchdog logs (--watchdog)
   ssh          Open interactive SSH to the VM using dedicated ~/.ssh/colab_ed25519 (optional --attach)
-  sync         Trigger an immediate locked Drive sync on the running VM
+  sync         Trigger an immediate non-blocking locked Drive sync on the running VM
   pull         Download output files from Google Drive back to your Mac (works even after VM stops)
   ls           List saved output files on Google Drive for a session
   notify-test  Send a test notification to macOS Notification Center / Slack / webhook
@@ -221,6 +221,77 @@ func ensureLiveControlWatchdog(store *config.SessionStore) (int, *config.Session
 	return pid, st, nil
 }
 
+var (
+	errControlWaitTimeout  = errors.New("timed out waiting for watchdog ack")
+	errControlWaitDetached = errors.New("detached while waiting for watchdog ack")
+)
+
+func formatAge(rfc3339 string) string {
+	t, err := time.Parse(time.RFC3339, rfc3339)
+	if err != nil {
+		return rfc3339
+	}
+	d := time.Since(t).Round(time.Second)
+	if d < 0 {
+		d = 0
+	}
+	return d.String()
+}
+
+func formatDiskLine(usedGB, totalGB, freeGB float64) string {
+	warn := ""
+	if freeGB < 15.0 {
+		warn = " [LOW DISK]"
+	}
+	return fmt.Sprintf("%.1f / %.1f GiB used (%.1f GiB free)%s", usedGB, totalGB, freeGB, warn)
+}
+
+func tailLinesStr(content string, n int) string {
+	trimmed := strings.TrimRight(content, "\n")
+	if trimmed == "" {
+		return ""
+	}
+	all := strings.Split(trimmed, "\n")
+	if n > 0 && len(all) > n {
+		all = all[len(all)-n:]
+	}
+	return strings.Join(all, "\n")
+}
+
+func execProbeWithRetry(ctx context.Context, client *colab.ExecClient, session, code string, kernelTimeoutSec int, maxAttempts int) (*colab.ProbeResult, colab.CmdResult, error) {
+	if maxAttempts < 1 {
+		maxAttempts = 1
+	}
+	var lastRes colab.CmdResult
+	var lastErr error
+	for try := 1; try <= maxAttempts; try++ {
+		res := client.ExecPython(ctx, session, code, kernelTimeoutSec)
+		lastRes = res
+		if errors.Is(res.Err, colab.ErrExecLockBusy) {
+			return nil, res, colab.ErrExecLockBusy
+		}
+		probe, err := colab.ParseProbeOutput(res.Stdout)
+		if res.OK() && err == nil {
+			return probe, res, nil
+		}
+		lastErr = err
+		if lastErr == nil && !res.OK() {
+			lastErr = fmt.Errorf("colab exec exit %d", res.ExitCode)
+		}
+		if try < maxAttempts && colab.IsTransientExecError(res, err) {
+			backoff := time.Duration(try) * time.Second
+			select {
+			case <-ctx.Done():
+				return nil, res, ctx.Err()
+			case <-time.After(backoff):
+			}
+			continue
+		}
+		return nil, res, lastErr
+	}
+	return nil, lastRes, lastErr
+}
+
 func sendControlAndWait(store *config.SessionStore, cmd *config.ControlCommand, timeout time.Duration) (*config.ControlAck, error) {
 	pid, _, err := ensureLiveControlWatchdog(store)
 	if err != nil {
@@ -234,11 +305,21 @@ func sendControlAndWait(store *config.SessionStore, cmd *config.ControlCommand, 
 	}
 	_ = config.WakeProcess(pid)
 
-	deadline := time.Now().Add(timeout)
+	sigCtx, stopSig := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stopSig()
+
+	var deadline time.Time
+	if timeout > 0 {
+		deadline = time.Now().Add(timeout)
+	}
 	printedWait := false
 	waitNoticeAt := time.Now().Add(3 * time.Second)
+	lastStateCheck := time.Time{}
+	lastPhase := ""
+	lastDetail := ""
+	lastProgressPrint := time.Time{}
 
-	for time.Now().Before(deadline) {
+	for deadline.IsZero() || time.Now().Before(deadline) {
 		ack, ok, err := store.ReadAck(cmd.ID)
 		if err != nil {
 			return nil, fmt.Errorf("read control ack: %w", err)
@@ -253,13 +334,44 @@ func sendControlAndWait(store *config.SessionStore, cmd *config.ControlCommand, 
 		if _, alive := store.IsWatchdogAlive(); !alive {
 			return nil, fmt.Errorf("watchdog (pid %d) exited before acknowledging %s", pid, cmd.Action)
 		}
-		if !printedWait && time.Now().After(waitNoticeAt) {
+
+		now := time.Now()
+		if now.Sub(lastStateCheck) >= time.Second {
+			lastStateCheck = now
+			if st, err := store.LoadState(); err == nil && st != nil && st.PendingTransition != nil && st.PendingTransition.CommandID == cmd.ID {
+				tr := st.PendingTransition
+				if tr.Phase != lastPhase || tr.Detail != lastDetail || now.Sub(lastProgressPrint) >= 15*time.Second {
+					lastPhase = tr.Phase
+					lastDetail = tr.Detail
+					lastProgressPrint = now
+					printedWait = true
+					elapsed := ""
+					if tr.StartedAt != "" {
+						elapsed = fmt.Sprintf(" (%s)", formatAge(tr.StartedAt))
+					}
+					detail := ""
+					if tr.Detail != "" {
+						detail = ": " + truncateLocal(tr.Detail, 140)
+					}
+					fmt.Printf("  [%s] phase=%s%s%s\n", cmd.Action, tr.Phase, elapsed, detail)
+				}
+			}
+		}
+
+		if !printedWait && now.After(waitNoticeAt) {
 			printedWait = true
 			fmt.Printf("Waiting for watchdog (pid %d) to complete %s...\n", pid, cmd.Action)
 		}
-		time.Sleep(150 * time.Millisecond)
+
+		select {
+		case <-sigCtx.Done():
+			fmt.Printf("\nDetached locally — watchdog (pid %d) continues %s in the background.\nCheck status: colab-runner status -s %s\n", pid, cmd.Action, store.Session)
+			return nil, errControlWaitDetached
+		case <-time.After(150 * time.Millisecond):
+		}
 	}
-	return nil, fmt.Errorf("timed out after %s waiting for watchdog (pid %d) to acknowledge %s", timeout, pid, cmd.Action)
+	return nil, fmt.Errorf("%w after %s (watchdog pid %d is still active and completing %s; check 'colab-runner status -s %s')",
+		errControlWaitTimeout, timeout, pid, cmd.Action, store.Session)
 }
 
 func waitForJobCompletion(store *config.SessionStore, runID string) (int, error) {
@@ -331,6 +443,12 @@ func cmdStart(args []string) error {
 	idleTimeoutStr := fs.String("idle-timeout", "", "Keep VM warm with heartbeats after job exits until TTL (e.g. 20m, 30m; default 0 = auto-stop, or COLAB_IDLE_TIMEOUT)")
 	allowLongIdle := fs.Bool("allow-long-idle", false, "Allow --idle-timeout > 60m (guardrail against unintended GPU CU burn)")
 	replaceFlag := fs.Bool("replace", false, "If a job is already running on this session, gracefully stop & replace it on the same VM")
+	noSync := fs.Bool("no-sync", false, "With --replace: skip Drive sync after stopping the previous job")
+	skipFinalSync := fs.Bool("skip-final-sync", false, "Alias for --no-sync (with --replace)")
+	forceFlag := fs.Bool("force", false, "With --replace: skip graceful SIGTERM wait and SIGKILL previous job immediately")
+	killNowFlag := fs.Bool("kill-now", false, "Alias for --force (with --replace)")
+	graceTimeoutStr := fs.String("grace-timeout", "60s", "With --replace: max graceful SIGTERM wait before SIGKILL (e.g. 60s, 2m)")
+	replaceTimeoutStr := fs.String("replace-timeout", "15m", "With --replace: max CLI wait for watchdog ack (0 = wait indefinitely)")
 	enqueueFlag := fs.Bool("enqueue", false, "If a job is already running on this session, append this job to the sequential queue")
 	noDrive := fs.Bool("no-drive-sync", false, "Disable rclone Drive sync (for local/ephemeral testing)")
 	detach := fs.Bool("detach", false, "Run watchdog detached in the background (logs to ~/.local/state/colab-runner/<session>/watchdog.log)")
@@ -424,9 +542,14 @@ func cmdStart(args []string) error {
 			GitRef:      resolvedRef,
 			GitCommit:   gitCommit,
 			ArchivePath: archivePath,
+			Excludes:    append([]string(nil), extraExcludes...),
 			MinVRAMGB:   *minVRAM,
 			GPU:         *gpu,
 			CreatedAt:   time.Now().UTC().Format(time.RFC3339),
+		}
+		if flagWasSet(fs, "no-drive-sync") {
+			v := *noDrive
+			job.NoDriveSync = &v
 		}
 		if flagWasSet(fs, "retry-nonzero") {
 			v := *retryNonZero
@@ -458,16 +581,38 @@ func cmdStart(args []string) error {
 			return nil
 		}
 
+		graceDur, err := config.ParseDurationFlag(*graceTimeoutStr)
+		if err != nil {
+			if archivePath != "" {
+				_ = os.Remove(archivePath)
+			}
+			return fmt.Errorf("--grace-timeout: %w", err)
+		}
+		waitDur, err := config.ParseDurationFlag(*replaceTimeoutStr)
+		if err != nil {
+			if archivePath != "" {
+				_ = os.Remove(archivePath)
+			}
+			return fmt.Errorf("--replace-timeout: %w", err)
+		}
+
 		action := config.ActionSubmit
 		if *replaceFlag {
 			action = config.ActionReplace
 		}
 		ack, err := sendControlAndWait(store, &config.ControlCommand{
-			Action: action,
-			Job:    job,
-		}, 180*time.Second)
+			Action:   action,
+			Job:      job,
+			NoSync:   *noSync || *skipFinalSync,
+			Force:    *forceFlag || *killNowFlag,
+			GraceSec: int(graceDur.Seconds()),
+		}, waitDur)
 		if err != nil {
-			if archivePath != "" {
+			if errors.Is(err, errControlWaitDetached) {
+				return nil
+			}
+			// Never delete staged archive if the watchdog is still processing our command!
+			if archivePath != "" && !errors.Is(err, errControlWaitTimeout) {
 				_ = os.Remove(archivePath)
 			}
 			return err
@@ -589,6 +734,8 @@ func cmdStart(args []string) error {
 	client := colab.NewExecClient()
 	wd := watchdog.New(cfg, store, client, notifier, out)
 	wd.ReplaceExistingOnAttach = *replaceFlag
+	wd.ReplaceNoSyncOnAttach = *noSync || *skipFinalSync
+	wd.ReplaceForceOnAttach = *forceFlag || *killNowFlag
 
 	// On macOS, spawn `caffeinate -i -w <our_pid>` so idle system sleep doesn't pause heartbeats overnight.
 	// It exits automatically when colab-runner exits; the display can still sleep normally.
@@ -639,10 +786,16 @@ func cmdReplace(args []string) error {
 	allowLongIdle := fs.Bool("allow-long-idle", false, "Allow --idle-timeout > 60m")
 	retryNonZero := fs.Bool("retry-nonzero", false, "Override retry-nonzero for this job")
 	continueOnError := fs.Bool("continue-on-error", false, "Override continue-on-error for this job")
-	noSync := fs.Bool("no-sync", false, "Skip Drive sync after stopping the previous job before switching")
+	noSync := fs.Bool("no-sync", false, "Skip Drive sync after stopping the previous job before switching (fast hot-swap)")
+	skipFinalSync := fs.Bool("skip-final-sync", false, "Alias for --no-sync")
+	forceFlag := fs.Bool("force", false, "Skip graceful SIGTERM wait and immediately SIGKILL previous job process group")
+	killNowFlag := fs.Bool("kill-now", false, "Alias for --force")
+	graceTimeoutStr := fs.String("grace-timeout", "60s", "Max graceful SIGTERM wait for previous job checkpoint save before SIGKILL (e.g. 60s, 2m)")
+	timeoutStr := fs.String("timeout", "15m", "Max time to wait for watchdog to complete replace (0 = wait until done)")
+	noDriveSync := fs.Bool("no-drive-sync", false, "Disable periodic and final Drive sync for the NEW replacement job (useful for scratch runs)")
 	clearQueue := fs.Bool("clear-queue", false, "Also clear any pending queued jobs")
 	var extraExcludes stringSliceFlag
-	fs.Var(&extraExcludes, "exclude", "Additional archive exclude pattern (repeatable)")
+	fs.Var(&extraExcludes, "exclude", "Additional rclone & archive exclude pattern for this job (repeatable, e.g. '**/optimizer.pt')")
 
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -662,6 +815,14 @@ func cmdReplace(args []string) error {
 		}
 		idlePtr = &sec
 	}
+	graceDur, err := config.ParseDurationFlag(*graceTimeoutStr)
+	if err != nil {
+		return fmt.Errorf("--grace-timeout: %w", err)
+	}
+	waitDur, err := config.ParseDurationFlag(*timeoutStr)
+	if err != nil {
+		return fmt.Errorf("--timeout: %w", err)
+	}
 
 	store, err := config.NewSessionStore(*session, "")
 	if err != nil {
@@ -677,11 +838,15 @@ func cmdReplace(args []string) error {
 		}
 	}
 
-	excludes := append([]string(nil), config.DefaultExcludes...)
-	if cfg, err := store.LoadConfig(); err == nil && len(cfg.Excludes) > 0 {
-		excludes = append([]string(nil), cfg.Excludes...)
+	baseExcludes := append([]string(nil), config.DefaultExcludes...)
+	if cfg, err := store.LoadConfig(); err == nil {
+		if len(cfg.BaseExcludes) > 0 {
+			baseExcludes = append([]string(nil), cfg.BaseExcludes...)
+		} else if len(cfg.Excludes) > 0 {
+			baseExcludes = append([]string(nil), cfg.Excludes...)
+		}
 	}
-	excludes = append(excludes, extraExcludes...)
+	excludes := config.MergeUniqueExcludes(baseExcludes, extraExcludes)
 
 	jobID := "j-" + config.NewRunID()[:8]
 	archivePath, resolvedLocal, resolvedRepo, resolvedRef, gitCommit, err := stageCodeArchiveForJob(store, jobID, *localDir, *gitRepo, *gitRef, excludes)
@@ -701,11 +866,16 @@ func cmdReplace(args []string) error {
 		GitRef:         resolvedRef,
 		GitCommit:      gitCommit,
 		ArchivePath:    archivePath,
+		Excludes:       append([]string(nil), extraExcludes...),
 		MinVRAMGB:      *minVRAM,
 		GPU:            *gpu,
 		IdleTimeoutSec: idlePtr,
 		AllowLongIdle:  *allowLongIdle,
 		CreatedAt:      time.Now().UTC().Format(time.RFC3339),
+	}
+	if flagWasSet(fs, "no-drive-sync") {
+		v := *noDriveSync
+		job.NoDriveSync = &v
 	}
 	if flagWasSet(fs, "retry-nonzero") {
 		v := *retryNonZero
@@ -719,11 +889,17 @@ func cmdReplace(args []string) error {
 	ack, err := sendControlAndWait(store, &config.ControlCommand{
 		Action:     config.ActionReplace,
 		Job:        job,
-		NoSync:     *noSync,
+		NoSync:     *noSync || *skipFinalSync,
+		Force:      *forceFlag || *killNowFlag,
+		GraceSec:   int(graceDur.Seconds()),
 		ClearQueue: *clearQueue,
-	}, 180*time.Second)
+	}, waitDur)
 	if err != nil {
-		if archivePath != "" {
+		if errors.Is(err, errControlWaitDetached) {
+			return nil
+		}
+		// Keep staged archive if the watchdog is still running the replace after our CLI wait timed out.
+		if archivePath != "" && !errors.Is(err, errControlWaitTimeout) {
 			_ = os.Remove(archivePath)
 		}
 		return err
@@ -740,6 +916,11 @@ func cmdCancel(args []string) error {
 	session := fs.String("session", "", "Colab session name (required)")
 	fs.StringVar(session, "s", "", "Colab session name (shorthand)")
 	noSync := fs.Bool("no-sync", false, "Skip Drive sync after stopping the active job")
+	skipFinalSync := fs.Bool("skip-final-sync", false, "Alias for --no-sync")
+	forceFlag := fs.Bool("force", false, "Skip graceful SIGTERM wait and immediately SIGKILL job process group")
+	killNowFlag := fs.Bool("kill-now", false, "Alias for --force")
+	graceTimeoutStr := fs.String("grace-timeout", "60s", "Max graceful SIGTERM wait before SIGKILL (e.g. 60s, 2m)")
+	timeoutStr := fs.String("timeout", "15m", "Max time to wait for watchdog to complete cancel (0 = wait until done)")
 	idleTimeoutStr := fs.String("idle-timeout", "", "Idle hold duration after cancelling (default: session idle-timeout or 15m)")
 	allowLongIdle := fs.Bool("allow-long-idle", false, "Allow --idle-timeout > 60m")
 	clearQueue := fs.Bool("clear-queue", false, "Also clear pending queued jobs")
@@ -760,6 +941,14 @@ func cmdCancel(args []string) error {
 		}
 		idlePtr = &sec
 	}
+	graceDur, err := config.ParseDurationFlag(*graceTimeoutStr)
+	if err != nil {
+		return fmt.Errorf("--grace-timeout: %w", err)
+	}
+	waitDur, err := config.ParseDurationFlag(*timeoutStr)
+	if err != nil {
+		return fmt.Errorf("--timeout: %w", err)
+	}
 
 	store, err := config.NewSessionStore(*session, "")
 	if err != nil {
@@ -768,13 +957,18 @@ func cmdCancel(args []string) error {
 
 	ack, err := sendControlAndWait(store, &config.ControlCommand{
 		Action:         config.ActionCancel,
-		NoSync:         *noSync,
+		NoSync:         *noSync || *skipFinalSync,
+		Force:          *forceFlag || *killNowFlag,
+		GraceSec:       int(graceDur.Seconds()),
 		ClearQueue:     *clearQueue,
 		AdvanceNext:    *advanceNext,
 		IdleTimeoutSec: idlePtr,
 		AllowLongIdle:  *allowLongIdle,
-	}, 120*time.Second)
+	}, waitDur)
 	if err != nil {
+		if errors.Is(err, errControlWaitDetached) {
+			return nil
+		}
 		return err
 	}
 	fmt.Printf("Session %q: %s\n", *session, ack.Message)
@@ -889,8 +1083,9 @@ func cmdQueueAdd(args []string) error {
 	retryNonZero := fs.Bool("retry-nonzero", false, "Retry this job if it exits non-zero")
 	continueOnError := fs.Bool("continue-on-error", false, "Advance to next queued job even if this job exits non-zero")
 	resumeFlag := fs.Bool("resume", false, "Unpause the queue if it was paused after an earlier failure")
+	noDriveSync := fs.Bool("no-drive-sync", false, "Disable periodic and final Drive sync for this queued job (useful for scratch runs)")
 	var extraExcludes stringSliceFlag
-	fs.Var(&extraExcludes, "exclude", "Additional archive exclude pattern (repeatable)")
+	fs.Var(&extraExcludes, "exclude", "Additional rclone & archive exclude pattern for this job (repeatable, e.g. '**/optimizer.pt')")
 
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -930,11 +1125,15 @@ func cmdQueueAdd(args []string) error {
 		}
 	}
 
-	excludes := append([]string(nil), config.DefaultExcludes...)
-	if cfg, err := store.LoadConfig(); err == nil && len(cfg.Excludes) > 0 {
-		excludes = append([]string(nil), cfg.Excludes...)
+	baseExcludes := append([]string(nil), config.DefaultExcludes...)
+	if cfg, err := store.LoadConfig(); err == nil {
+		if len(cfg.BaseExcludes) > 0 {
+			baseExcludes = append([]string(nil), cfg.BaseExcludes...)
+		} else if len(cfg.Excludes) > 0 {
+			baseExcludes = append([]string(nil), cfg.Excludes...)
+		}
 	}
-	excludes = append(excludes, extraExcludes...)
+	excludes := config.MergeUniqueExcludes(baseExcludes, extraExcludes)
 
 	jobID := "q-" + config.NewRunID()[:8]
 	archivePath, resolvedLocal, resolvedRepo, resolvedRef, gitCommit, err := stageCodeArchiveForJob(store, jobID, *localDir, *gitRepo, *gitRef, excludes)
@@ -954,11 +1153,16 @@ func cmdQueueAdd(args []string) error {
 		GitRef:         resolvedRef,
 		GitCommit:      gitCommit,
 		ArchivePath:    archivePath,
+		Excludes:       append([]string(nil), extraExcludes...),
 		MinVRAMGB:      *minVRAM,
 		GPU:            *gpu,
 		IdleTimeoutSec: idlePtr,
 		AllowLongIdle:  *allowLongIdle,
 		CreatedAt:      time.Now().UTC().Format(time.RFC3339),
+	}
+	if flagWasSet(fs, "no-drive-sync") {
+		v := *noDriveSync
+		job.NoDriveSync = &v
 	}
 	if flagWasSet(fs, "retry-nonzero") {
 		v := *retryNonZero
@@ -1151,6 +1355,11 @@ func cmdStop(args []string) error {
 	session := fs.String("session", "", "Colab session name (required)")
 	fs.StringVar(session, "s", "", "Colab session name (shorthand)")
 	noSync := fs.Bool("no-sync", false, "Skip final Drive sync before stopping VM")
+	skipFinalSync := fs.Bool("skip-final-sync", false, "Alias for --no-sync")
+	forceFlag := fs.Bool("force", false, "Skip graceful SIGTERM wait and immediately SIGKILL remote job before terminating VM")
+	killNowFlag := fs.Bool("kill-now", false, "Alias for --force")
+	graceTimeoutStr := fs.String("grace-timeout", "60s", "Max graceful SIGTERM wait for checkpoint save before SIGKILL")
+	timeoutStr := fs.String("timeout", "30m", "Max wait for remote stop and final Drive sync before stopping VM")
 	noMacOSNotify := fs.Bool("no-macos-notify", false, "Disable macOS desktop notifications")
 	slackWebhook := fs.String("slack-webhook", "", "Slack incoming webhook URL")
 	webhook := fs.String("webhook", "", "Generic webhook URL")
@@ -1161,12 +1370,21 @@ func cmdStop(args []string) error {
 		return fmt.Errorf("--session / -s is required")
 	}
 
+	graceDur, err := config.ParseDurationFlag(*graceTimeoutStr)
+	if err != nil {
+		return fmt.Errorf("--grace-timeout: %w", err)
+	}
+	waitDur, err := config.ParseDurationFlag(*timeoutStr)
+	if err != nil {
+		return fmt.Errorf("--timeout: %w", err)
+	}
+
 	store, err := config.NewSessionStore(*session, "")
 	if err != nil {
 		return err
 	}
 	cfg, _ := store.LoadConfig()
-	doSync := !*noSync
+	doSync := !(*noSync || *skipFinalSync)
 	slack := *slackWebhook
 	wh := *webhook
 	macos := !*noMacOSNotify
@@ -1193,13 +1411,20 @@ func cmdStop(args []string) error {
 
 	notifier := notify.New(*session, macos, slack, wh)
 	client := colab.NewExecClient()
-	return watchdog.GracefulStop(context.Background(), *session, store, client, notifier, doSync, os.Stdout)
+	return watchdog.GracefulStopWithOptions(context.Background(), *session, store, client, notifier, watchdog.StopOptions{
+		DoSync:   doSync,
+		Force:    *forceFlag || *killNowFlag,
+		GraceSec: int(graceDur.Seconds()),
+		Timeout:  waitDur,
+	}, os.Stdout)
 }
 
 func cmdStatus(args []string) error {
 	fs := flag.NewFlagSet("status", flag.ExitOnError)
 	session := fs.String("session", "", "Colab session name (required)")
 	fs.StringVar(session, "s", "", "Colab session name (shorthand)")
+	cachedOnly := fs.Bool("cached", false, "Show local watchdog state and last cached remote probe without calling `colab`")
+	fs.BoolVar(cachedOnly, "local", false, "Alias for --cached")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -1224,8 +1449,30 @@ func cmdStatus(args []string) error {
 			vmState = st.Status
 		}
 		fmt.Printf("VM State     : %s | status=%s (restarts=%d, run_id=%s)\n", vmState, st.Status, st.Restarts, st.RunID)
+		if st.PendingTransition != nil {
+			tr := st.PendingTransition
+			target := ""
+			if tr.TargetJob != nil {
+				target = " -> " + tr.TargetJob.ID
+				if tr.TargetJob.Name != "" {
+					target = fmt.Sprintf(" -> %s (%s)", tr.TargetJob.Name, tr.TargetJob.ID)
+				}
+			}
+			elapsed := ""
+			if tr.StartedAt != "" {
+				elapsed = ", elapsed=" + formatAge(tr.StartedAt)
+			}
+			detail := ""
+			if tr.Detail != "" {
+				detail = " | " + truncateLocal(tr.Detail, 90)
+			}
+			fmt.Printf("Transition   : %s%s (phase=%s%s)%s\n", tr.Action, target, tr.Phase, elapsed, detail)
+		}
 		if st.GPUName != "" || st.VRAMGB > 0 {
 			fmt.Printf("GPU / VRAM   : %s (%.1f GiB)\n", st.GPUName, st.VRAMGB)
+		}
+		if st.DiskTotalGB > 0 {
+			fmt.Printf("Disk (/content): %s\n", formatDiskLine(st.DiskUsedGB, st.DiskTotalGB, st.DiskFreeGB))
 		}
 		if st.CURate != "" {
 			fmt.Printf("CU Rate      : %s\n", st.CURate)
@@ -1281,7 +1528,41 @@ func cmdStatus(args []string) error {
 		fmt.Printf("Remote Sync  : %s (disabled=%v)\n", cfg.Remote, cfg.NoDriveSync)
 	}
 
+	printCachedRemote := func(reason string) {
+		cp, tail, err := store.LoadCachedProbe()
+		if err != nil || cp == nil {
+			if reason != "" {
+				fmt.Printf("\n=== Remote Runtime ===\n(live probe unavailable: %s)\n", reason)
+			}
+			return
+		}
+		header := fmt.Sprintf("cached %s ago", formatAge(cp.CapturedAt))
+		if reason != "" {
+			header += "; live probe unavailable: " + reason
+		}
+		fmt.Printf("\n=== Remote Runtime (%s) ===\n", header)
+		logSuffix := ""
+		if cp.LogFile != "" {
+			logSuffix = " | log=" + cp.LogFile
+		}
+		diskSuffix := ""
+		if cp.DiskTotalGB > 0 {
+			diskSuffix = fmt.Sprintf(" | disk=%.1f/%.1f GiB free", cp.DiskFreeGB, cp.DiskTotalGB)
+		}
+		fmt.Printf("tmux job=%v | tmux sync=%v | restored=%v | last_sync=%s%s%s\n", cp.JobAlive, cp.SyncAlive, cp.Restored, cp.LastSync, diskSuffix, logSuffix)
+		if t := tailLinesStr(tail, 10); t != "" {
+			fmt.Println("\n--- Recent Job Output (cached) ---")
+			fmt.Println(t)
+		}
+	}
+
+	if *cachedOnly {
+		printCachedRemote("")
+		return nil
+	}
+
 	client := colab.NewExecClient()
+	client.LockWait = 10 * time.Second
 	ctx := context.Background()
 
 	fmt.Println("\n=== Colab Backend & Usage ===")
@@ -1296,18 +1577,24 @@ func cmdStatus(args []string) error {
 		if cfg != nil && cfg.Workdir != "" {
 			workdir = cfg.Workdir
 		}
-		pRes := client.ExecPython(ctx, *session, colab.BuildProbePython(workdir, 10), 30)
-		if probe, err := colab.ParseProbeOutput(pRes.Stdout); err == nil {
+		probe, _, probeErr := execProbeWithRetry(ctx, client, *session, colab.BuildProbePython(workdir, 10), 30, 3)
+		if probeErr == nil && probe != nil {
 			fmt.Println("\n=== Remote Runtime ===")
 			logSuffix := ""
 			if probe.LogFile != "" {
 				logSuffix = " | log=" + probe.LogFile
 			}
-			fmt.Printf("tmux job=%v | tmux sync=%v | restored=%v | last_sync=%s%s\n", probe.JobAlive, probe.SyncAlive, probe.Restored, probe.LastSync, logSuffix)
+			diskSuffix := ""
+			if probe.DiskTotalGB > 0 {
+				diskSuffix = fmt.Sprintf(" | disk=%.1f/%.1f GiB free", probe.DiskFreeGB, probe.DiskTotalGB)
+			}
+			fmt.Printf("tmux job=%v | tmux sync=%v | restored=%v | last_sync=%s%s%s\n", probe.JobAlive, probe.SyncAlive, probe.Restored, probe.LastSync, diskSuffix, logSuffix)
 			if probe.LogTail != "" {
 				fmt.Println("\n--- Recent Job Output ---")
 				fmt.Println(probe.LogTail)
 			}
+		} else {
+			printCachedRemote(probeErr.Error())
 		}
 	}
 	return nil
@@ -1320,6 +1607,7 @@ func cmdLogs(args []string) error {
 	lines := fs.Int("lines", 50, "Number of lines to display")
 	fs.IntVar(lines, "n", 50, "Number of lines (shorthand)")
 	wdLog := fs.Bool("watchdog", false, "Show local watchdog log instead of remote job log")
+	cachedFlag := fs.Bool("cached", false, "Show watchdog's last cached remote job log tail without touching the Jupyter kernel")
 	jobLog := fs.String("job", "", "Read a specific per-job log (e.g. job-001.log or 001)")
 	listJobs := fs.Bool("list-jobs", false, "List job history and available per-job log files")
 	follow := fs.Bool("follow", false, "Poll and stream new lines")
@@ -1351,16 +1639,33 @@ func cmdLogs(args []string) error {
 				fmt.Printf("  [%-9s exit=%-3s] %s  log=%-14s  %s\n", rec.Status, rcStr, formatJobHeader(&rec), rec.LogFile, truncateLocal(rec.Cmd, 65))
 			}
 		}
+		if *cachedFlag {
+			return nil
+		}
 		cfg, _ := store.LoadConfig()
 		workdir := config.DefaultWorkdir
 		if cfg != nil && cfg.Workdir != "" {
 			workdir = cfg.Workdir
 		}
 		client := colab.NewExecClient()
+		client.LockWait = 15 * time.Second
 		ctx := context.Background()
 		if exists, _ := client.SessionExists(ctx, *session); exists {
-			res := client.ExecPython(ctx, *session, colab.BuildListLogsPython(workdir), 30)
-			if list, err := colab.ParseRemoteLogList(res.Stdout); err == nil {
+			var list *colab.RemoteLogList
+			for try := 1; try <= 3; try++ {
+				res := client.ExecPython(ctx, *session, colab.BuildListLogsPython(workdir), 30)
+				parsed, parseErr := colab.ParseRemoteLogList(res.Stdout)
+				if res.OK() && parseErr == nil {
+					list = parsed
+					break
+				}
+				if try < 3 && colab.IsTransientExecError(res, parseErr) {
+					time.Sleep(time.Duration(try) * time.Second)
+					continue
+				}
+				break
+			}
+			if list != nil {
 				fmt.Printf("\n=== Remote Log Files (current=%s) ===\n", list.Current)
 				for _, entry := range list.Logs {
 					mark := " "
@@ -1385,11 +1690,20 @@ func cmdLogs(args []string) error {
 		if err != nil {
 			return err
 		}
-		all := strings.Split(strings.TrimRight(string(data), "\n"), "\n")
-		if len(all) > *lines {
-			all = all[len(all)-*lines:]
+		fmt.Println(tailLinesStr(string(data), *lines))
+		return nil
+	}
+
+	if *cachedFlag {
+		cp, tail, err := store.LoadCachedProbe()
+		if err != nil {
+			return fmt.Errorf("no cached remote log available for session %q yet: %w", *session, err)
 		}
-		fmt.Println(strings.Join(all, "\n"))
+		if *jobLog != "" && cp.LogFile != "" && *jobLog != cp.LogFile && ("job-"+*jobLog+".log") != cp.LogFile && (*jobLog+".log") != cp.LogFile {
+			return fmt.Errorf("--cached only stores the active job log (%s); omit --cached to fetch %q remotely", cp.LogFile, *jobLog)
+		}
+		fmt.Fprintf(os.Stderr, "[cached %s as of %s ago]\n", cp.LogFile, formatAge(cp.CapturedAt))
+		fmt.Println(tailLinesStr(tail, *lines))
 		return nil
 	}
 
@@ -1399,16 +1713,40 @@ func cmdLogs(args []string) error {
 		workdir = cfg.Workdir
 	}
 	client := colab.NewExecClient()
+	client.LockWait = 15 * time.Second
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
 	lastPrinted := ""
+	consecutiveErrors := 0
 	for {
-		pRes := client.ExecPython(ctx, *session, colab.BuildProbePythonForLog(workdir, *lines, *jobLog), 30)
-		probe, err := colab.ParseProbeOutput(pRes.Stdout)
+		probe, pRes, err := execProbeWithRetry(ctx, client, *session, colab.BuildProbePythonForLog(workdir, *lines, *jobLog), 30, 3)
 		if err != nil {
-			return fmt.Errorf("fetch remote logs: %w (%s)", err, strings.TrimSpace(pRes.Stderr))
+			if !*follow {
+				// Seamless fallback to watchdog's last cached log tail when kernel is busy or dropped.
+				if *jobLog == "" {
+					if cp, tail, cErr := store.LoadCachedProbe(); cErr == nil && cp != nil && tail != "" {
+						fmt.Fprintf(os.Stderr, "warning: live remote log fetch failed (%v); showing cached tail (%s, %s ago; pass --cached to skip live probe)\n",
+							err, cp.LogFile, formatAge(cp.CapturedAt))
+						fmt.Println(tailLinesStr(tail, *lines))
+						return nil
+					}
+				}
+				return fmt.Errorf("fetch remote logs: %w (%s)", err, strings.TrimSpace(pRes.Stderr))
+			}
+			consecutiveErrors++
+			if consecutiveErrors >= 6 {
+				return fmt.Errorf("fetch remote logs failed %d times consecutively: %w (%s)", consecutiveErrors, err, strings.TrimSpace(pRes.Stderr))
+			}
+			fmt.Fprintf(os.Stderr, "warning: transient log fetch error (%d/6): %v — retrying in 5s...\n", consecutiveErrors, err)
+			select {
+			case <-ctx.Done():
+				return nil
+			case <-time.After(5 * time.Second):
+				continue
+			}
 		}
+		consecutiveErrors = 0
 		if probe.LogTail != lastPrinted {
 			if lastPrinted == "" {
 				fmt.Println(probe.LogTail)
@@ -1474,19 +1812,56 @@ func cmdSync(args []string) error {
 	fs := flag.NewFlagSet("sync", flag.ExitOnError)
 	session := fs.String("session", "", "Colab session name (required)")
 	fs.StringVar(session, "s", "", "Colab session name (shorthand)")
+	timeoutStr := fs.String("timeout", "30m", "Max wait for remote Drive sync (0 = wait until done)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	if *session == "" {
 		return fmt.Errorf("--session / -s is required")
 	}
-	client := colab.NewExecClient()
-	res := client.ExecPython(context.Background(), *session, colab.BuildManualSyncPython(), 300)
-	if res.Stdout != "" {
-		fmt.Print(res.Stdout)
+	waitDur, err := config.ParseDurationFlag(*timeoutStr)
+	if err != nil {
+		return fmt.Errorf("--timeout: %w", err)
 	}
-	if !res.OK() {
-		return fmt.Errorf("sync failed (exit %d): %s", res.ExitCode, strings.TrimSpace(res.Stderr))
+	workdir := config.DefaultWorkdir
+	if store, err := config.NewSessionStore(*session, ""); err == nil {
+		if cfg, err := store.LoadConfig(); err == nil && cfg != nil && cfg.Workdir != "" {
+			workdir = cfg.Workdir
+		}
+	}
+	client := colab.NewExecClient()
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	lastLine := ""
+	var lastPrint time.Time
+	status, err := watchdog.RunDetachedStopOp(ctx, client, *session, colab.StopOpOptions{
+		Kind:    "sync",
+		Workdir: workdir,
+		DoSync:  true,
+	}, waitDur, nil, func(s *colab.StopOpStatus) {
+		now := time.Now()
+		detail := s.Detail
+		if s.Phase == "syncing" && s.LogTail != "" {
+			detail = s.LogTail
+		}
+		if detail != "" && (detail != lastLine || now.Sub(lastPrint) >= 15*time.Second) && s.Phase != "done" {
+			lastLine = detail
+			lastPrint = now
+			fmt.Printf("  [sync] phase=%s: %s\n", s.Phase, truncateLocal(detail, 140))
+		}
+	})
+	if err != nil {
+		if errors.Is(err, context.Canceled) {
+			fmt.Println("Detached locally (remote Drive sync continues in the background on the VM).")
+			return nil
+		}
+		return fmt.Errorf("sync failed: %w", err)
+	}
+	if status != nil && status.LastSync != "" {
+		fmt.Printf("SYNC_OK (last_sync=%s)\n", status.LastSync)
+	} else {
+		fmt.Println("SYNC_OK")
 	}
 	return nil
 }

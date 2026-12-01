@@ -3,7 +3,9 @@ package watchdog
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -22,6 +24,10 @@ type fakeClient struct {
 	newResults       []colab.CmdResult
 	stopCalls        int
 	stopJobOnlyCalls int
+	startStopScripts []string
+	pollStopCalls    int
+	stopOpHandlers   []func(code string) colab.CmdResult
+	stopOpIdx        int
 	bootstrapScripts []string
 	uploadCalls      int
 	existsQueue      []struct{ exists, uncertain bool }
@@ -89,6 +95,23 @@ func (f *fakeClient) ExecPython(_ context.Context, _, code string, _ int) colab.
 	if strings.Contains(code, "SHUTDOWN_OK") {
 		return colab.CmdResult{ExitCode: 0, Stdout: "SHUTDOWN_OK\n"}
 	}
+	if strings.Contains(code, "COLAB_RUNNER_STOP=") {
+		isStart := strings.Contains(code, "worker_b64")
+		if isStart {
+			f.startStopScripts = append(f.startStopScripts, code)
+			if strings.Contains(code, `\"stop_job\":true`) && strings.Contains(code, `\"stop_sync_loop\":false`) {
+				f.stopJobOnlyCalls++
+			}
+		} else {
+			f.pollStopCalls++
+		}
+		if f.stopOpIdx < len(f.stopOpHandlers) {
+			h := f.stopOpHandlers[f.stopOpIdx]
+			f.stopOpIdx++
+			return h(code)
+		}
+		return stopOpOK(colab.StopOpStatus{Phase: "done", JobAlive: false, SyncAlive: true})
+	}
 	if strings.Contains(code, "COLAB_RUNNER_GPU=") && f.execIdx < len(f.execHandlers) {
 		h := f.execHandlers[f.execIdx]
 		f.execIdx++
@@ -126,6 +149,11 @@ func (f *fakeClient) RcloneList(_ context.Context, _, _ string) colab.CmdResult 
 func probeOK(p colab.ProbeResult) colab.CmdResult {
 	b, _ := json.Marshal(p)
 	return colab.CmdResult{ExitCode: 0, Stdout: "COLAB_RUNNER_PROBE=" + string(b) + "\n"}
+}
+
+func stopOpOK(s colab.StopOpStatus) colab.CmdResult {
+	b, _ := json.Marshal(s)
+	return colab.CmdResult{ExitCode: 0, Stdout: "COLAB_RUNNER_STOP=" + string(b) + "\n"}
 }
 
 func intPtr(v int) *int { return &v }
@@ -761,5 +789,381 @@ func TestWatchdogReplaceRejectsInsufficientVRAMWithoutStoppingCurrentJob(t *test
 	ack, ok, _ := wd.Store.ReadAck("cmd-bad-vram")
 	if !ok || ack.OK || !strings.Contains(ack.Error, "below required --min-vram-gb 70.0") {
 		t.Fatalf("expected VRAM rejection ack, got %+v ok=%v", ack, ok)
+	}
+}
+
+func TestWatchdogReplaceSlowSyncNeverFalseCrashesOrRelaunchesOldJob(t *testing.T) {
+	var wd *Watchdog
+	sawPendingOnDisk := false
+
+	client := &fakeClient{
+		existsQueue: []struct{ exists, uncertain bool }{{false, false}},
+		stopOpHandlers: []func(string) colab.CmdResult{
+			// StartStopOp: returns immediately in stopping_job phase (non-blocking!).
+			func(code string) colab.CmdResult {
+				st, _ := wd.Store.LoadState()
+				if st.PendingTransition != nil && st.PendingTransition.Action == config.ActionReplace && st.VMState == "replacing" {
+					sawPendingOnDisk = true
+				}
+				return stopOpOK(colab.StopOpStatus{Phase: "stopping_job", Detail: "sending SIGTERM", JobAlive: true, SyncAlive: true})
+			},
+			// Poll 1: old tmux job is ALREADY dead without status.json while rclone uploads 47 GB!
+			func(string) colab.CmdResult {
+				return stopOpOK(colab.StopOpStatus{Phase: "syncing", Detail: "running rclone", JobAlive: false, SyncAlive: true, LogTail: "Transferred: 12 GiB / 47 GiB"})
+			},
+			// Poll 2: transient websocket blip during sync — must NOT trip crash recovery!
+			func(string) colab.CmdResult {
+				return colab.CmdResult{ExitCode: 1, Stderr: "RuntimeError: Connection was lost."}
+			},
+			// Poll 3: sync still running smoothly
+			func(string) colab.CmdResult {
+				return stopOpOK(colab.StopOpStatus{Phase: "syncing", JobAlive: false, SyncAlive: true, LogTail: "Transferred: 45 GiB / 47 GiB"})
+			},
+			// Poll 4: sync completes!
+			func(string) colab.CmdResult {
+				return stopOpOK(colab.StopOpStatus{Phase: "done", JobAlive: false, SyncAlive: true, LastSync: "2026-12-01T16:22:12Z"})
+			},
+		},
+		execHandlers: []func(string) colab.CmdResult{
+			// Poll 1: old job running -> inject mid-flight replace
+			func(string) colab.CmdResult {
+				_ = wd.Store.WriteCommand(&config.ControlCommand{
+					ID:     "cmd-slow-rep",
+					Action: config.ActionReplace,
+					Job:    &config.JobSpec{ID: "j-337b130e", Name: "student-v3", Cmd: "python train_v3.py"},
+				})
+				return probeOK(colab.ProbeResult{Heartbeat: true, JobAlive: true, SyncAlive: true, Restored: true})
+			},
+			// Poll 2: new replacement job completes cleanly
+			func(string) colab.CmdResult {
+				if wd.Cfg.Cmd != "python train_v3.py" {
+					t.Errorf("expected replacement job cmd, got old cmd %q", wd.Cfg.Cmd)
+				}
+				return probeOK(colab.ProbeResult{Heartbeat: true, JobAlive: false, Restored: true, StatusRun: wd.Cfg.RunID, ExitCode: intPtr(0)})
+			},
+		},
+	}
+
+	var alerts *[]string
+	var logBuf *bytes.Buffer
+	wd, alerts, logBuf = makeTestWatchdog(t, client, nil)
+	rc, err := wd.Run(context.Background())
+	if err != nil || rc != 0 {
+		t.Fatalf("expected clean completion after slow replace sync, got rc=%d err=%v\nlog:\n%s", rc, err, logBuf.String())
+	}
+	if !sawPendingOnDisk {
+		t.Fatalf("expected PendingTransition to be persisted to state.json BEFORE remote stop")
+	}
+	if client.newCalls != 1 {
+		t.Fatalf("must reuse same VM (newCalls=1), got %d", client.newCalls)
+	}
+	if client.pollStopCalls != 4 {
+		t.Fatalf("expected 4 non-blocking stop/sync polls, got %d", client.pollStopCalls)
+	}
+	if len(client.bootstrapScripts) != 2 {
+		t.Fatalf("expected exactly 2 bootstraps (old job + new replacement job, NEVER relaunching old), got %d", len(client.bootstrapScripts))
+	}
+	if strings.Contains(strings.Join(*alerts, "\n"), "Job Crashed") {
+		t.Fatalf("must NEVER send false 'Job Crashed' alert during replace; alerts=%v", *alerts)
+	}
+	if strings.Contains(logBuf.String(), "unexpected crash") {
+		t.Fatalf("must NEVER log 'unexpected crash' during replace; log:\n%s", logBuf.String())
+	}
+	st, _ := wd.Store.LoadState()
+	if st.Restarts != 0 || st.PendingTransition != nil {
+		t.Fatalf("expected restarts=0 and PendingTransition cleared, got %+v", st)
+	}
+	if len(st.JobHistory) != 2 || st.JobHistory[0].Status != "replaced" || st.JobHistory[1].ID != "j-337b130e" || st.JobHistory[1].Status != "completed" {
+		t.Fatalf("unexpected job history: %+v", st.JobHistory)
+	}
+	ack, ok, _ := wd.Store.ReadAck("cmd-slow-rep")
+	if !ok || !ack.OK || ack.JobID != "j-337b130e" {
+		t.Fatalf("expected OK ack for j-337b130e, got ack=%+v ok=%v", ack, ok)
+	}
+}
+
+func TestWatchdogReplaceSyncErrorNeverRelaunchesOldJob(t *testing.T) {
+	var wd *Watchdog
+	now := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
+
+	client := &fakeClient{
+		existsQueue: []struct{ exists, uncertain bool }{{false, false}},
+		stopOpHandlers: []func(string) colab.CmdResult{
+			// StartStopOp starts syncing
+			func(string) colab.CmdResult {
+				return stopOpOK(colab.StopOpStatus{Phase: "syncing", JobAlive: false, SyncAlive: true})
+			},
+			// Poll returns sync error AFTER old job was already stopped!
+			func(string) colab.CmdResult {
+				return stopOpOK(colab.StopOpStatus{Phase: "error", Error: "colab-runner-sync failed (rc=1): quota exceeded", ExitCode: 1, JobAlive: false, SyncAlive: true})
+			},
+		},
+		execHandlers: []func(string) colab.CmdResult{
+			// Poll 1: running -> inject replace
+			func(string) colab.CmdResult {
+				_ = wd.Store.WriteCommand(&config.ControlCommand{
+					ID:     "cmd-sync-err",
+					Action: config.ActionReplace,
+					Job:    &config.JobSpec{ID: "j-next", Cmd: "python next.py"},
+				})
+				return probeOK(colab.ProbeResult{Heartbeat: true, JobAlive: true, SyncAlive: true, Restored: true})
+			},
+			// Poll 2 (now idle): verify VM stays warm in idle and never relaunches old job
+			func(string) colab.CmdResult {
+				now = now.Add(20 * time.Minute) // expire capped 15m idle hold cleanly
+				return probeOK(colab.ProbeResult{Heartbeat: true, JobAlive: false, SyncAlive: true, Restored: true})
+			},
+		},
+	}
+
+	var alerts *[]string
+	var logBuf *bytes.Buffer
+	wd, alerts, logBuf = makeTestWatchdog(t, client, nil)
+	wd.NowFn = func() time.Time { return now }
+	rc, err := wd.Run(context.Background())
+	if err != nil || rc != 0 {
+		t.Fatalf("expected clean idle exit after sync failure, got rc=%d err=%v\nlog:\n%s", rc, err, logBuf.String())
+	}
+	if len(client.bootstrapScripts) != 1 {
+		t.Fatalf("must NEVER relaunch old job after replace sync error; bootstraps=%d", len(client.bootstrapScripts))
+	}
+	if strings.Contains(strings.Join(*alerts, "\n"), "Job Crashed") {
+		t.Fatalf("must NEVER send false 'Job Crashed' alert; alerts=%v", *alerts)
+	}
+	ack, ok, _ := wd.Store.ReadAck("cmd-sync-err")
+	if !ok || ack.OK || !strings.Contains(ack.Error, "quota exceeded") || ack.VMState != "idle" {
+		t.Fatalf("expected error ack holding VM idle, got ack=%+v ok=%v", ack, ok)
+	}
+}
+
+func TestWatchdogReplaceSupersededByForceNoSync(t *testing.T) {
+	var wd *Watchdog
+	client := &fakeClient{
+		existsQueue: []struct{ exists, uncertain bool }{{false, false}},
+		stopOpHandlers: []func(string) colab.CmdResult{
+			// Replace #1 enters slow syncing
+			func(string) colab.CmdResult {
+				return stopOpOK(colab.StopOpStatus{Phase: "syncing", JobAlive: false, SyncAlive: true})
+			},
+			// Poll for Replace #1 injects superseding Replace #2 with --no-sync --force
+			func(string) colab.CmdResult {
+				_ = wd.Store.WriteCommand(&config.ControlCommand{
+					ID:     "cmd-rep-fast",
+					Action: config.ActionReplace,
+					NoSync: true,
+					Force:  true,
+					Job:    &config.JobSpec{ID: "j-fast", Cmd: "python fast_v2.py"},
+				})
+				return stopOpOK(colab.StopOpStatus{Phase: "syncing", JobAlive: false, SyncAlive: true})
+			},
+			// Replace #2 starts with kill_prev_op=true, do_sync=false, force=true -> done immediately!
+			func(code string) colab.CmdResult {
+				if !strings.Contains(code, `\"kill_prev_op\":true`) || !strings.Contains(code, `\"do_sync\":false`) || !strings.Contains(code, `\"force\":true`) {
+					t.Errorf("expected kill_prev_op=true, do_sync=false, force=true in superseding start op, got: %s", code)
+				}
+				return stopOpOK(colab.StopOpStatus{Phase: "done", JobAlive: false, SyncAlive: true})
+			},
+		},
+		execHandlers: []func(string) colab.CmdResult{
+			func(string) colab.CmdResult {
+				_ = wd.Store.WriteCommand(&config.ControlCommand{
+					ID:     "cmd-rep-slow",
+					Action: config.ActionReplace,
+					Job:    &config.JobSpec{ID: "j-slow", Cmd: "python slow.py"},
+				})
+				return probeOK(colab.ProbeResult{Heartbeat: true, JobAlive: true, SyncAlive: true, Restored: true})
+			},
+			func(string) colab.CmdResult {
+				return probeOK(colab.ProbeResult{Heartbeat: true, JobAlive: false, Restored: true, StatusRun: wd.Cfg.RunID, ExitCode: intPtr(0)})
+			},
+		},
+	}
+
+	wd, _, _ = makeTestWatchdog(t, client, nil)
+	rc, err := wd.Run(context.Background())
+	if err != nil || rc != 0 {
+		t.Fatalf("expected clean completion after superseding replace, got rc=%d err=%v", rc, err)
+	}
+	ackSlow, ok1, _ := wd.Store.ReadAck("cmd-rep-slow")
+	if !ok1 || ackSlow.OK || !strings.Contains(ackSlow.Error, "superseded") {
+		t.Fatalf("expected slow replace to be acked as superseded, got ack=%+v ok=%v", ackSlow, ok1)
+	}
+	ackFast, ok2, _ := wd.Store.ReadAck("cmd-rep-fast")
+	if !ok2 || !ackFast.OK || ackFast.JobID != "j-fast" {
+		t.Fatalf("expected fast replace ack OK, got ack=%+v ok=%v", ackFast, ok2)
+	}
+}
+
+func TestWatchdogReplaceVMLostMidTransitionReprovisionsOntoNewJob(t *testing.T) {
+	var wd *Watchdog
+	client := &fakeClient{
+		existsQueue: []struct{ exists, uncertain bool }{
+			{false, false}, // initial boot
+			{false, false}, // SessionExists during stop poll failures -> VM gone!
+			{false, false}, // ProvisionAndLaunch for replacement job
+		},
+		stopOpHandlers: []func(string) colab.CmdResult{
+			func(string) colab.CmdResult {
+				return stopOpOK(colab.StopOpStatus{Phase: "syncing", JobAlive: false, SyncAlive: true})
+			},
+			func(string) colab.CmdResult { return colab.CmdResult{ExitCode: 1, Stderr: "session not found"} },
+			func(string) colab.CmdResult { return colab.CmdResult{ExitCode: 1, Stderr: "session not found"} },
+		},
+		execHandlers: []func(string) colab.CmdResult{
+			func(string) colab.CmdResult {
+				_ = wd.Store.WriteCommand(&config.ControlCommand{
+					ID:     "cmd-rep-lost",
+					Action: config.ActionReplace,
+					Job:    &config.JobSpec{ID: "j-target", Cmd: "python target_new.py"},
+				})
+				return probeOK(colab.ProbeResult{Heartbeat: true, JobAlive: true, SyncAlive: true, Restored: true})
+			},
+			func(string) colab.CmdResult {
+				if wd.Cfg.Cmd != "python target_new.py" {
+					t.Errorf("reprovisioned onto wrong cmd %q, want target_new.py", wd.Cfg.Cmd)
+				}
+				return probeOK(colab.ProbeResult{Heartbeat: true, JobAlive: false, Restored: true, StatusRun: wd.Cfg.RunID, ExitCode: intPtr(0)})
+			},
+		},
+	}
+
+	wd, _, _ = makeTestWatchdog(t, client, nil)
+	rc, err := wd.Run(context.Background())
+	if err != nil || rc != 0 {
+		t.Fatalf("expected clean reprovision onto target job, got rc=%d err=%v", rc, err)
+	}
+	if client.newCalls != 2 {
+		t.Fatalf("expected 2 VM acquires (initial + recovery onto new job), got %d", client.newCalls)
+	}
+	ack, ok, _ := wd.Store.ReadAck("cmd-rep-lost")
+	if !ok || !ack.OK || ack.JobID != "j-target" {
+		t.Fatalf("expected OK ack for j-target after mid-replace reprovision, got ack=%+v ok=%v", ack, ok)
+	}
+}
+
+func TestWatchdogPerJobExcludesAndNoDriveSyncScopedToJob(t *testing.T) {
+	var wd *Watchdog
+	tmpDir := t.TempDir()
+	fakeRclone := filepath.Join(tmpDir, "rclone.conf")
+	_ = os.WriteFile(fakeRclone, []byte("[gdrive]\ntype = drive\n"), 0o600)
+
+	client := &fakeClient{
+		existsQueue: []struct{ exists, uncertain bool }{{false, false}},
+		execHandlers: []func(string) colab.CmdResult{
+			func(string) colab.CmdResult {
+				return probeOK(colab.ProbeResult{Heartbeat: true, JobAlive: false, Restored: true, StatusRun: "run-001", ExitCode: intPtr(0)})
+			},
+			func(string) colab.CmdResult {
+				return probeOK(colab.ProbeResult{Heartbeat: true, JobAlive: false, Restored: true, StatusRun: wd.Cfg.RunID, ExitCode: intPtr(0)})
+			},
+			func(string) colab.CmdResult {
+				return probeOK(colab.ProbeResult{Heartbeat: true, JobAlive: false, Restored: true, StatusRun: wd.Cfg.RunID, ExitCode: intPtr(0)})
+			},
+			func(string) colab.CmdResult {
+				return probeOK(colab.ProbeResult{Heartbeat: true, JobAlive: false, Restored: true, StatusRun: wd.Cfg.RunID, ExitCode: intPtr(0)})
+			},
+		},
+	}
+
+	wd, _, _ = makeTestWatchdog(t, client, func(c *config.RunConfig) {
+		c.NoDriveSync = false
+		c.RcloneConfig = fakeRclone
+	})
+	trueVal := true
+	_, _ = wd.Store.EnqueueJob(config.JobSpec{ID: "q-ex", Cmd: "python job2.py", Excludes: []string{"**/optimizer.pt"}})
+	_, _ = wd.Store.EnqueueJob(config.JobSpec{ID: "q-scratch", Cmd: "python job3.py", NoDriveSync: &trueVal})
+	_, _ = wd.Store.EnqueueJob(config.JobSpec{ID: "q-normal", Cmd: "python job4.py"})
+
+	rc, err := wd.Run(context.Background())
+	if err != nil || rc != 0 {
+		t.Fatalf("expected clean 4-job run, got rc=%d err=%v", rc, err)
+	}
+	if len(client.bootstrapScripts) != 4 {
+		t.Fatalf("expected 4 bootstrap launches, got %d", len(client.bootstrapScripts))
+	}
+
+	decodeExcludes := func(boot string) string {
+		marker := `\"excludes\":\"`
+		idx := strings.Index(boot, marker)
+		if idx < 0 {
+			t.Fatalf("excludes field missing in bootstrap")
+		}
+		rest := boot[idx+len(marker):]
+		end := strings.Index(rest, `\"`)
+		b, err := base64.StdEncoding.DecodeString(rest[:end])
+		if err != nil {
+			t.Fatalf("decode excludes b64: %v", err)
+		}
+		return string(b)
+	}
+
+	if !strings.Contains(decodeExcludes(client.bootstrapScripts[1]), "**/optimizer.pt") {
+		t.Fatalf("expected job2 bootstrap excludes to contain **/optimizer.pt")
+	}
+	if strings.Contains(decodeExcludes(client.bootstrapScripts[2]), "**/optimizer.pt") {
+		t.Fatalf("job2's per-job exclude must NOT bleed into job3")
+	}
+	if !strings.Contains(client.bootstrapScripts[2], `\"no_drive_sync\":true`) {
+		t.Fatalf("expected job3 bootstrap to enable per-job no_drive_sync=true")
+	}
+	if !strings.Contains(client.bootstrapScripts[3], `\"no_drive_sync\":false`) {
+		t.Fatalf("expected job4 bootstrap to restore session baseline no_drive_sync=false")
+	}
+}
+
+func TestWatchdogSavesCachedProbeAndLowDiskWarning(t *testing.T) {
+	client := &fakeClient{
+		existsQueue: []struct{ exists, uncertain bool }{{false, false}},
+		execHandlers: []func(string) colab.CmdResult{
+			func(string) colab.CmdResult {
+				return probeOK(colab.ProbeResult{
+					Heartbeat:   true,
+					JobAlive:    true,
+					SyncAlive:   true,
+					Restored:    true,
+					LastSync:    "2026-12-01T16:00:00Z",
+					LogFile:     "job-001.log",
+					LogTail:     "step 1\nstep 2",
+					DiskTotalGB: 235.7,
+					DiskUsedGB:  228.5,
+					DiskFreeGB:  7.2,
+				})
+			},
+			func(string) colab.CmdResult {
+				return probeOK(colab.ProbeResult{
+					Heartbeat:   true,
+					JobAlive:    false,
+					Restored:    true,
+					StatusRun:   "run-001",
+					ExitCode:    intPtr(0),
+					LogFile:     "job-001.log",
+					LogTail:     "step 1\nstep 2\ndone",
+					DiskTotalGB: 235.7,
+					DiskUsedGB:  228.5,
+					DiskFreeGB:  7.2,
+				})
+			},
+		},
+	}
+
+	wd, alerts, logBuf := makeTestWatchdog(t, client, nil)
+	rc, err := wd.Run(context.Background())
+	if err != nil || rc != 0 {
+		t.Fatalf("expected rc=0 err=nil, got rc=%d err=%v", rc, err)
+	}
+	st, _ := wd.Store.LoadState()
+	if st.DiskTotalGB != 235.7 || st.DiskFreeGB != 7.2 {
+		t.Fatalf("expected disk metrics in state.json, got %+v", st)
+	}
+	cp, tail, err := wd.Store.LoadCachedProbe()
+	if err != nil || cp.DiskFreeGB != 7.2 || !strings.Contains(tail, "done") {
+		t.Fatalf("unexpected cached probe: cp=%+v tail=%q err=%v", cp, tail, err)
+	}
+	if !strings.Contains(logBuf.String(), "disk_free=7.2GiB") {
+		t.Fatalf("expected disk_free in heartbeat log, got:\n%s", logBuf.String())
+	}
+	lowCount := strings.Count(strings.Join(*alerts, "\n"), "Low Remote Disk Space")
+	if lowCount != 1 {
+		t.Fatalf("expected exactly 1 throttled low-disk alert, got %d in %v", lowCount, *alerts)
 	}
 }

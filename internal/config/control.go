@@ -81,6 +81,8 @@ type JobSpec struct {
 	GitRef          string   `json:"git_ref,omitempty"`
 	GitCommit       string   `json:"git_commit,omitempty"`
 	ArchivePath     string   `json:"archive_path,omitempty"`
+	Excludes        []string `json:"excludes,omitempty"`
+	NoDriveSync     *bool    `json:"no_drive_sync,omitempty"`
 	RetryNonZero    *bool    `json:"retry_nonzero,omitempty"`
 	ContinueOnError *bool    `json:"continue_on_error,omitempty"`
 	MinVRAMGB       float64  `json:"min_vram_gb,omitempty"`
@@ -116,6 +118,8 @@ type ControlCommand struct {
 	Action         ControlAction `json:"action"`
 	Job            *JobSpec      `json:"job,omitempty"`
 	NoSync         bool          `json:"no_sync,omitempty"`
+	Force          bool          `json:"force,omitempty"`
+	GraceSec       int           `json:"grace_sec,omitempty"`
 	ClearQueue     bool          `json:"clear_queue,omitempty"`
 	AdvanceNext    bool          `json:"advance_next,omitempty"`
 	IdleTimeoutSec *int          `json:"idle_timeout_sec,omitempty"`

@@ -61,11 +61,59 @@ func NewExecClient() *ExecClient {
 	}
 }
 
+// IsLocalNetworkError reports whether a command failed because the LOCAL machine
+// lost DNS or internet connectivity rather than because the remote Colab VM died.
+func IsLocalNetworkError(res CmdResult, extraErr error) bool {
+	if errors.Is(res.Err, ErrExecLockBusy) || errors.Is(extraErr, ErrExecLockBusy) {
+		return false
+	}
+	var parts []string
+	if res.Stdout != "" {
+		parts = append(parts, res.Stdout)
+	}
+	if res.Stderr != "" {
+		parts = append(parts, res.Stderr)
+	}
+	if res.Err != nil {
+		parts = append(parts, res.Err.Error())
+	}
+	if extraErr != nil {
+		parts = append(parts, extraErr.Error())
+	}
+	lower := strings.ToLower(strings.Join(parts, " "))
+	for _, marker := range []string{
+		"nodename nor servname provided",
+		"temporary failure in name resolution",
+		"failed to resolve",
+		"nameresolutionerror",
+		"name or service not known",
+		"no address associated with hostname",
+		"network is unreachable",
+		"network is down",
+		"no route to host",
+		"can't assign requested address",
+		"no such host",
+		"gaierror",
+		"newconnectionerror",
+		"failed to establish a new connection",
+		"dns lookup failed",
+		"getaddrinfo failed",
+	} {
+		if strings.Contains(lower, marker) {
+			return true
+		}
+	}
+	return false
+}
+
 // IsTransientExecError reports whether a `colab exec` failure looks like a transient
 // websocket drop, kernel contention, or read timeout that is safe to retry for read-only/idempotent calls.
 func IsTransientExecError(res CmdResult, extraErr error) bool {
 	if errors.Is(res.Err, ErrExecLockBusy) || errors.Is(extraErr, ErrExecLockBusy) {
 		return false
+	}
+	if IsLocalNetworkError(res, extraErr) {
+		return true
 	}
 	var parts []string
 	if res.Stdout != "" {
@@ -176,6 +224,9 @@ func (c *ExecClient) SessionExists(ctx context.Context, session string) (bool, b
 	marker := "[" + session + "]"
 	if strings.Contains(combined, marker) {
 		return true, false
+	}
+	if IsLocalNetworkError(res, nil) {
+		return false, true
 	}
 	lower := strings.ToLower(combined)
 	if res.OK() || strings.Contains(lower, "no active session") || strings.Contains(lower, "not found") {

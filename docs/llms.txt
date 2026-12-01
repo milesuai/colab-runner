@@ -45,6 +45,7 @@ colab-runner cancel -s myjob --idle-timeout 20m
 colab-runner queue add -s myjob --name eval --cmd "python3 -u eval.py"
 colab-runner queue ls -s myjob
 colab-runner hold -s myjob --idle-timeout 45m
+colab-runner attach -s myjob --detach   # reattach fresh watchdog to live VM & queue without interrupting job
 
 # Monitor (uses locked colab exec — never blocks SSH slot; pass --cached for instant offline read)
 colab-runner status -s myjob

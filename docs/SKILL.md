@@ -111,6 +111,9 @@ colab-runner queue resume -s <session>
 # Adjust or release warm-idle hold anytime:
 colab-runner hold -s <session> --idle-timeout 45m
 colab-runner hold -s <session> --release
+
+# Reattach a fresh watchdog (e.g. after CLI upgrade or local detach) without interrupting the live tmux job:
+colab-runner attach -s <session> --detach
 ```
 
 ## 4. Monitoring, Retrieving Outputs, and Stopping

@@ -235,6 +235,37 @@ func TestIsTransientExecError(t *testing.T) {
 	}
 }
 
+func TestIsLocalNetworkError(t *testing.T) {
+	offlineCases := []string{
+		`gaierror: [Errno 8] nodename nor servname provided, or not known`,
+		`Temporary failure in name resolution`,
+		`Failed to resolve 'colab.research.google.com'`,
+		`NameResolutionError: Failed to resolve`,
+		`OSError: [Errno 101] Network is unreachable`,
+		`dial tcp: lookup hooks.slack.com: no such host`,
+		`NewConnectionError: Failed to establish a new connection`,
+	}
+	for _, msg := range offlineCases {
+		if !IsLocalNetworkError(CmdResult{ExitCode: 1, Stderr: msg}, nil) {
+			t.Fatalf("expected IsLocalNetworkError=true for %q", msg)
+		}
+	}
+	nonOfflineCases := []string{
+		`Session 'vector-draw-v2' not found`,
+		`No active session`,
+		`RuntimeError: Connection was lost.`,
+		`HTTP 400: GPU G4 currently unavailable`,
+	}
+	for _, msg := range nonOfflineCases {
+		if IsLocalNetworkError(CmdResult{ExitCode: 1, Stderr: msg}, nil) {
+			t.Fatalf("expected IsLocalNetworkError=false for %q", msg)
+		}
+	}
+	if IsLocalNetworkError(CmdResult{ExitCode: -1, Err: ErrExecLockBusy}, ErrExecLockBusy) {
+		t.Fatalf("ErrExecLockBusy must not be treated as local network offline")
+	}
+}
+
 func TestGeneratedProbeAndDetachedStopExecuteEndToEnd(t *testing.T) {
 	py, err := exec.LookPath("python3")
 	if err != nil {

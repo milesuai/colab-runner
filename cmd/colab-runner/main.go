@@ -23,7 +23,7 @@ import (
 )
 
 var (
-	version = "0.3.0"
+	version = "0.3.1"
 	commit  = ""
 	date    = ""
 )
@@ -60,6 +60,8 @@ func main() {
 	switch sub {
 	case "start":
 		err = cmdStart(args)
+	case "attach":
+		err = cmdAttach(args)
 	case "replace":
 		err = cmdReplace(args)
 	case "cancel", "stop-job":
@@ -122,6 +124,7 @@ Usage:
 
 Commands:
   start        Provision/attach Colab VM, restore workdir, run command in tmux with heartbeat, idle hold & auto-resume
+  attach       Attach a fresh watchdog to an already-running Colab VM & tmux job without interrupting it (preserves queue)
   replace      Hot-swap the running job on an acquired VM (non-blocking stop/sync, --no-sync, --force, per-job --exclude)
   cancel       Stop ONLY the active job (optional --no-sync / --force) and hold the VM warm in idle state (alias: stop-job)
   queue        Manage sequential follow-up jobs on a live VM: queue <add|ls|rm|clear|resume>
@@ -443,6 +446,7 @@ func cmdStart(args []string) error {
 	idleTimeoutStr := fs.String("idle-timeout", "", "Keep VM warm with heartbeats after job exits until TTL (e.g. 20m, 30m; default 0 = auto-stop, or COLAB_IDLE_TIMEOUT)")
 	allowLongIdle := fs.Bool("allow-long-idle", false, "Allow --idle-timeout > 60m (guardrail against unintended GPU CU burn)")
 	replaceFlag := fs.Bool("replace", false, "If a job is already running on this session, gracefully stop & replace it on the same VM")
+	attachIfRunning := fs.Bool("attach-if-running", false, "If no local watchdog is running but remote tmux job is alive, attach seamlessly instead of failing")
 	noSync := fs.Bool("no-sync", false, "With --replace: skip Drive sync after stopping the previous job")
 	skipFinalSync := fs.Bool("skip-final-sync", false, "Alias for --no-sync (with --replace)")
 	forceFlag := fs.Bool("force", false, "With --replace: skip graceful SIGTERM wait and SIGKILL previous job immediately")
@@ -477,6 +481,9 @@ func cmdStart(args []string) error {
 	}
 	if *replaceFlag && *enqueueFlag {
 		return fmt.Errorf("use either --replace OR --enqueue, not both")
+	}
+	if *replaceFlag && *attachIfRunning {
+		return fmt.Errorf("use either --replace OR --attach-if-running, not both")
 	}
 
 	idleRaw := *idleTimeoutStr
@@ -515,6 +522,11 @@ func cmdStart(args []string) error {
 		}
 
 		isIdle := st.VMState == "idle"
+		if !isIdle && *attachIfRunning {
+			fmt.Printf("Session %q already has an active watchdog (pid %d, state=%s, run_id=%s).\n", *session, pid, st.VMState, st.RunID)
+			fmt.Printf("Check status: colab-runner status -s %s\n", *session)
+			return nil
+		}
 		if !isIdle && !*replaceFlag && !*enqueueFlag {
 			cur := st.RunID
 			if st.CurrentJob != nil {
@@ -736,9 +748,189 @@ func cmdStart(args []string) error {
 	wd.ReplaceExistingOnAttach = *replaceFlag
 	wd.ReplaceNoSyncOnAttach = *noSync || *skipFinalSync
 	wd.ReplaceForceOnAttach = *forceFlag || *killNowFlag
+	wd.AttachIfRunning = *attachIfRunning
 
 	// On macOS, spawn `caffeinate -i -w <our_pid>` so idle system sleep doesn't pause heartbeats overnight.
 	// It exits automatically when colab-runner exits; the display can still sleep normally.
+	if runtime.GOOS == "darwin" && !*noPreventSleep {
+		if caffPath, err := exec.LookPath("caffeinate"); err == nil {
+			caff := exec.Command(caffPath, "-i", "-w", fmt.Sprintf("%d", os.Getpid()))
+			if err := caff.Start(); err == nil {
+				_, _ = fmt.Fprintf(out, "[%s] [%s] macOS sleep prevention active (caffeinate -i -w %d, pid %d)\n",
+					time.Now().Format("2006-01-02 15:04:05"), cfg.Session, os.Getpid(), caff.Process.Pid)
+				defer func() {
+					if caff.Process != nil {
+						_ = caff.Process.Kill()
+						_, _ = caff.Process.Wait()
+					}
+				}()
+			}
+		}
+	}
+
+	ctx, stopSig := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stopSig()
+
+	rc, runErr := wd.Run(ctx)
+	if runErr != nil && !errors.Is(runErr, context.Canceled) {
+		return runErr
+	}
+	if rc != 0 {
+		return &exitCodeError{code: rc}
+	}
+	return nil
+}
+
+func cmdAttach(args []string) error {
+	fs := flag.NewFlagSet("attach", flag.ExitOnError)
+	session := fs.String("session", "", "Colab session name (required)")
+	fs.StringVar(session, "s", "", "Colab session name (shorthand)")
+	detach := fs.Bool("detach", false, "Run attached watchdog detached in the background")
+	fs.BoolVar(detach, "d", false, "Detach watchdog (shorthand)")
+	idleTimeoutStr := fs.String("idle-timeout", "", "Override post-job warm-idle hold duration (omitted: inherits saved session config)")
+	allowLongIdle := fs.Bool("allow-long-idle", false, "Allow --idle-timeout > 60m")
+	pollSec := fs.Int("poll-interval", 30, "Override health probe polling interval in seconds")
+	heartbeatSec := fs.Int("heartbeat-interval", 300, "Override kernel heartbeat interval in seconds")
+	failThresh := fs.Int("failure-threshold", 3, "Override consecutive probe failure threshold")
+	maxRestarts := fs.Int("max-restarts", 10, "Override max automatic VM restarts")
+	gpu := fs.String("gpu", "", "Optional GPU requirement check against live VM (never tears down)")
+	minVRAM := fs.Float64("min-vram-gb", 0, "Optional minimum VRAM check against live VM (never tears down)")
+	workdir := fs.String("workdir", config.DefaultWorkdir, "Remote working directory (used if no saved config.json exists)")
+	remote := fs.String("remote", "", "rclone remote (used if no saved config.json exists)")
+	noDrive := fs.Bool("no-drive-sync", false, "Override Drive sync disabled flag")
+	noPreventSleep := fs.Bool("no-prevent-sleep", false, "Allow macOS idle sleep while watchdog runs")
+	noMacOSNotify := fs.Bool("no-macos-notify", false, "Disable macOS desktop notifications")
+	slackWebhook := fs.String("slack-webhook", "", "Override Slack incoming webhook URL")
+	webhook := fs.String("webhook", "", "Override generic/Discord/ntfy webhook URL")
+
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if *session == "" {
+		return fmt.Errorf("--session / -s is required")
+	}
+
+	store, err := config.NewSessionStore(*session, "")
+	if err != nil {
+		return err
+	}
+	if pid, alive := store.IsWatchdogAlive(); alive {
+		return fmt.Errorf("watchdog (pid %d) is already running for session %q (check 'colab-runner status -s %s')", pid, *session, *session)
+	}
+
+	var idleSec int
+	idleExplicit := flagWasSet(fs, "idle-timeout")
+	if idleExplicit {
+		sec, err := config.ParseIdleTimeout(*idleTimeoutStr, *allowLongIdle)
+		if err != nil {
+			return err
+		}
+		idleSec = sec
+	}
+
+	if *detach {
+		reArgs := []string{"attach"}
+		for _, a := range args {
+			if a == "--detach" || a == "-d" || strings.HasPrefix(a, "--detach=") || strings.HasPrefix(a, "-d=") {
+				continue
+			}
+			reArgs = append(reArgs, a)
+		}
+		exe, err := os.Executable()
+		if err != nil {
+			return fmt.Errorf("resolve executable: %w", err)
+		}
+		logFile, err := os.OpenFile(store.LogPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+		if err != nil {
+			return fmt.Errorf("open watchdog log: %w", err)
+		}
+		child := exec.Command(exe, reArgs...)
+		child.Stdout = logFile
+		child.Stderr = logFile
+		configureDetachedProcess(child)
+		if err := child.Start(); err != nil {
+			_ = logFile.Close()
+			return fmt.Errorf("start detached attach watchdog: %w", err)
+		}
+		_ = logFile.Close()
+		fmt.Printf("Detached watchdog attaching to session %q (pid %d)\n", *session, child.Process.Pid)
+		fmt.Printf("Watchdog log: %s\n", store.LogPath)
+		fmt.Printf("Check status: colab-runner status -s %s\n", *session)
+		return nil
+	}
+
+	cfg, err := store.LoadConfig()
+	if err != nil || cfg == nil {
+		cfg = &config.RunConfig{
+			Session:     *session,
+			Workdir:     *workdir,
+			Remote:      *remote,
+			MacOSNotify: true,
+		}
+	}
+	cfg.Session = *session
+	if flagWasSet(fs, "workdir") {
+		cfg.Workdir = *workdir
+	}
+	if flagWasSet(fs, "remote") {
+		cfg.Remote = *remote
+	}
+	if idleExplicit {
+		cfg.IdleTimeoutSec = idleSec
+		cfg.AllowLongIdle = *allowLongIdle
+	}
+	if flagWasSet(fs, "poll-interval") {
+		cfg.PollInterval = *pollSec
+	}
+	if flagWasSet(fs, "heartbeat-interval") {
+		cfg.HeartbeatInterval = *heartbeatSec
+	}
+	if flagWasSet(fs, "failure-threshold") {
+		cfg.FailureThreshold = *failThresh
+	}
+	if flagWasSet(fs, "max-restarts") {
+		cfg.MaxRestarts = *maxRestarts
+	}
+	if flagWasSet(fs, "gpu") {
+		cfg.GPU = *gpu
+	}
+	if flagWasSet(fs, "min-vram-gb") {
+		cfg.MinVRAMGB = *minVRAM
+	}
+	if flagWasSet(fs, "no-drive-sync") {
+		cfg.NoDriveSync = *noDrive
+		v := *noDrive
+		cfg.BaseNoDriveSync = &v
+	}
+	if flagWasSet(fs, "no-macos-notify") {
+		cfg.MacOSNotify = !*noMacOSNotify
+	}
+	if flagWasSet(fs, "slack-webhook") {
+		cfg.SlackWebhook = *slackWebhook
+	}
+	if flagWasSet(fs, "webhook") {
+		cfg.Webhook = *webhook
+	}
+	cfg.Normalize()
+
+	logFile, err := os.OpenFile(store.LogPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	var out io.Writer = os.Stdout
+	if err == nil {
+		defer logFile.Close()
+		fiOut, err1 := os.Stdout.Stat()
+		fiLog, err2 := logFile.Stat()
+		if err1 == nil && err2 == nil && os.SameFile(fiOut, fiLog) {
+			out = os.Stdout
+		} else {
+			out = io.MultiWriter(os.Stdout, logFile)
+		}
+	}
+
+	notifier := notify.New(cfg.Session, cfg.MacOSNotify, cfg.SlackWebhook, cfg.Webhook)
+	client := colab.NewExecClient()
+	wd := watchdog.New(cfg, store, client, notifier, out)
+	wd.AttachOnly = true
+
 	if runtime.GOOS == "darwin" && !*noPreventSleep {
 		if caffPath, err := exec.LookPath("caffeinate"); err == nil {
 			caff := exec.Command(caffPath, "-i", "-w", fmt.Sprintf("%d", os.Getpid()))

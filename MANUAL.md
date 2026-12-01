@@ -193,6 +193,7 @@ Provision (or attach to) a Colab VM, upload code, restore workdir from Drive, ru
 | `--idle-timeout` | `0` *(or `$COLAB_IDLE_TIMEOUT`)* | Keep VM warm with active heartbeats after job exits until TTL (e.g. `20m`, `30m`, `1h`), then auto-stop to `0.00/hr`. Values `> 60m` require `--allow-long-idle`. Post-failure idle is capped at `min(idle_timeout, 15m)`. |
 | `--allow-long-idle` | `false` | Confirm allowing `--idle-timeout > 60m` |
 | `--replace` | `false` | If a job is already running on this session, gracefully stop & replace it on the same VM |
+| `--attach-if-running` | `false` | If no local watchdog is running but remote `tmux job` is alive, attach seamlessly without interrupting it |
 | `--enqueue` | `false` | If a job is already running on this session, append this job to the sequential queue |
 | `--keep` | `false` | Legacy: leave VM running after `--cmd` finishes without watchdog heartbeats (prefer `--idle-timeout`) |
 | `--no-drive-sync` | `false` | Disable `rclone` Drive sync (ephemeral testing only) |
@@ -204,6 +205,12 @@ Provision (or attach to) a Colab VM, upload code, restore workdir from Drive, ru
 | `--no-macos-notify` | `false` | Disable macOS Notification Center alerts |
 | `--slack-webhook` | `$COLAB_SLACK_WEBHOOK_URL` | Slack Incoming Webhook URL |
 | `--webhook` | `$COLAB_WEBHOOK_URL` | Discord / ntfy.sh / Slack / generic JSON webhook URL |
+
+### `colab-runner attach -s <session> [--detach] [--idle-timeout ...] [flags]`
+Attaches a fresh watchdog to an already-running Colab VM (e.g., after upgrading `colab-runner`, restarting a detached watchdog, or rebooting your Mac) **without** seeding code, calling `colab new`, or interrupting an active remote `tmux job`:
+- Inherits saved `config.json`, `job_seq`, `current_job`, `job_history`, and `queue.json` automatically.
+- If `tmux job` is running, resumes heartbeat supervision immediately; if the job already exited while detached, processes `status.json` and advances `queue.json` right away; if the VM is idle, resumes warm-idle heartbeats (or launches the next queued job).
+- **Local network outage resilience:** While your Mac is offline (local DNS/network errors or unreachable Colab API), the watchdog pauses in `status=network_offline` (preserving `vm_state` and leaving the remote VM intact) instead of counting offline probes toward VM death or triggering reprovision. Before any retry `colab new`, `acquireVM()` also re-checks `SessionExists` + remote `tmux job` and reattaches automatically if the existing VM is still alive.
 
 ### `colab-runner replace -s <session> --cmd <cmd> [flags]`
 Hot-swap the running job on an already-acquired VM without releasing the GPU or losing `/tmp` caches:

@@ -18,6 +18,8 @@ import (
 
 const maxJobHistory = 50
 
+var errLocalNetworkOffline = errors.New("local network or Colab API unreachable")
+
 // Watchdog supervises a single Colab session: provisioning, Drive restore,
 // kernel heartbeat keep-alive, crash recovery, warm-idle holding, sequential
 // job queueing, mid-flight job replacement, and notifications.
@@ -32,19 +34,24 @@ type Watchdog struct {
 	ReplaceExistingOnAttach bool          // if attaching to an already-running VM without a watchdog, stop its tmux job first
 	ReplaceNoSyncOnAttach   bool          // skip Drive sync when stopping existing job on attach
 	ReplaceForceOnAttach    bool          // force-kill existing job on attach without waiting for SIGTERM
+	AttachOnly              bool          // attach to an already-running Colab VM without seeding, provisioning, or restarting tmux job
+	AttachIfRunning         bool          // if starting without a local watchdog while remote tmux job is already running, attach seamlessly
 	StopPollInterval        time.Duration // poll interval while a detached remote stop/sync op is running (default 3s)
 
-	localArchivePath    string // set when seeding without Drive sync
-	hasNewCode          bool   // true when a fresh code archive was prepared for the current launch
-	rcloneUploaded      bool   // true once rclone.conf has been uploaded to the current VM
-	lowDiskNotified     bool   // throttles low-disk warning to once per job
-	gpuName             string
-	vramGB              float64
-	jobSeq              int
-	idleSince           time.Time
-	idleExpiresAt       time.Time
-	lastTransitionLog   time.Time
-	lastTransitionPhase string
+	localArchivePath       string // set when seeding without Drive sync
+	hasNewCode             bool   // true when a fresh code archive was prepared for the current launch
+	rcloneUploaded         bool   // true once rclone.conf has been uploaded to the current VM
+	reattachedToRunningJob bool   // true when ProvisionAndLaunch/acquireVM reattached to an already-running tmux job
+	networkOffline         bool   // true while paused waiting for local DNS/network connectivity
+	lastOfflineLog         time.Time
+	lowDiskNotified        bool // throttles low-disk warning to once per job
+	gpuName                string
+	vramGB                 float64
+	jobSeq                 int
+	idleSince              time.Time
+	idleExpiresAt          time.Time
+	lastTransitionLog      time.Time
+	lastTransitionPhase    string
 }
 
 // StopOptions configures remote job stop and Drive sync behavior for full VM shutdown (`stop`).
@@ -487,9 +494,74 @@ func (w *Watchdog) verifyLiveVMRequirements(ctx context.Context, requestedGPU st
 	return CheckGPURequirements(w.gpuName, w.vramGB, requestedGPU, minVRAMGB)
 }
 
+func (w *Watchdog) markNetworkOffline(st *config.SessionState, detail string) {
+	now := w.now()
+	if !w.networkOffline {
+		w.networkOffline = true
+		w.lastOfflineLog = now
+		st.Status = "network_offline"
+		st.LastError = truncate(detail, 300)
+		_ = w.Store.SaveState(st)
+		w.logf("local network/DNS offline (%s); pausing health checks in network_offline state (VM left intact)", truncate(detail, 160))
+		return
+	}
+	if now.Sub(w.lastOfflineLog) >= 5*time.Minute {
+		w.lastOfflineLog = now
+		st.LastError = truncate(detail, 300)
+		_ = w.Store.SaveState(st)
+		w.logf("still in network_offline state (%s); waiting for local connectivity (VM left intact)", truncate(detail, 140))
+	}
+}
+
+func (w *Watchdog) clearNetworkOffline(st *config.SessionState, contextMsg string) {
+	if !w.networkOffline {
+		return
+	}
+	w.networkOffline = false
+	if st.VMState != "" {
+		st.Status = st.VMState
+	} else {
+		st.Status = "running"
+	}
+	st.LastError = ""
+	w.logf("network connectivity restored; %s", contextMsg)
+}
+
+// tryReattachExistingVM probes an active Colab session to see whether the existing VM
+// is still healthy (and either actively running tmux 'job' or reusable as a warm VM)
+// so we NEVER destroy or double-allocate a live GPU after a network outage or stall.
+func (w *Watchdog) tryReattachExistingVM(ctx context.Context) (reattached bool, warmReusable bool, err error) {
+	pRes := w.Client.ExecPython(ctx, w.Cfg.Session, colab.BuildProbePython(w.Cfg.Workdir, 15), 30)
+	probe, parseErr := colab.ParseProbeOutput(pRes.Stdout)
+	if !pRes.OK() || parseErr != nil {
+		if colab.IsLocalNetworkError(pRes, parseErr) {
+			return false, false, errLocalNetworkOffline
+		}
+		return false, false, nil
+	}
+	if err := w.verifyLiveVMRequirements(ctx, w.Cfg.GPU, w.Cfg.MinVRAMGB); err != nil {
+		return false, false, err
+	}
+	if w.gpuName == "" && w.vramGB == 0 {
+		if info, _ := w.probeGPU(ctx); info != nil && info.HasGPU {
+			w.gpuName = info.Name
+			w.vramGB = info.VRAMMiB / 1024.0
+		}
+	}
+	w.rcloneUploaded = !w.Cfg.NoDriveSync
+	if probe.JobAlive {
+		w.reattachedToRunningJob = true
+		return true, false, nil
+	}
+	return false, true, nil
+}
+
 // acquireVM loops until a Colab VM is allocated and passes GPU/VRAM verification
 // (supporting comma-separated GPU fallback order and backoff up to 2 minutes).
-func (w *Watchdog) acquireVM(ctx context.Context) (string, error) {
+// On retry rounds it always re-checks whether the existing session & tmux job are
+// still alive before calling `colab new` so recovering from a local network outage
+// never allocates a second GPU or clobbers a live run.
+func (w *Watchdog) acquireVM(ctx context.Context) (gpu string, reattached bool, reusedExisting bool, err error) {
 	candidates := parseGPUCandidates(w.Cfg.GPU)
 	maxAttempts := w.Cfg.AcquireRetries // 0 means wait indefinitely until ctx cancelled
 	baseWait := w.Cfg.AcquireInterval
@@ -501,15 +573,52 @@ func (w *Watchdog) acquireVM(ctx context.Context) (string, error) {
 	var lastErr string
 
 	for attempt := 1; maxAttempts == 0 || attempt <= maxAttempts; attempt++ {
-		for _, gpu := range candidates {
+		// On retry rounds, ALWAYS re-check whether our existing VM is still alive on Colab
+		// before calling `colab new` (protects against network-outage reconnects or late assignments).
+		if attempt > 1 {
+			exists, uncertain := w.Client.SessionExists(ctx, w.Cfg.Session)
+			if uncertain {
+				w.logf("local network/Colab API unreachable while waiting to acquire VM; waiting 30s before re-checking existing session...")
+				if !w.sleep(ctx, 30*time.Second) {
+					return "", false, false, ctx.Err()
+				}
+				attempt-- // don't consume finite acquire attempts while locally offline
+				continue
+			}
+			if exists {
+				reatt, warmOK, checkErr := w.tryReattachExistingVM(ctx)
+				if errors.Is(checkErr, errLocalNetworkOffline) {
+					w.logf("local network/DNS offline while probing existing VM; waiting 30s...")
+					if !w.sleep(ctx, 30*time.Second) {
+						return "", false, false, ctx.Err()
+					}
+					attempt--
+					continue
+				}
+				if reatt {
+					w.logf("existing VM session %s is STILL ALIVE with running tmux job — reattaching instead of allocating a new VM!", w.Cfg.Session)
+					return "", true, false, nil
+				}
+				if warmOK {
+					w.logf("existing VM session %s is active and healthy — reusing warm VM instead of calling colab new!", w.Cfg.Session)
+					return "", false, true, nil
+				}
+				if checkErr != nil && !w.Cfg.Reprovision {
+					return "", false, false, fmt.Errorf("%w; refusing to clobber existing live VM without --reprovision", checkErr)
+				}
+			}
+		}
+
+		sawLocalOffline := false
+		for _, gpuCand := range candidates {
 			w.logf("acquiring VM (attempt %d%s, gpu=%q min_vram=%.1fGiB tpu=%q high_mem=%v)...",
-				attempt, formatMaxAttempts(maxAttempts), gpu, w.Cfg.MinVRAMGB, w.Cfg.TPU, w.Cfg.HighMem)
-			res := w.Client.NewSession(ctx, w.Cfg.Session, gpu, w.Cfg.TPU, w.Cfg.HighMem)
+				attempt, formatMaxAttempts(maxAttempts), gpuCand, w.Cfg.MinVRAMGB, w.Cfg.TPU, w.Cfg.HighMem)
+			res := w.Client.NewSession(ctx, w.Cfg.Session, gpuCand, w.Cfg.TPU, w.Cfg.HighMem)
 			if res.OK() {
-				detail, ok := w.verifyAcquiredGPU(ctx, gpu)
+				detail, ok := w.verifyAcquiredGPU(ctx, gpuCand)
 				if ok {
-					w.logf("VM acquired (gpu=%q)", gpu)
-					return gpu, nil
+					w.logf("VM acquired (gpu=%q)", gpuCand)
+					return gpuCand, false, false, nil
 				}
 				lastErr = detail
 				w.logf("rejecting mismatched VM (%s); releasing and retrying...", detail)
@@ -517,15 +626,32 @@ func (w *Watchdog) acquireVM(ctx context.Context) (string, error) {
 				continue
 			}
 			combined := strings.TrimSpace(res.Stdout + " " + res.Stderr)
-			lastErr = fmt.Sprintf("colab new (gpu=%q) failed (exit %d): %s", gpu, res.ExitCode, truncate(combined, 240))
+			if colab.IsLocalNetworkError(res, nil) {
+				sawLocalOffline = true
+				lastErr = fmt.Sprintf("local network/DNS offline during colab new (gpu=%q): %s", gpuCand, truncate(lastLine(combined), 160))
+				w.logf("%s — pausing before re-checking existing VM...", lastErr)
+				break
+			}
+			lastErr = fmt.Sprintf("colab new (gpu=%q) failed (exit %d): %s", gpuCand, res.ExitCode, truncate(combined, 240))
 			w.logf("acquisition failed: %s", lastErr)
-			if res.ExitCode == -1 {
+			if res.ExitCode == -1 && ctx.Err() == nil {
 				// Clean up any late-arriving assignment if colab new timed out locally.
 				_ = w.Client.StopSession(ctx, w.Cfg.Session)
 			}
 			if isPermanentProvisionError(combined) {
-				return "", fmt.Errorf("permanent provisioning error: %s", lastErr)
+				return "", false, false, fmt.Errorf("permanent provisioning error: %s", lastErr)
 			}
+		}
+
+		if sawLocalOffline {
+			if !w.sleep(ctx, 30*time.Second) {
+				return "", false, false, ctx.Err()
+			}
+			// Ensure next iteration triggers the `attempt > 1` SessionExists re-check even if attempt was 1!
+			if maxAttempts > 0 && attempt == 1 {
+				maxAttempts++
+			}
+			continue
 		}
 
 		if maxAttempts > 0 && attempt >= maxAttempts {
@@ -544,11 +670,11 @@ func (w *Watchdog) acquireVM(ctx context.Context) (string, error) {
 		waitSec := minInt(baseWait*attempt, 120)
 		w.logf("no capacity available yet; waiting %ds before retry...", waitSec)
 		if !w.sleep(ctx, time.Duration(waitSec)*time.Second) {
-			return "", ctx.Err()
+			return "", false, false, ctx.Err()
 		}
 	}
 
-	return "", fmt.Errorf("exhausted %d VM acquisition attempts; last error: %s", maxAttempts, lastErr)
+	return "", false, false, fmt.Errorf("exhausted %d VM acquisition attempts; last error: %s", maxAttempts, lastErr)
 }
 
 func formatMaxAttempts(max int) string {
@@ -591,21 +717,46 @@ func (w *Watchdog) execBootstrapWithRetry(ctx context.Context, code string) (col
 // uploads rclone.conf, restores the workdir (or preserves it on warm reuse),
 // runs smart --setup, and starts tmux sessions `sync` and `job`.
 func (w *Watchdog) ProvisionAndLaunch(ctx context.Context, forceNew bool) error {
-	exists, _ := w.Client.SessionExists(ctx, w.Cfg.Session)
+	w.reattachedToRunningJob = false
+	exists, uncertain := w.Client.SessionExists(ctx, w.Cfg.Session)
+	if uncertain {
+		return errLocalNetworkOffline
+	}
 	if forceNew && exists {
-		w.logf("cleaning up stale session %s before reprovision", w.Cfg.Session)
-		_ = w.Client.StopSession(ctx, w.Cfg.Session)
-		exists = false
-		w.gpuName = ""
-		w.vramGB = 0
-		w.rcloneUploaded = false
+		// Before destroying an active GPU VM, verify it hasn't recovered with a healthy live job!
+		reatt, warmOK, checkErr := w.tryReattachExistingVM(ctx)
+		if errors.Is(checkErr, errLocalNetworkOffline) {
+			return errLocalNetworkOffline
+		}
+		if reatt {
+			w.logf("existing VM session %s recovered with live tmux job — reattaching instead of destroying VM!", w.Cfg.Session)
+			return nil
+		}
+		if warmOK {
+			w.logf("existing VM session %s is healthy — reusing warm VM instead of destroying it", w.Cfg.Session)
+			forceNew = false
+		} else {
+			w.logf("cleaning up stale session %s before reprovision", w.Cfg.Session)
+			_ = w.Client.StopSession(ctx, w.Cfg.Session)
+			exists = false
+			w.gpuName = ""
+			w.vramGB = 0
+			w.rcloneUploaded = false
+		}
 	}
 
 	warmReuse := false
 	if !exists {
 		w.rcloneUploaded = false
-		if _, err := w.acquireVM(ctx); err != nil {
+		_, reatt, reusedExisting, err := w.acquireVM(ctx)
+		if err != nil {
 			return err
+		}
+		if reatt {
+			return nil
+		}
+		if reusedExisting {
+			warmReuse = true
 		}
 	} else {
 		w.logf("reusing active VM session %s", w.Cfg.Session)
@@ -626,8 +777,15 @@ func (w *Watchdog) ProvisionAndLaunch(ctx context.Context, forceNew bool) error 
 			w.gpuName = ""
 			w.vramGB = 0
 			w.rcloneUploaded = false
-			if _, acqErr := w.acquireVM(ctx); acqErr != nil {
+			_, reatt, reusedExisting, acqErr := w.acquireVM(ctx)
+			if acqErr != nil {
 				return acqErr
+			}
+			if reatt {
+				return nil
+			}
+			if reusedExisting {
+				warmReuse = true
 			}
 		} else {
 			warmReuse = true
@@ -1024,6 +1182,10 @@ func (w *Watchdog) stepPendingTransition(ctx context.Context, st *config.Session
 			w.logf("transient error starting detached %s stop op (will retry): %s", tr.Action, truncate(errDetail, 180))
 			return false, 0, nil
 		}
+		if colab.IsLocalNetworkError(res, parseErr) {
+			w.markNetworkOffline(st, errDetail)
+			return false, 0, nil
+		}
 		*consecutiveFailures++
 		w.logf("transition (%s) stop/sync poll failed (%d/%d): %s", tr.Action, *consecutiveFailures, w.Cfg.FailureThreshold, truncate(errDetail, 180))
 		if *consecutiveFailures < w.Cfg.FailureThreshold {
@@ -1036,8 +1198,9 @@ func (w *Watchdog) stepPendingTransition(ctx context.Context, st *config.Session
 			w.logf("VM still listed on Colab backend during %s transition; retrying poll (%d/%d)", tr.Action, *consecutiveFailures, aliveLimit)
 			return false, 0, nil
 		}
-		if uncertain && *consecutiveFailures < w.Cfg.FailureThreshold*2 {
-			w.logf("cannot reach Colab API during %s transition; waiting (%d/%d)", tr.Action, *consecutiveFailures, w.Cfg.FailureThreshold*2)
+		if uncertain {
+			*consecutiveFailures = 0
+			w.markNetworkOffline(st, "cannot reach Colab API during "+string(tr.Action)+" transition: "+errDetail)
 			return false, 0, nil
 		}
 
@@ -1048,6 +1211,7 @@ func (w *Watchdog) stepPendingTransition(ctx context.Context, st *config.Session
 	if consecutiveFailures != nil {
 		*consecutiveFailures = 0
 	}
+	w.clearNetworkOffline(st, fmt.Sprintf("resumed %s transition polling (phase=%s)", tr.Action, stopRes.Phase))
 	tr.StopStarted = true
 	tr.Phase = stopRes.Phase
 	if stopRes.Phase == "syncing" && stopRes.LogTail != "" {
@@ -1566,6 +1730,188 @@ func (w *Watchdog) processControlCommands(ctx context.Context, st *config.Sessio
 	return false
 }
 
+// attachToLiveVM attaches the watchdog to an already-running Colab VM without
+// seeding code, provisioning a new VM, or interrupting an active tmux 'job'.
+// Returns (attached, skipInitialWait, err). When AttachOnly is false (i.e. AttachIfRunning),
+// returns (false, false, nil) if no live tmux job is running so startup proceeds normally.
+func (w *Watchdog) attachToLiveVM(ctx context.Context, prevState *config.SessionState, st *config.SessionState) (attached bool, skipInitialWait bool, err error) {
+	exists, uncertain := w.Client.SessionExists(ctx, w.Cfg.Session)
+	if uncertain {
+		if w.AttachOnly {
+			return false, false, fmt.Errorf("cannot reach Colab API to inspect session %q (check network connectivity)", w.Cfg.Session)
+		}
+		return false, false, nil
+	}
+	if !exists {
+		if w.AttachOnly {
+			return false, false, fmt.Errorf("no active Colab VM found for session %q (start one with 'colab-runner start -s %s ...')", w.Cfg.Session, w.Cfg.Session)
+		}
+		return false, false, nil
+	}
+
+	var probe *colab.ProbeResult
+	var lastProbeErr error
+	for try := 1; try <= 3; try++ {
+		pRes := w.Client.ExecPython(ctx, w.Cfg.Session, colab.BuildProbePython(w.Cfg.Workdir, 100), 30)
+		p, pErr := colab.ParseProbeOutput(pRes.Stdout)
+		if pRes.OK() && pErr == nil {
+			probe = p
+			lastProbeErr = nil
+			break
+		}
+		lastProbeErr = fmt.Errorf("probe remote VM (try %d/3): %s %s", try, strings.TrimSpace(pRes.Stderr), errString(pErr))
+		if try < 3 && colab.IsTransientExecError(pRes, pErr) {
+			if !w.sleep(ctx, 2*time.Second) {
+				return false, false, ctx.Err()
+			}
+			continue
+		}
+		break
+	}
+	if probe == nil {
+		if w.AttachOnly {
+			return false, false, fmt.Errorf("failed to probe live Colab VM %q: %w", w.Cfg.Session, lastProbeErr)
+		}
+		return false, false, nil
+	}
+
+	// In --attach-if-running mode, only short-circuit startup when a remote tmux job is actually running.
+	if !w.AttachOnly && !probe.JobAlive {
+		return false, false, nil
+	}
+
+	// Inspect GPU & validate any explicit GPU/VRAM requirements (never tears down live VM!).
+	if err := w.verifyLiveVMRequirements(ctx, w.Cfg.GPU, w.Cfg.MinVRAMGB); err != nil {
+		return false, false, fmt.Errorf("%w; refusing to tear down live VM during attach", err)
+	}
+	if w.gpuName == "" && w.vramGB == 0 {
+		if info, _ := w.probeGPU(ctx); info != nil && info.HasGPU {
+			w.gpuName = info.Name
+			w.vramGB = info.VRAMMiB / 1024.0
+		} else if prevState != nil && prevState.GPUName != "" {
+			w.gpuName = prevState.GPUName
+			w.vramGB = prevState.VRAMGB
+		}
+	}
+
+	// Preserve existing job sequence, run ID, and history from the previous watchdog state.
+	if prevState != nil && prevState.JobSeq > 0 {
+		w.jobSeq = prevState.JobSeq
+	} else if w.jobSeq <= 0 {
+		w.jobSeq = 1
+	}
+	if prevState != nil && prevState.CurrentJob != nil && prevState.CurrentJob.RunID != "" {
+		w.Cfg.RunID = prevState.CurrentJob.RunID
+		if w.Cfg.Cmd == "" {
+			w.Cfg.Cmd = prevState.CurrentJob.Cmd
+		}
+		if w.Cfg.JobName == "" {
+			w.Cfg.JobName = prevState.CurrentJob.Name
+		}
+	} else if prevState != nil && prevState.RunID != "" {
+		w.Cfg.RunID = prevState.RunID
+	}
+	_ = w.Store.SaveConfig(w.Cfg)
+
+	now := w.now()
+	w.rcloneUploaded = !w.Cfg.NoDriveSync
+	st.JobSeq = w.jobSeq
+	st.RunID = w.Cfg.RunID
+	st.GPUName = w.gpuName
+	st.VRAMGB = w.vramGB
+	st.LastHeartbeatAt = now.Format(time.RFC3339)
+	st.LastError = ""
+	st.PendingTransition = nil
+	if prevState != nil {
+		st.Restarts = prevState.Restarts
+		st.LastJob = prevState.LastJob
+		st.JobHistory = prevState.JobHistory
+	}
+	if probe.LastSync != "" {
+		st.LastSyncAt = probe.LastSync
+	}
+	if probe.DiskTotalGB > 0 {
+		st.DiskTotalGB = probe.DiskTotalGB
+		st.DiskUsedGB = probe.DiskUsedGB
+		st.DiskFreeGB = probe.DiskFreeGB
+	}
+	_ = w.Store.SaveCachedProbe(&config.CachedProbe{
+		CapturedAt:  now.UTC().Format(time.RFC3339),
+		JobAlive:    probe.JobAlive,
+		SyncAlive:   probe.SyncAlive,
+		Restored:    probe.Restored,
+		LastSync:    st.LastSyncAt,
+		LogFile:     probe.LogFile,
+		DiskTotalGB: probe.DiskTotalGB,
+		DiskUsedGB:  probe.DiskUsedGB,
+		DiskFreeGB:  probe.DiskFreeGB,
+	}, probe.LogTail)
+	w.refreshCURate(ctx, st)
+	w.refreshQueueMeta(st)
+
+	restoreCurrentJob := func() {
+		if prevState != nil && prevState.CurrentJob != nil {
+			rec := *prevState.CurrentJob
+			rec.Status = "running"
+			if probe.LogFile != "" {
+				rec.LogFile = probe.LogFile
+			}
+			st.CurrentJob = &rec
+			return
+		}
+		logFile := probe.LogFile
+		if logFile == "" {
+			logFile = config.FormatJobLogName(w.jobSeq)
+		}
+		st.CurrentJob = &config.JobRecord{
+			ID:        fmt.Sprintf("job-%03d", w.jobSeq),
+			Seq:       w.jobSeq,
+			Name:      w.Cfg.JobName,
+			RunID:     w.Cfg.RunID,
+			Cmd:       w.Cfg.Cmd,
+			LogFile:   logFile,
+			Status:    "running",
+			StartedAt: now.UTC().Format(time.RFC3339),
+		}
+	}
+
+	if probe.JobAlive {
+		restoreCurrentJob()
+		st.Status = "running"
+		st.VMState = "running"
+		_ = w.Store.SaveState(st)
+		w.logf("attached to live VM %s (gpu=%s, job=%s, run_id=%s, log=%s, queue=%d)",
+			w.Cfg.Session, dashEmpty(st.GPUName), st.CurrentJob.ID, st.RunID, dashEmpty(st.CurrentJob.LogFile), st.QueueLen)
+		w.notify("Attached to Live VM", fmt.Sprintf("Session %q attached to running job %s on %s (queue=%d).", w.Cfg.Session, st.CurrentJob.ID, dashEmpty(st.GPUName), st.QueueLen), notify.LevelInfo)
+		return true, false, nil
+	}
+
+	// Job finished while watchdog was detached: restore CurrentJob and let the main loop
+	// immediately process status.json + advance queue.json!
+	if probe.StatusRun != "" && probe.StatusRun == w.Cfg.RunID && probe.ExitCode != nil {
+		restoreCurrentJob()
+		st.Status = "running"
+		st.VMState = "running"
+		_ = w.Store.SaveState(st)
+		w.logf("attached to live VM %s where job %s already exited (code=%d) — processing completion and queue immediately",
+			w.Cfg.Session, st.CurrentJob.ID, *probe.ExitCode)
+		return true, true, nil
+	}
+
+	// AttachOnly on a warm idle VM (no active tmux job).
+	st.CurrentJob = nil
+	if q, qErr := w.Store.LoadQueue(); qErr == nil && q != nil && !q.Paused && len(q.Jobs) > 0 {
+		st.Status = "idle"
+		st.VMState = "idle"
+		_ = w.Store.SaveState(st)
+		w.logf("attached to warm idle VM %s with %d pending queued job(s) — starting next queued job", w.Cfg.Session, len(q.Jobs))
+		return true, false, nil
+	}
+	w.enterIdle(ctx, st, "attached to warm idle VM", 0)
+	w.notify("Attached to Idle VM", fmt.Sprintf("Session %q attached to warm idle %s (expires %s).", w.Cfg.Session, dashEmpty(st.GPUName), w.idleExpiresAt.Format("15:04:05")), notify.LevelInfo)
+	return true, false, nil
+}
+
 // Run supervises the session lifecycle: initial job, queued follow-up jobs,
 // warm-idle heartbeat hold with safety TTL, mid-flight replace/cancel, and crash recovery.
 // Returns the last job's exit code (0 on success) or a non-nil error.
@@ -1577,7 +1923,9 @@ func (w *Watchdog) Run(ctx context.Context) (int, error) {
 
 	// Preserve monotonic job sequence & history across separate sessions in the same state dir.
 	prevState, _ := w.Store.LoadState()
-	if prevState != nil && prevState.JobSeq > 0 {
+	if w.AttachOnly && prevState != nil && prevState.JobSeq > 0 {
+		w.jobSeq = prevState.JobSeq
+	} else if prevState != nil && prevState.JobSeq > 0 {
 		w.jobSeq = prevState.JobSeq + 1
 	} else {
 		w.jobSeq = 1
@@ -1611,44 +1959,68 @@ func (w *Watchdog) Run(ctx context.Context) (int, error) {
 	w.refreshQueueMeta(st)
 	_ = w.Store.SaveState(st)
 
-	if err := w.SeedCodeArchive(ctx); err != nil {
-		if errors.Is(err, context.Canceled) || ctx.Err() != nil {
-			st.Status = "cancelled"
-			st.VMState = "stopped"
+	attached := false
+	skipInitialWait := false
+	if w.AttachOnly || w.AttachIfRunning {
+		var attachErr error
+		attached, skipInitialWait, attachErr = w.attachToLiveVM(ctx, prevState, st)
+		if attachErr != nil {
+			if errors.Is(attachErr, context.Canceled) || ctx.Err() != nil {
+				st.Status = "detached"
+				_ = w.Store.SaveState(st)
+				return 0, ctx.Err()
+			}
+			// Preserve prior VMState on failed attach (never mark a live VM as stopped!).
+			if prevState != nil && prevState.VMState != "" {
+				st.VMState = prevState.VMState
+			}
+			st.Status = "failed"
+			st.LastError = attachErr.Error()
 			_ = w.Store.SaveState(st)
-			return 0, ctx.Err()
+			return 1, attachErr
 		}
-		st.Status = "failed"
-		st.VMState = "stopped"
-		st.LastError = err.Error()
-		_ = w.Store.SaveState(st)
-		w.notify("Seed Failed", err.Error(), notify.LevelError)
-		return 1, err
 	}
 
-	if err := w.ProvisionAndLaunch(ctx, false); err != nil {
-		if errors.Is(err, context.Canceled) || ctx.Err() != nil {
-			st.Status = "cancelled"
+	if !attached {
+		if err := w.SeedCodeArchive(ctx); err != nil {
+			if errors.Is(err, context.Canceled) || ctx.Err() != nil {
+				st.Status = "cancelled"
+				st.VMState = "stopped"
+				_ = w.Store.SaveState(st)
+				return 0, ctx.Err()
+			}
+			st.Status = "failed"
 			st.VMState = "stopped"
+			st.LastError = err.Error()
 			_ = w.Store.SaveState(st)
-			return 0, ctx.Err()
+			w.notify("Seed Failed", err.Error(), notify.LevelError)
+			return 1, err
 		}
-		st.Status = "failed"
-		st.VMState = "stopped"
-		st.LastError = err.Error()
-		_ = w.Store.SaveState(st)
-		w.notify("Startup Failed", err.Error(), notify.LevelError)
-		return 1, err
-	}
 
-	st.GPUName = w.gpuName
-	st.VRAMGB = w.vramGB
-	w.startNewJobRecord(st, fmt.Sprintf("job-%03d", w.jobSeq), w.Cfg.JobName)
-	st.LastHeartbeatAt = w.now().Format(time.RFC3339)
-	w.refreshCURate(ctx, st)
-	w.refreshQueueMeta(st)
-	_ = w.Store.SaveState(st)
-	w.notify("Started", fmt.Sprintf("Session %q running (run_id=%s, sync=%s)", w.Cfg.Session, w.Cfg.RunID, remoteLabel(w.Cfg)), notify.LevelInfo)
+		if err := w.ProvisionAndLaunch(ctx, false); err != nil {
+			if errors.Is(err, context.Canceled) || ctx.Err() != nil {
+				st.Status = "cancelled"
+				st.VMState = "stopped"
+				_ = w.Store.SaveState(st)
+				return 0, ctx.Err()
+			}
+			st.Status = "failed"
+			st.VMState = "stopped"
+			st.LastError = err.Error()
+			_ = w.Store.SaveState(st)
+			w.notify("Startup Failed", err.Error(), notify.LevelError)
+			return 1, err
+		}
+
+		st.GPUName = w.gpuName
+		st.VRAMGB = w.vramGB
+		w.startNewJobRecord(st, fmt.Sprintf("job-%03d", w.jobSeq), w.Cfg.JobName)
+		st.LastHeartbeatAt = w.now().Format(time.RFC3339)
+		w.refreshCURate(ctx, st)
+		w.refreshQueueMeta(st)
+		_ = w.Store.SaveState(st)
+		w.notify("Started", fmt.Sprintf("Session %q running (run_id=%s, sync=%s)", w.Cfg.Session, w.Cfg.RunID, remoteLabel(w.Cfg)), notify.LevelInfo)
+	}
 
 	// Tick at min(poll_interval, heartbeat_interval) so every probe also refreshes Colab's Jupyter kernel liveness.
 	tickSec := w.Cfg.PollInterval
@@ -1678,6 +2050,9 @@ func (w *Watchdog) Run(ctx context.Context) (int, error) {
 			pollDur := w.StopPollInterval
 			if pollDur <= 0 {
 				pollDur = 3 * time.Second
+			}
+			if w.networkOffline && pollDur < 15*time.Second {
+				pollDur = 15 * time.Second
 			}
 			woken, ok := w.waitForTick(ctx, pollDur, wakeCh, false)
 			if !ok {
@@ -1709,8 +2084,8 @@ func (w *Watchdog) Run(ctx context.Context) (int, error) {
 			continue
 		}
 
-		// If idle and an unpaused queued job exists, launch it immediately.
-		if st.VMState == "idle" {
+		// If idle and an unpaused queued job exists (and we have connectivity), launch it immediately.
+		if st.VMState == "idle" && !w.networkOffline {
 			launched, err := w.tryPopAndLaunchQueued(ctx, st)
 			if err != nil {
 				w.logf("failed to launch queued job: %v", err)
@@ -1725,53 +2100,60 @@ func (w *Watchdog) Run(ctx context.Context) (int, error) {
 			}
 		}
 
-		// If idle and TTL expired, stop VM cleanly to 0.00/hr!
-		if st.VMState == "idle" && !w.idleExpiresAt.IsZero() && !w.now().Before(w.idleExpiresAt) {
+		// If idle and TTL expired (and we have connectivity to actually call `colab stop`), stop VM cleanly to 0.00/hr!
+		if st.VMState == "idle" && !w.networkOffline && !w.idleExpiresAt.IsZero() && !w.now().Before(w.idleExpiresAt) {
 			return w.stopFromIdle(ctx, st, lastExitCode, "idle timeout expired")
 		}
 
-		waitDur := time.Duration(tickSec) * time.Second
-		if w.SleepFn == nil {
-			elapsed := w.now().Sub(lastProbeTime)
-			if elapsed > 0 && elapsed < waitDur {
-				waitDur -= elapsed
+		if skipInitialWait {
+			skipInitialWait = false
+		} else {
+			waitDur := time.Duration(tickSec) * time.Second
+			if w.networkOffline && waitDur < 30*time.Second {
+				waitDur = 30 * time.Second
 			}
-		}
-		if st.VMState == "idle" && !w.idleExpiresAt.IsZero() {
-			rem := w.idleExpiresAt.Sub(w.now())
-			if rem < waitDur && rem > 0 {
-				waitDur = rem
+			if w.SleepFn == nil {
+				elapsed := w.now().Sub(lastProbeTime)
+				if elapsed > 0 && elapsed < waitDur {
+					waitDur -= elapsed
+				}
 			}
-		}
+			if st.VMState == "idle" && !w.networkOffline && !w.idleExpiresAt.IsZero() {
+				rem := w.idleExpiresAt.Sub(w.now())
+				if rem < waitDur && rem > 0 {
+					waitDur = rem
+				}
+			}
 
-		woken, ok := w.waitForTick(ctx, waitDur, wakeCh, st.VMState == "idle")
-		if !ok {
-			w.logf("watchdog interrupted locally (VM left intact unless stopped via `colab-runner stop`)")
-			st.Status = "detached"
-			_ = w.Store.SaveState(st)
-			return 0, ctx.Err()
-		}
+			woken, ok := w.waitForTick(ctx, waitDur, wakeCh, st.VMState == "idle")
+			if !ok {
+				w.logf("watchdog interrupted locally (VM left intact unless stopped via `colab-runner stop`)")
+				st.Status = "detached"
+				_ = w.Store.SaveState(st)
+				return 0, ctx.Err()
+			}
 
-		// Process any control commands that woke us up.
-		if w.processControlCommands(ctx, st) {
-			return w.stopFromIdle(ctx, st, lastExitCode, "idle hold released")
-		}
+			// Process any control commands that woke us up.
+			if w.processControlCommands(ctx, st) {
+				return w.stopFromIdle(ctx, st, lastExitCode, "idle hold released")
+			}
 
-		// If a control command just started a non-blocking replace/cancel transition,
-		// loop directly into the transition poller instead of running a normal job probe.
-		if st.PendingTransition != nil {
-			continue
-		}
+			// If a control command just started a non-blocking replace/cancel transition,
+			// loop directly into the transition poller instead of running a normal job probe.
+			if st.PendingTransition != nil {
+				continue
+			}
 
-		// If woken early (e.g., by `hold` or `queue add`), don't spam probes unless a tick elapsed
-		// or we transitioned from idle to running and want to resume normal cadence.
-		if woken && w.SleepFn == nil && w.now().Sub(lastProbeTime) < time.Duration(tickSec)*time.Second {
-			continue
-		}
+			// If woken early (e.g., by `hold` or `queue add`), don't spam probes unless a tick elapsed
+			// or we transitioned from idle to running and want to resume normal cadence.
+			if woken && w.SleepFn == nil && w.now().Sub(lastProbeTime) < time.Duration(tickSec)*time.Second {
+				continue
+			}
 
-		// Re-check idle expiry right before polling.
-		if st.VMState == "idle" && !w.idleExpiresAt.IsZero() && !w.now().Before(w.idleExpiresAt) {
-			return w.stopFromIdle(ctx, st, lastExitCode, "idle timeout expired")
+			// Re-check idle expiry right before polling.
+			if st.VMState == "idle" && !w.networkOffline && !w.idleExpiresAt.IsZero() && !w.now().Before(w.idleExpiresAt) {
+				return w.stopFromIdle(ctx, st, lastExitCode, "idle timeout expired")
+			}
 		}
 
 		// Probe remote VM (keeps Colab Jupyter kernel alive in BOTH `running` AND `idle` states!).
@@ -1781,11 +2163,18 @@ func (w *Watchdog) Run(ctx context.Context) (int, error) {
 		probe, parseErr := colab.ParseProbeOutput(res.Stdout)
 
 		if !res.OK() || parseErr != nil {
-			consecutiveFailures++
 			errDetail := lastLine(res.Stderr)
 			if errDetail == "(no output yet)" && parseErr != nil {
 				errDetail = parseErr.Error()
 			}
+
+			// Local DNS / network outage: NEVER count toward VM death or trigger reprovision!
+			if colab.IsLocalNetworkError(res, parseErr) {
+				w.markNetworkOffline(st, errDetail)
+				continue
+			}
+
+			consecutiveFailures++
 			w.logf("health/heartbeat probe failed (%d/%d): %s", consecutiveFailures, w.Cfg.FailureThreshold, truncate(errDetail, 180))
 
 			if consecutiveFailures < w.Cfg.FailureThreshold {
@@ -1799,8 +2188,10 @@ func (w *Watchdog) Run(ctx context.Context) (int, error) {
 				w.logf("VM still listed on Colab backend (likely transient network/kernel stall); retrying before reprovision (%d/%d)", consecutiveFailures, aliveLimit)
 				continue
 			}
-			if uncertain && consecutiveFailures < w.Cfg.FailureThreshold*2 {
-				w.logf("cannot reach Colab API (likely local network offline); waiting before reprovision (%d/%d)", consecutiveFailures, w.Cfg.FailureThreshold*2)
+			if uncertain {
+				// Colab API itself is unreachable (local offline / DNS outage): pause cleanly until connectivity returns!
+				consecutiveFailures = 0
+				w.markNetworkOffline(st, "cannot reach Colab API: "+errDetail)
 				continue
 			}
 
@@ -1852,6 +2243,13 @@ func (w *Watchdog) Run(ctx context.Context) (int, error) {
 			}
 
 			if err := w.ProvisionAndLaunch(ctx, true); err != nil {
+				if errors.Is(err, errLocalNetworkOffline) {
+					st.Restarts--
+					st.VMState = "running"
+					consecutiveFailures = 0
+					w.markNetworkOffline(st, "local network offline during recovery; pausing without reprovision")
+					continue
+				}
 				w.logf("recovery attempt %d failed: %v", st.Restarts, err)
 				st.LastError = err.Error()
 				_ = w.Store.SaveState(st)
@@ -1860,6 +2258,7 @@ func (w *Watchdog) Run(ctx context.Context) (int, error) {
 			}
 
 			consecutiveFailures = 0
+			w.networkOffline = false
 			st.Status = "running"
 			st.VMState = "running"
 			st.GPUName = w.gpuName
@@ -1867,6 +2266,14 @@ func (w *Watchdog) Run(ctx context.Context) (int, error) {
 			st.LastError = ""
 			st.LastHeartbeatAt = w.now().Format(time.RFC3339)
 			w.refreshCURate(ctx, st)
+			if w.reattachedToRunningJob {
+				st.Restarts--
+				w.reattachedToRunningJob = false
+				_ = w.Store.SaveState(st)
+				w.logf("reattached to live running VM without reprovisioning (gpu=%s)", dashEmpty(st.GPUName))
+				w.notify("Reattached to Live VM", fmt.Sprintf("Existing VM %q recovered with active job intact; resumed monitoring without reprovision.", w.Cfg.Session), notify.LevelInfo)
+				continue
+			}
 			_ = w.Store.SaveState(st)
 			w.logf("auto-resume succeeded on fresh VM (restart #%d)", st.Restarts)
 			w.notify("Auto-Resumed", fmt.Sprintf("Recovered on fresh VM (restart #%d/%d); workdir restored.", st.Restarts, w.Cfg.MaxRestarts), notify.LevelInfo)
@@ -1875,6 +2282,7 @@ func (w *Watchdog) Run(ctx context.Context) (int, error) {
 
 		// Probe succeeded — kernel heartbeat is fresh!
 		consecutiveFailures = 0
+		w.clearNetworkOffline(st, fmt.Sprintf("resumed monitoring live VM (vm_state=%s, job_alive=%v)", st.VMState, probe.JobAlive))
 		now := w.now()
 		st.LastHeartbeatAt = now.Format(time.RFC3339)
 		if probe.LastSync != "" {

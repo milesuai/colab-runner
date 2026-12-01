@@ -1167,3 +1167,340 @@ func TestWatchdogSavesCachedProbeAndLowDiskWarning(t *testing.T) {
 		t.Fatalf("expected exactly 1 throttled low-disk alert, got %d in %v", lowCount, *alerts)
 	}
 }
+
+func TestWatchdogLocalNetworkOutagePausesWithoutReprovision(t *testing.T) {
+	var wd *Watchdog
+	sawOfflineState := false
+
+	handlers := []func(string) colab.CmdResult{
+		// Initial probe ok
+		func(string) colab.CmdResult {
+			return probeOK(colab.ProbeResult{Heartbeat: true, JobAlive: true, SyncAlive: true, Restored: true, LogTail: "step 84/150"})
+		},
+		// Wi-Fi drops: 1st error is socket drop, followed by 10 DNS offline failures!
+		func(string) colab.CmdResult {
+			return colab.CmdResult{ExitCode: 1, Stderr: "RuntimeError: Connection was lost."}
+		},
+	}
+	for i := 0; i < 10; i++ {
+		handlers = append(handlers, func(string) colab.CmdResult {
+			st, _ := wd.Store.LoadState()
+			if st != nil && st.Status == "network_offline" && st.VMState == "running" {
+				sawOfflineState = true
+			}
+			return colab.CmdResult{ExitCode: 1, Stderr: `socket.gaierror: [Errno 8] nodename nor servname provided, or not known`}
+		})
+	}
+	// Wi-Fi reconnects: live VM responds immediately and finishes!
+	handlers = append(handlers,
+		func(string) colab.CmdResult {
+			st, _ := wd.Store.LoadState()
+			if st != nil && st.Status == "network_offline" {
+				sawOfflineState = true
+			}
+			return probeOK(colab.ProbeResult{Heartbeat: true, JobAlive: true, SyncAlive: true, Restored: true, LogTail: "step 120/150"})
+		},
+		func(string) colab.CmdResult {
+			return probeOK(colab.ProbeResult{Heartbeat: true, JobAlive: false, Restored: true, StatusRun: "run-001", ExitCode: intPtr(0), LogTail: "done"})
+		},
+	)
+
+	client := &fakeClient{
+		existsQueue:  []struct{ exists, uncertain bool }{{false, false}},
+		execHandlers: handlers,
+	}
+
+	var alerts *[]string
+	var logBuf *bytes.Buffer
+	wd, alerts, logBuf = makeTestWatchdog(t, client, nil)
+	rc, err := wd.Run(context.Background())
+	if err != nil || rc != 0 {
+		t.Fatalf("expected clean completion after local network outage, got rc=%d err=%v\nlog:\n%s", rc, err, logBuf.String())
+	}
+	if !sawOfflineState {
+		t.Fatalf("expected state.json status=network_offline while preserving vm_state=running during outage")
+	}
+	if client.newCalls != 1 {
+		t.Fatalf("must NEVER call colab new during local DNS outage; newCalls=%d", client.newCalls)
+	}
+	if strings.Contains(strings.Join(*alerts, "\n"), "Auto-Resuming") {
+		t.Fatalf("must NEVER trigger VM Disconnected Auto-Resuming alert on local offline; alerts=%v", *alerts)
+	}
+	st, _ := wd.Store.LoadState()
+	if st.Restarts != 0 || st.Status != "completed" {
+		t.Fatalf("expected restarts=0 and completed status, got %+v", st)
+	}
+	if !strings.Contains(logBuf.String(), "network connectivity restored") {
+		t.Fatalf("expected reconnect log line, got:\n%s", logBuf.String())
+	}
+}
+
+func TestWatchdogUncertainSessionExistsPausesWithoutReprovision(t *testing.T) {
+	client := &fakeClient{
+		existsQueue: []struct{ exists, uncertain bool }{
+			{false, false}, // initial boot
+			{false, true},  // API unreachable round 1
+			{false, true},  // API unreachable round 2
+			{false, true},  // API unreachable round 3
+		},
+		execHandlers: []func(string) colab.CmdResult{
+			// 6 consecutive ambiguous probe timeouts while Colab API is unreachable (uncertain=true)
+			func(string) colab.CmdResult { return colab.CmdResult{ExitCode: 1, Stderr: "read timed out"} },
+			func(string) colab.CmdResult { return colab.CmdResult{ExitCode: 1, Stderr: "read timed out"} },
+			func(string) colab.CmdResult { return colab.CmdResult{ExitCode: 1, Stderr: "read timed out"} },
+			func(string) colab.CmdResult { return colab.CmdResult{ExitCode: 1, Stderr: "read timed out"} },
+			func(string) colab.CmdResult { return colab.CmdResult{ExitCode: 1, Stderr: "read timed out"} },
+			func(string) colab.CmdResult { return colab.CmdResult{ExitCode: 1, Stderr: "read timed out"} },
+			// Connectivity returns -> existing VM finishes!
+			func(string) colab.CmdResult {
+				return probeOK(colab.ProbeResult{Heartbeat: true, JobAlive: false, Restored: true, StatusRun: "run-001", ExitCode: intPtr(0)})
+			},
+		},
+	}
+
+	wd, _, logBuf := makeTestWatchdog(t, client, nil)
+	rc, err := wd.Run(context.Background())
+	if err != nil || rc != 0 {
+		t.Fatalf("expected clean completion once Colab API became reachable, got rc=%d err=%v\nlog:\n%s", rc, err, logBuf.String())
+	}
+	if client.newCalls != 1 {
+		t.Fatalf("must NEVER reprovision while SessionExists is uncertain; newCalls=%d", client.newCalls)
+	}
+	st, _ := wd.Store.LoadState()
+	if st.Restarts != 0 {
+		t.Fatalf("expected restarts=0 when SessionExists was uncertain, got %d", st.Restarts)
+	}
+}
+
+func TestAcquireVMRechecksExistingLiveVMAndReattachesInsteadOfColabNew(t *testing.T) {
+	client := &fakeClient{
+		existsQueue: []struct{ exists, uncertain bool }{
+			{false, false}, // ProvisionAndLaunch initial check
+			{true, false},  // acquireVM attempt 2 re-check -> existing G4 VM is STILL ALIVE!
+		},
+		newResults: []colab.CmdResult{
+			// Attempt 1 fails with local DNS error (must NOT try H100 or call colab stop!)
+			{ExitCode: 1, Stderr: "socket.gaierror: [Errno 8] nodename nor servname provided, or not known"},
+		},
+		execHandlers: []func(string) colab.CmdResult{
+			// Probe inside tryReattachExistingVM: tmux job is ALIVE!
+			func(string) colab.CmdResult {
+				return probeOK(colab.ProbeResult{Heartbeat: true, JobAlive: true, SyncAlive: true, Restored: true, LogTail: "step 120/150"})
+			},
+			// GPU verification on existing G4 VM
+			func(string) colab.CmdResult {
+				return colab.CmdResult{ExitCode: 0, Stdout: `COLAB_RUNNER_GPU={"has_gpu":true,"name":"NVIDIA RTX PRO 6000 Blackwell Server Edition","vram_mib":97887}` + "\n"}
+			},
+		},
+	}
+
+	wd, _, logBuf := makeTestWatchdog(t, client, func(c *config.RunConfig) {
+		c.GPU = "G4,H100"
+		c.MinVRAMGB = 75
+		c.AcquireRetries = 3
+		c.AcquireInterval = 1
+	})
+	if err := wd.ProvisionAndLaunch(context.Background(), false); err != nil {
+		t.Fatalf("ProvisionAndLaunch should reattach cleanly, got: %v\nlog:\n%s", err, logBuf.String())
+	}
+	if !wd.reattachedToRunningJob {
+		t.Fatalf("expected reattachedToRunningJob=true")
+	}
+	if client.newCalls != 1 {
+		t.Fatalf("expected only 1 colab new attempt before reattach (must NOT try H100 or attempt 2); newCalls=%d gpus=%v", client.newCalls, client.newGPUs)
+	}
+	if client.stopCalls != 0 {
+		t.Fatalf("must NOT stop existing VM; stopCalls=%d", client.stopCalls)
+	}
+	if len(client.bootstrapScripts) != 0 {
+		t.Fatalf("must NOT run bootstrapAndStartJob when reattaching to live tmux job; bootstraps=%d", len(client.bootstrapScripts))
+	}
+}
+
+func TestWatchdogAttachOnlyPreservesRunningJobAndAdvancesQueue(t *testing.T) {
+	var wd *Watchdog
+	client := &fakeClient{
+		existsQueue: []struct{ exists, uncertain bool }{
+			{true, false}, // attachToLiveVM SessionExists
+		},
+		execHandlers: []func(string) colab.CmdResult{
+			// 1. Initial attach probe: job-018 is actively running!
+			func(string) colab.CmdResult {
+				return probeOK(colab.ProbeResult{
+					Heartbeat:   true,
+					JobAlive:    true,
+					SyncAlive:   true,
+					Restored:    true,
+					LogFile:     "job-018.log",
+					LogTail:     "step 120/150",
+					DiskTotalGB: 235.7,
+					DiskFreeGB:  167.9,
+				})
+			},
+			// 2. GPU inspection during attach -> 96GB G4
+			func(string) colab.CmdResult {
+				return colab.CmdResult{ExitCode: 0, Stdout: `COLAB_RUNNER_GPU={"has_gpu":true,"name":"NVIDIA RTX PRO 6000 Blackwell Server Edition","vram_mib":97887}` + "\n"}
+			},
+			// 3. Main loop poll 1: job-018 finishes cleanly -> dequeues q-next!
+			func(string) colab.CmdResult {
+				return probeOK(colab.ProbeResult{
+					Heartbeat: true,
+					JobAlive:  false,
+					Restored:  true,
+					StatusRun: "15dd3b0c66a2",
+					ExitCode:  intPtr(0),
+					LogFile:   "job-018.log",
+					LogTail:   "step 150/150 done",
+				})
+			},
+			// 4. Main loop poll 2: q-next finishes cleanly -> auto-stop VM!
+			func(string) colab.CmdResult {
+				return probeOK(colab.ProbeResult{
+					Heartbeat: true,
+					JobAlive:  false,
+					Restored:  true,
+					StatusRun: wd.Cfg.RunID,
+					ExitCode:  intPtr(0),
+					LogFile:   "job-019.log",
+					LogTail:   "distill done",
+				})
+			},
+		},
+	}
+
+	var logBuf *bytes.Buffer
+	wd, _, logBuf = makeTestWatchdog(t, client, func(c *config.RunConfig) {
+		c.GPU = "G4,H100"
+		c.MinVRAMGB = 75
+		c.RunID = "15dd3b0c66a2"
+		c.Cmd = "python3 -u scripts/train_grpo.py"
+	})
+	wd.AttachOnly = true
+
+	// Seed prior state.json and queue.json just like vector-draw-v2 after detaching an older watchdog.
+	if err := wd.Store.SaveState(&config.SessionState{
+		Session: "testjob",
+		RunID:   "15dd3b0c66a2",
+		Status:  "detached",
+		VMState: "recovering",
+		JobSeq:  18,
+		CurrentJob: &config.JobRecord{
+			ID:      "j-eea2a7ae",
+			Seq:     18,
+			Name:    "student-gemma4-grpo",
+			RunID:   "15dd3b0c66a2",
+			Cmd:     "python3 -u scripts/train_grpo.py",
+			LogFile: "job-018.log",
+			Status:  "running",
+		},
+	}); err != nil {
+		t.Fatalf("SaveState: %v", err)
+	}
+	if _, err := wd.Store.EnqueueJob(config.JobSpec{ID: "q-next", Name: "distill", Cmd: "python3 -u scripts/distill.py"}); err != nil {
+		t.Fatalf("EnqueueJob: %v", err)
+	}
+
+	rc, err := wd.Run(context.Background())
+	if err != nil || rc != 0 {
+		t.Fatalf("expected clean attach + queue completion, got rc=%d err=%v\nlog:\n%s", rc, err, logBuf.String())
+	}
+	if client.newCalls != 0 {
+		t.Fatalf("attach must NEVER call colab new; newCalls=%d", client.newCalls)
+	}
+	if len(client.bootstrapScripts) != 1 {
+		t.Fatalf("expected exactly 1 bootstrap (only for q-next, NOT interrupting job-018); got %d", len(client.bootstrapScripts))
+	}
+	st, _ := wd.Store.LoadState()
+	if len(st.JobHistory) != 2 || st.JobHistory[0].ID != "j-eea2a7ae" || st.JobHistory[0].Seq != 18 || st.JobHistory[0].Status != "completed" ||
+		st.JobHistory[1].ID != "q-next" || st.JobHistory[1].Seq != 19 || st.JobHistory[1].LogFile != "job-019.log" || st.JobHistory[1].Status != "completed" {
+		t.Fatalf("unexpected job history after attach+queue: %+v", st.JobHistory)
+	}
+}
+
+func TestWatchdogAttachIfRunningDoesNotInterruptLiveJob(t *testing.T) {
+	client := &fakeClient{
+		existsQueue: []struct{ exists, uncertain bool }{{true, false}},
+		execHandlers: []func(string) colab.CmdResult{
+			// Probe during attach check: remote tmux job is already running!
+			func(string) colab.CmdResult {
+				return probeOK(colab.ProbeResult{Heartbeat: true, JobAlive: true, SyncAlive: true, Restored: true, LogFile: "job-005.log"})
+			},
+			// GPU probe
+			func(string) colab.CmdResult {
+				return colab.CmdResult{ExitCode: 0, Stdout: `COLAB_RUNNER_GPU={"has_gpu":true,"name":"NVIDIA L4","vram_mib":23034}` + "\n"}
+			},
+			// Main loop poll: existing run finishes cleanly!
+			func(string) colab.CmdResult {
+				return probeOK(colab.ProbeResult{Heartbeat: true, JobAlive: false, Restored: true, StatusRun: "existing-run", ExitCode: intPtr(0)})
+			},
+		},
+	}
+
+	wd, _, logBuf := makeTestWatchdog(t, client, nil)
+	wd.AttachIfRunning = true
+	_ = wd.Store.SaveState(&config.SessionState{
+		Session: "testjob",
+		RunID:   "existing-run",
+		Status:  "detached",
+		VMState: "running",
+		JobSeq:  5,
+		CurrentJob: &config.JobRecord{
+			ID:      "job-005",
+			Seq:     5,
+			RunID:   "existing-run",
+			Cmd:     "python existing.py",
+			LogFile: "job-005.log",
+			Status:  "running",
+		},
+	})
+
+	rc, err := wd.Run(context.Background())
+	if err != nil || rc != 0 {
+		t.Fatalf("expected clean attach-if-running completion, got rc=%d err=%v\nlog:\n%s", rc, err, logBuf.String())
+	}
+	if client.newCalls != 0 || len(client.bootstrapScripts) != 0 {
+		t.Fatalf("attach-if-running must NOT provision or bootstrap over live tmux job; new=%d boot=%d", client.newCalls, len(client.bootstrapScripts))
+	}
+}
+
+func TestWatchdogIdleDoesNotStopWhileNetworkOffline(t *testing.T) {
+	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	client := &fakeClient{
+		existsQueue: []struct{ exists, uncertain bool }{{false, false}},
+		execHandlers: []func(string) colab.CmdResult{
+			// Job completes -> enters 30m idle hold
+			func(string) colab.CmdResult {
+				return probeOK(colab.ProbeResult{Heartbeat: true, JobAlive: false, Restored: true, StatusRun: "run-001", ExitCode: intPtr(0)})
+			},
+			// Offline while idle TTL expires!
+			func(string) colab.CmdResult {
+				now = now.Add(40 * time.Minute)
+				return colab.CmdResult{ExitCode: 1, Stderr: "nodename nor servname provided, or not known"}
+			},
+			// Still offline -> must NOT call stopFromIdle while offline!
+			func(string) colab.CmdResult {
+				return colab.CmdResult{ExitCode: 1, Stderr: "nodename nor servname provided, or not known"}
+			},
+			// Connectivity returns -> probe succeeds -> next loop sees idle expired & calls stopFromIdle cleanly!
+			func(string) colab.CmdResult {
+				return probeOK(colab.ProbeResult{Heartbeat: true, JobAlive: false, SyncAlive: true, Restored: true})
+			},
+		},
+	}
+
+	wd, _, logBuf := makeTestWatchdog(t, client, func(c *config.RunConfig) {
+		c.IdleTimeoutSec = 1800
+	})
+	wd.NowFn = func() time.Time { return now }
+
+	rc, err := wd.Run(context.Background())
+	if err != nil || rc != 0 {
+		t.Fatalf("expected clean idle stop after network restored, got rc=%d err=%v\nlog:\n%s", rc, err, logBuf.String())
+	}
+	if client.stopCalls != 1 {
+		t.Fatalf("expected 1 stop call once network returned, got %d", client.stopCalls)
+	}
+	if !strings.Contains(logBuf.String(), "network connectivity restored") {
+		t.Fatalf("expected reconnect before idle stop, got:\n%s", logBuf.String())
+	}
+}

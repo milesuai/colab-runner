@@ -1,6 +1,7 @@
 package config
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -308,5 +309,53 @@ func TestCachedProbeAndPendingTransitionRoundTrip(t *testing.T) {
 	}
 	if loaded.PendingTransition == nil || loaded.PendingTransition.OpID != "op-1" || !loaded.PendingTransition.Force || loaded.DiskFreeGB != 93.4 {
 		t.Fatalf("unexpected state round-trip: %+v", loaded)
+	}
+}
+
+func TestSaveLastErrorLogRoundTrip(t *testing.T) {
+	tmp := t.TempDir()
+	store, err := NewSessionStore("errtest", tmp)
+	if err != nil {
+		t.Fatalf("NewSessionStore: %v", err)
+	}
+
+	rawErr := "╭─── Traceback (most recent call last) ───╮\n│ /usr/lib/python/foo.py:42 │\n╰─────────────────────────────────────────╯\nColabAPIError: HTTP 503 Service Unavailable"
+	if err := store.SaveLastErrorLog(`colab new (gpu="g4")`, 1, "[colab] Creating session 'errtest'...", rawErr, errors.New("exit status 1")); err != nil {
+		t.Fatalf("SaveLastErrorLog: %v", err)
+	}
+
+	data, err := os.ReadFile(store.LastErrorLogPath)
+	if err != nil {
+		t.Fatalf("read last_error.log: %v", err)
+	}
+	got := string(data)
+	for _, want := range []string{
+		`operation: colab new (gpu="g4")`,
+		"exit_code: 1",
+		"error: exit status 1",
+		"--- stdout ---",
+		"[colab] Creating session 'errtest'...",
+		"--- stderr ---",
+		"╭─── Traceback (most recent call last) ───╮",
+		"ColabAPIError: HTTP 503 Service Unavailable",
+	} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("last_error.log missing %q:\n%s", want, got)
+		}
+	}
+
+	// Overwrite cleanly with a second failure and verify no leftover .tmp file remains.
+	if err := store.SaveLastErrorLog("bootstrap", -1, "", "", errors.New("command timed out after 2m0s")); err != nil {
+		t.Fatalf("SaveLastErrorLog overwrite: %v", err)
+	}
+	data2, err := os.ReadFile(store.LastErrorLogPath)
+	if err != nil {
+		t.Fatalf("read overwritten last_error.log: %v", err)
+	}
+	if !strings.Contains(string(data2), "operation: bootstrap") || strings.Contains(string(data2), "HTTP 503") {
+		t.Fatalf("expected overwritten last_error.log, got:\n%s", string(data2))
+	}
+	if _, err := os.Stat(store.LastErrorLogPath + ".tmp"); !os.IsNotExist(err) {
+		t.Fatalf("expected atomic rename without leftover .tmp file")
 	}
 }

@@ -23,7 +23,7 @@ import (
 )
 
 var (
-	version = "0.3.1"
+	version = "0.3.2"
 	commit  = ""
 	date    = ""
 )
@@ -131,7 +131,7 @@ Commands:
   hold         Set, extend, or release (--release) the warm-idle hold timeout on a live VM
   stop         Full teardown: stop job, clear queue, flush final Drive sync, terminate VM, verify 0.00/hr billing
   status       Show watchdog/VM state, GPU/VRAM, /content disk free, CU rate, idle TTL, queue & remote health (--cached)
-  logs         Show remote per-job logs (--job <id>, --list-jobs, --cached) or local watchdog logs (--watchdog)
+  logs         Show remote per-job logs (--job <id>, --list-jobs, --cached), watchdog log (--watchdog), or last CLI error (--last-error)
   ssh          Open interactive SSH to the VM using dedicated ~/.ssh/colab_ed25519 (optional --attach)
   sync         Trigger an immediate non-blocking locked Drive sync on the running VM
   pull         Download output files from Google Drive back to your Mac (works even after VM stops)
@@ -1716,6 +1716,15 @@ func cmdStatus(args []string) error {
 			fmt.Printf("Last Error   : %s\n", st.LastError)
 		}
 	}
+	if fi, statErr := os.Stat(store.LastErrorLogPath); statErr == nil && fi.Size() > 0 {
+		if st == nil || st.LastError != "" || st.Status == "failed" || st.Status == "starting" || st.Status == "network_offline" {
+			age := time.Since(fi.ModTime()).Round(time.Second)
+			if age < 0 {
+				age = 0
+			}
+			fmt.Printf("Error Log    : %s (%s ago; view: colab-runner logs -s %s --last-error)\n", store.LastErrorLogPath, age, *session)
+		}
+	}
 	if cfg != nil {
 		fmt.Printf("Remote Sync  : %s (disabled=%v)\n", cfg.Remote, cfg.NoDriveSync)
 	}
@@ -1799,6 +1808,8 @@ func cmdLogs(args []string) error {
 	lines := fs.Int("lines", 50, "Number of lines to display")
 	fs.IntVar(lines, "n", 50, "Number of lines (shorthand)")
 	wdLog := fs.Bool("watchdog", false, "Show local watchdog log instead of remote job log")
+	lastErrLog := fs.Bool("last-error", false, "Show full untruncated output of the last failed colab/rclone command (last_error.log)")
+	fs.BoolVar(lastErrLog, "error", false, "Alias for --last-error")
 	cachedFlag := fs.Bool("cached", false, "Show watchdog's last cached remote job log tail without touching the Jupyter kernel")
 	jobLog := fs.String("job", "", "Read a specific per-job log (e.g. job-001.log or 001)")
 	listJobs := fs.Bool("list-jobs", false, "List job history and available per-job log files")
@@ -1871,6 +1882,26 @@ func cmdLogs(args []string) error {
 		return nil
 	}
 
+	if *lastErrLog {
+		data, err := os.ReadFile(store.LastErrorLogPath)
+		if err != nil {
+			if os.IsNotExist(err) {
+				return fmt.Errorf("no last_error.log recorded for session %q yet (expected path: %s)", *session, store.LastErrorLogPath)
+			}
+			return err
+		}
+		text := string(data)
+		if flagWasSet(fs, "lines", "n") {
+			fmt.Println(tailLinesStr(text, *lines))
+			return nil
+		}
+		fmt.Print(text)
+		if !strings.HasSuffix(text, "\n") {
+			fmt.Println()
+		}
+		return nil
+	}
+
 	if *wdLog {
 		if *follow {
 			cmd := exec.Command("tail", "-n", fmt.Sprintf("%d", *lines), "-f", store.LogPath)
@@ -1924,11 +1955,11 @@ func cmdLogs(args []string) error {
 						return nil
 					}
 				}
-				return fmt.Errorf("fetch remote logs: %w (%s)", err, strings.TrimSpace(pRes.Stderr))
+				return fmt.Errorf("fetch remote logs: %w (%s)", err, watchdog.SummarizeCLIError(pRes.Stdout+"\n"+pRes.Stderr, 300))
 			}
 			consecutiveErrors++
 			if consecutiveErrors >= 6 {
-				return fmt.Errorf("fetch remote logs failed %d times consecutively: %w (%s)", consecutiveErrors, err, strings.TrimSpace(pRes.Stderr))
+				return fmt.Errorf("fetch remote logs failed %d times consecutively: %w (%s)", consecutiveErrors, err, watchdog.SummarizeCLIError(pRes.Stdout+"\n"+pRes.Stderr, 300))
 			}
 			fmt.Fprintf(os.Stderr, "warning: transient log fetch error (%d/6): %v — retrying in 5s...\n", consecutiveErrors, err)
 			select {

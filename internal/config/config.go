@@ -314,20 +314,21 @@ type SessionState struct {
 
 // SessionStore manages per-session files under ~/.local/state/colab-runner/<session>.
 type SessionStore struct {
-	Session       string
-	Dir           string
-	ConfigPath    string
-	StatePath     string
-	PIDPath       string
-	LogPath       string
-	QueuePath     string
-	QueueLockPath string
-	ExecLockPath  string
-	LastProbePath string
-	LastLogPath   string
-	CommandsDir   string
-	AcksDir       string
-	JobsDir       string
+	Session          string
+	Dir              string
+	ConfigPath       string
+	StatePath        string
+	PIDPath          string
+	LogPath          string
+	LastErrorLogPath string
+	QueuePath        string
+	QueueLockPath    string
+	ExecLockPath     string
+	LastProbePath    string
+	LastLogPath      string
+	CommandsDir      string
+	AcksDir          string
+	JobsDir          string
 }
 
 func NewSessionStore(session string, root string) (*SessionStore, error) {
@@ -339,20 +340,21 @@ func NewSessionStore(session string, root string) (*SessionStore, error) {
 		return nil, fmt.Errorf("create state dir: %w", err)
 	}
 	return &SessionStore{
-		Session:       session,
-		Dir:           dir,
-		ConfigPath:    filepath.Join(dir, "config.json"),
-		StatePath:     filepath.Join(dir, "state.json"),
-		PIDPath:       filepath.Join(dir, "watchdog.pid"),
-		LogPath:       filepath.Join(dir, "watchdog.log"),
-		QueuePath:     filepath.Join(dir, "queue.json"),
-		QueueLockPath: filepath.Join(dir, "queue.lock"),
-		ExecLockPath:  filepath.Join(dir, "exec.lock"),
-		LastProbePath: filepath.Join(dir, "last_probe.json"),
-		LastLogPath:   filepath.Join(dir, "last_log_tail.txt"),
-		CommandsDir:   filepath.Join(dir, "commands"),
-		AcksDir:       filepath.Join(dir, "acks"),
-		JobsDir:       filepath.Join(dir, "jobs"),
+		Session:          session,
+		Dir:              dir,
+		ConfigPath:       filepath.Join(dir, "config.json"),
+		StatePath:        filepath.Join(dir, "state.json"),
+		PIDPath:          filepath.Join(dir, "watchdog.pid"),
+		LogPath:          filepath.Join(dir, "watchdog.log"),
+		LastErrorLogPath: filepath.Join(dir, "last_error.log"),
+		QueuePath:        filepath.Join(dir, "queue.json"),
+		QueueLockPath:    filepath.Join(dir, "queue.lock"),
+		ExecLockPath:     filepath.Join(dir, "exec.lock"),
+		LastProbePath:    filepath.Join(dir, "last_probe.json"),
+		LastLogPath:      filepath.Join(dir, "last_log_tail.txt"),
+		CommandsDir:      filepath.Join(dir, "commands"),
+		AcksDir:          filepath.Join(dir, "acks"),
+		JobsDir:          filepath.Join(dir, "jobs"),
 	}, nil
 }
 
@@ -451,6 +453,36 @@ func (s *SessionStore) LoadCachedProbe() (*CachedProbe, string, error) {
 	}
 	logBytes, _ := os.ReadFile(s.LastLogPath)
 	return &p, string(logBytes), nil
+}
+
+// SaveLastErrorLog atomically writes the full untruncated output of the most recent
+// failed `colab`/`rclone` subprocess to last_error.log for operator debugging.
+func (s *SessionStore) SaveLastErrorLog(op string, exitCode int, stdout, stderr string, err error) error {
+	if s == nil || s.LastErrorLogPath == "" {
+		return nil
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "timestamp: %s\n", time.Now().UTC().Format(time.RFC3339))
+	fmt.Fprintf(&b, "operation: %s\n", op)
+	fmt.Fprintf(&b, "exit_code: %d\n", exitCode)
+	if err != nil {
+		fmt.Fprintf(&b, "error: %v\n", err)
+	}
+	if strings.TrimSpace(stdout) != "" {
+		b.WriteString("\n--- stdout ---\n")
+		b.WriteString(strings.TrimRight(stdout, "\n"))
+		b.WriteByte('\n')
+	}
+	if strings.TrimSpace(stderr) != "" {
+		b.WriteString("\n--- stderr ---\n")
+		b.WriteString(strings.TrimRight(stderr, "\n"))
+		b.WriteByte('\n')
+	}
+	tmp := s.LastErrorLogPath + ".tmp"
+	if wErr := os.WriteFile(tmp, []byte(b.String()), 0o600); wErr != nil {
+		return wErr
+	}
+	return os.Rename(tmp, s.LastErrorLogPath)
 }
 
 // MergeUniqueExcludes merges base and extra exclude patterns preserving order without duplicates.

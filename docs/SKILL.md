@@ -126,6 +126,7 @@ colab-runner logs -s <session> --cached -n 80  # instant cached log tail without
 colab-runner logs -s <session> --list-jobs     # list all per-job logs (job-001.log, job-002.log, ...)
 colab-runner logs -s <session> --job 001       # inspect a specific prior job's log
 colab-runner logs -s <session> --watchdog -f   # local watchdog event stream
+colab-runner logs -s <session> --last-error    # full untruncated output of the latest failed colab/rclone command
 colab-runner sync -s <session>                 # force immediate non-blocking locked Drive sync
 colab-runner ls -s <session>                   # list Drive outputs (works while stopped)
 colab-runner pull -s <session> ./results       # download outputs from Drive (works while stopped)

@@ -176,6 +176,9 @@ func (c *ExecClient) run(ctx context.Context, timeout time.Duration, stdin strin
 	cmd.Stderr = &stderr
 
 	err := cmd.Run()
+	if err != nil && errors.Is(rctx.Err(), context.DeadlineExceeded) && ctx.Err() == nil {
+		err = fmt.Errorf("command timed out after %s: %w", timeout, context.DeadlineExceeded)
+	}
 	res := CmdResult{
 		Stdout: stdout.String(),
 		Stderr: stderr.String(),
@@ -183,7 +186,7 @@ func (c *ExecClient) run(ctx context.Context, timeout time.Duration, stdin strin
 	}
 	if err != nil {
 		var exitErr *exec.ExitError
-		if errors.As(err, &exitErr) {
+		if errors.As(err, &exitErr) && !errors.Is(err, context.DeadlineExceeded) {
 			res.ExitCode = exitErr.ExitCode()
 		} else {
 			res.ExitCode = -1

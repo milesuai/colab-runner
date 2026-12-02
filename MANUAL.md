@@ -239,12 +239,13 @@ Set or extend the warm-idle hold timeout on a live session (e.g. `colab-runner h
 ### `colab-runner status -s <session> [--cached]`
 Shows local watchdog PID, `vm_state` (`running` / `idle` / `replacing` / `cancelling` / `stopping` / `stopped`), active transition progress, GPU/VRAM, remote `/content` NVMe disk usage/free space (with low-disk warnings), live CU burn rate, current/last job, idle TTL countdown, pending queue count/pause state, heartbeat/last sync, Colab backend assignment, remote `tmux` health, and the last 10 lines of the active per-job log. Coordinates locally via per-session `exec.lock` and falls back to the watchdog's cached probe snapshot if the kernel is busy (or pass `--cached` / `--local` for instant offline output).
 
-### `colab-runner logs -s <session> [-n 50] [-f] [--cached] [--job <id|file>] [--list-jobs] [--watchdog]`
+### `colab-runner logs -s <session> [-n 50] [-f] [--cached] [--job <id|file>] [--list-jobs] [--watchdog] [--last-error]`
 - Default: fetches the active per-job log (`.colab-runner/current.log`, falling back to legacy `.colab-runner/job.log`) with per-session `exec.lock` coordination, transient websocket retry, and automatic fallback to the watchdog's cached log tail if the kernel is busy. Pass `-f` to poll every 5 s (resilient to transient blips).
 - `--cached`: reads the watchdog's latest cached remote log tail locally with zero kernel contention.
 - `--job <id|file>`: reads a specific historical per-job log (e.g. `--job 001` or `--job job-001.log`).
 - `--list-jobs`: lists local job history and remote `.colab-runner/logs/*.log` files.
 - `--watchdog`: reads or tails (`-f`) the local watchdog log at `~/.local/state/colab-runner/<session>/watchdog.log`.
+- `--last-error` (alias `--error`): prints the full untruncated stdout/stderr of the most recent failed `colab`/`rclone` command from `~/.local/state/colab-runner/<session>/last_error.log`.
 
 ### `colab-runner ssh -s <session> [--attach] [--ssh-key PATH]`
 Opens an interactive SSH session into the VM using `~/.ssh/colab_ed25519` (auto-generated if missing).
@@ -371,6 +372,7 @@ Use the globally installed `colab-runner` CLI (`~/.local/bin/colab-runner`) inst
 - `state.json` — current status (`starting`, `running`, `recovering`, `completed`, `failed`, `stopped`, `detached`, `cancelled`), restart count, last heartbeat, last sync, last exit code
 - `watchdog.pid` — PID of active local watchdog
 - `watchdog.log` — full timestamped local watchdog timeline
+- `last_error.log` — full untruncated stdout/stderr dump of the latest failed `colab`/`rclone` command (inspect via `colab-runner logs -s <session> --last-error`)
 - `code.tar.gz` — cached copy of the last exported code archive
 
 ### Remote State (`/content/work/.colab-runner/` & `/tmp/`)

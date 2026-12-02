@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 
@@ -222,7 +223,8 @@ func (w *Watchdog) uploadArchiveToDrive(ctx context.Context, archivePath string)
 	w.logf("uploading code archive -> %s", remoteCode)
 	up := w.Client.RcloneCopyFile(ctx, archivePath, remoteCode, w.Cfg.RcloneConfig)
 	if !up.OK() {
-		return fmt.Errorf("rclone code archive upload failed (exit %d): %s %s", up.ExitCode, strings.TrimSpace(up.Stdout), strings.TrimSpace(up.Stderr))
+		_ = w.Store.SaveLastErrorLog("rclone code archive upload", up.ExitCode, up.Stdout, up.Stderr, up.Err)
+		return fmt.Errorf("rclone code archive upload failed (exit %d): %s", up.ExitCode, summarizeCmdError(up, nil, 500))
 	}
 	w.logf("code archive uploaded (1 file, bypasses Drive small-file QPS)")
 	return nil
@@ -308,7 +310,7 @@ func RunDetachedStopOp(
 			startErr = nil
 			break
 		}
-		startErr = fmt.Errorf("start remote %s op (exit %d): %s %s", opts.Kind, res.ExitCode, strings.TrimSpace(res.Stderr), errString(parseErr))
+		startErr = fmt.Errorf("start remote %s op (exit %d): %s", opts.Kind, res.ExitCode, summarizeCmdError(res, parseErr, 300))
 		if try < 3 && colab.IsTransientExecError(res, parseErr) {
 			if !doSleep(ctx, 2*time.Second) {
 				return nil, ctx.Err()
@@ -353,8 +355,8 @@ func RunDetachedStopOp(
 		if !res.OK() || parseErr != nil {
 			consecutiveFailures++
 			if consecutiveFailures >= 6 {
-				return status, fmt.Errorf("lost contact polling remote %s op after %d failures: %s %s",
-					opts.Kind, consecutiveFailures, strings.TrimSpace(res.Stderr), errString(parseErr))
+				return status, fmt.Errorf("lost contact polling remote %s op after %d failures: %s",
+					opts.Kind, consecutiveFailures, summarizeCmdError(res, parseErr, 300))
 			}
 			if consecutiveFailures >= 3 {
 				if exists, uncertain := client.SessionExists(ctx, session); !exists && !uncertain {
@@ -438,7 +440,8 @@ func (w *Watchdog) probeGPU(ctx context.Context) (*colab.GPUInfo, string) {
 		if res.OK() && err == nil {
 			return parsed, ""
 		}
-		lastDetail = fmt.Sprintf("failed to inspect GPU via nvidia-smi (try %d/3): %s", try, truncate(lastLine(res.Stderr), 160))
+		_ = w.Store.SaveLastErrorLog(fmt.Sprintf("gpu probe (try %d/3)", try), res.ExitCode, res.Stdout, res.Stderr, firstNonNilErr(res.Err, err))
+		lastDetail = fmt.Sprintf("failed to inspect GPU via nvidia-smi (try %d/3): %s", try, summarizeCmdError(res, err, 240))
 		if try < 3 {
 			w.logf("transient GPU probe error; retrying in 3s: %s", lastDetail)
 			if !w.sleep(ctx, 3*time.Second) {
@@ -625,15 +628,19 @@ func (w *Watchdog) acquireVM(ctx context.Context) (gpu string, reattached bool, 
 				_ = w.Client.StopSession(ctx, w.Cfg.Session)
 				continue
 			}
-			combined := strings.TrimSpace(res.Stdout + " " + res.Stderr)
+			combined := strings.TrimSpace(res.Stdout + "\n" + res.Stderr)
+			_ = w.Store.SaveLastErrorLog(fmt.Sprintf("colab new (gpu=%q)", gpuCand), res.ExitCode, res.Stdout, res.Stderr, res.Err)
+			summary := summarizeCmdError(res, nil, 500)
 			if colab.IsLocalNetworkError(res, nil) {
 				sawLocalOffline = true
-				lastErr = fmt.Sprintf("local network/DNS offline during colab new (gpu=%q): %s", gpuCand, truncate(lastLine(combined), 160))
+				lastErr = fmt.Sprintf("local network/DNS offline during colab new (gpu=%q): %s", gpuCand, truncate(summary, 240))
+				w.recordStateLastError(lastErr)
 				w.logf("%s — pausing before re-checking existing VM...", lastErr)
 				break
 			}
-			lastErr = fmt.Sprintf("colab new (gpu=%q) failed (exit %d): %s", gpuCand, res.ExitCode, truncate(combined, 240))
-			w.logf("acquisition failed: %s", lastErr)
+			lastErr = fmt.Sprintf("colab new (gpu=%q) failed (exit %d): %s", gpuCand, res.ExitCode, summary)
+			w.recordStateLastError(lastErr)
+			w.logf("acquisition failed: %s (full output: %s)", lastErr, w.Store.LastErrorLogPath)
 			if res.ExitCode == -1 && ctx.Err() == nil {
 				// Clean up any late-arriving assignment if colab new timed out locally.
 				_ = w.Client.StopSession(ctx, w.Cfg.Session)
@@ -662,7 +669,7 @@ func (w *Watchdog) acquireVM(ctx context.Context) (gpu string, reattached bool, 
 			notifiedWaiting = true
 			w.notify(
 				"Waiting for Colab GPU Capacity",
-				fmt.Sprintf("Could not acquire %q yet (%s). Retrying automatically...", w.Cfg.GPU, truncate(lastErr, 140)),
+				fmt.Sprintf("Could not acquire %q yet (%s). Retrying automatically...", w.Cfg.GPU, truncate(lastErr, 240)),
 				notify.LevelWarning,
 			)
 		}
@@ -675,6 +682,18 @@ func (w *Watchdog) acquireVM(ctx context.Context) (gpu string, reattached bool, 
 	}
 
 	return "", false, false, fmt.Errorf("exhausted %d VM acquisition attempts; last error: %s", maxAttempts, lastErr)
+}
+
+func (w *Watchdog) recordStateLastError(msg string) {
+	if w.Store == nil || strings.TrimSpace(msg) == "" {
+		return
+	}
+	st, err := w.Store.LoadState()
+	if err != nil || st == nil {
+		return
+	}
+	st.LastError = truncate(msg, 500)
+	_ = w.Store.SaveState(st)
 }
 
 func formatMaxAttempts(max int) string {
@@ -694,9 +713,11 @@ func (w *Watchdog) execBootstrapWithRetry(ctx context.Context, code string) (col
 		if res.OK() && strings.Contains(res.Stdout, "BOOTSTRAP_OK") {
 			return res, nil
 		}
-		combined := strings.TrimSpace(res.Stdout + " " + res.Stderr)
+		combined := strings.TrimSpace(res.Stdout + "\n" + res.Stderr)
+		_ = w.Store.SaveLastErrorLog(fmt.Sprintf("bootstrap (try %d/2)", try), res.ExitCode, res.Stdout, res.Stderr, res.Err)
+		summary := summarizeCmdError(res, nil, 500)
 		if try == 1 && isTransientConnectionError(combined) {
-			w.logf("transient connection drop during bootstrap (%s); checking remote state before retrying...", truncate(lastLine(combined), 140))
+			w.logf("transient connection drop during bootstrap (%s); checking remote state before retrying...", truncate(summary, 220))
 			// Check whether bootstrap actually finished launching tmux job before the socket dropped.
 			pRes := w.Client.ExecPython(ctx, w.Cfg.Session, colab.BuildProbePython(w.Cfg.Workdir, 5), 30)
 			if probe, err := colab.ParseProbeOutput(pRes.Stdout); err == nil && probe.JobAlive && probe.Restored {
@@ -708,7 +729,7 @@ func (w *Watchdog) execBootstrapWithRetry(ctx context.Context, code string) (col
 			}
 			continue
 		}
-		return res, fmt.Errorf("bootstrap failed (exit %d): %s %s", res.ExitCode, strings.TrimSpace(res.Stdout), strings.TrimSpace(res.Stderr))
+		return res, fmt.Errorf("bootstrap failed (exit %d): %s (full output: %s)", res.ExitCode, summary, w.Store.LastErrorLogPath)
 	}
 	return colab.CmdResult{ExitCode: 1}, fmt.Errorf("bootstrap failed after retries")
 }
@@ -820,7 +841,8 @@ func (w *Watchdog) bootstrapAndStartJob(ctx context.Context, warmReuse bool, upl
 			w.logf("uploading rclone config...")
 			up := w.Client.Upload(ctx, w.Cfg.Session, w.Cfg.RcloneConfig, "/content/.colab_runner_rclone.conf")
 			if !up.OK() {
-				return fmt.Errorf("upload rclone.conf failed (exit %d): %s %s", up.ExitCode, strings.TrimSpace(up.Stdout), strings.TrimSpace(up.Stderr))
+				_ = w.Store.SaveLastErrorLog("upload rclone.conf", up.ExitCode, up.Stdout, up.Stderr, up.Err)
+				return fmt.Errorf("upload rclone.conf failed (exit %d): %s (full output: %s)", up.ExitCode, summarizeCmdError(up, nil, 400), w.Store.LastErrorLogPath)
 			}
 			rcloneUploaded = true
 			w.rcloneUploaded = true
@@ -1172,10 +1194,8 @@ func (w *Watchdog) stepPendingTransition(ctx context.Context, st *config.Session
 
 	stopRes, parseErr := colab.ParseStopOpStatus(res.Stdout)
 	if !res.OK() || parseErr != nil {
-		errDetail := lastLine(res.Stderr)
-		if errDetail == "(no output yet)" && parseErr != nil {
-			errDetail = parseErr.Error()
-		}
+		_ = w.Store.SaveLastErrorLog(fmt.Sprintf("transition %s stop/sync poll", tr.Action), res.ExitCode, res.Stdout, res.Stderr, firstNonNilErr(res.Err, parseErr))
+		errDetail := summarizeCmdError(res, parseErr, 300)
 		if consecutiveFailures == nil {
 			// Initial kick inside processControlCommands hit a transient blip;
 			// OpID makes retry 100% idempotent on the next main-loop tick.
@@ -1759,7 +1779,8 @@ func (w *Watchdog) attachToLiveVM(ctx context.Context, prevState *config.Session
 			lastProbeErr = nil
 			break
 		}
-		lastProbeErr = fmt.Errorf("probe remote VM (try %d/3): %s %s", try, strings.TrimSpace(pRes.Stderr), errString(pErr))
+		_ = w.Store.SaveLastErrorLog(fmt.Sprintf("attach probe (try %d/3)", try), pRes.ExitCode, pRes.Stdout, pRes.Stderr, firstNonNilErr(pRes.Err, pErr))
+		lastProbeErr = fmt.Errorf("probe remote VM (try %d/3): %s", try, summarizeCmdError(pRes, pErr, 300))
 		if try < 3 && colab.IsTransientExecError(pRes, pErr) {
 			if !w.sleep(ctx, 2*time.Second) {
 				return false, false, ctx.Err()
@@ -2163,10 +2184,8 @@ func (w *Watchdog) Run(ctx context.Context) (int, error) {
 		probe, parseErr := colab.ParseProbeOutput(res.Stdout)
 
 		if !res.OK() || parseErr != nil {
-			errDetail := lastLine(res.Stderr)
-			if errDetail == "(no output yet)" && parseErr != nil {
-				errDetail = parseErr.Error()
-			}
+			_ = w.Store.SaveLastErrorLog("health/heartbeat probe", res.ExitCode, res.Stdout, res.Stderr, firstNonNilErr(res.Err, parseErr))
+			errDetail := summarizeCmdError(res, parseErr, 300)
 
 			// Local DNS / network outage: NEVER count toward VM death or trigger reprovision!
 			if colab.IsLocalNetworkError(res, parseErr) {
@@ -2532,7 +2551,8 @@ func (w *Watchdog) stopFromIdle(ctx context.Context, st *config.SessionState, ex
 	res := w.Client.StopSession(ctx, w.Cfg.Session)
 	usageMsg := ""
 	if !res.OK() {
-		w.logf("WARN: colab stop failed: %s %s", strings.TrimSpace(res.Stdout), strings.TrimSpace(res.Stderr))
+		_ = w.Store.SaveLastErrorLog("colab stop (idle shutdown)", res.ExitCode, res.Stdout, res.Stderr, res.Err)
+		w.logf("WARN: colab stop failed: %s (full output: %s)", summarizeCmdError(res, nil, 300), w.Store.LastErrorLogPath)
 		usageMsg = "WARN: failed to stop VM automatically — check `colab sessions`!"
 	} else {
 		u := w.Client.UsageRaw(ctx)
@@ -2560,7 +2580,8 @@ func (w *Watchdog) finishVM(ctx context.Context, st *config.SessionState) string
 	w.logf("stopping VM %s to stop billing...", w.Cfg.Session)
 	res := w.Client.StopSession(ctx, w.Cfg.Session)
 	if !res.OK() {
-		w.logf("WARN: colab stop failed: %s %s", strings.TrimSpace(res.Stdout), strings.TrimSpace(res.Stderr))
+		_ = w.Store.SaveLastErrorLog("colab stop (finish)", res.ExitCode, res.Stdout, res.Stderr, res.Err)
+		w.logf("WARN: colab stop failed: %s (full output: %s)", summarizeCmdError(res, nil, 300), w.Store.LastErrorLogPath)
 		return "WARN: failed to stop VM automatically — check `colab sessions`!"
 	}
 	u := w.Client.UsageRaw(ctx)
@@ -2657,7 +2678,10 @@ func GracefulStopWithOptions(ctx context.Context, session string, store *config.
 		_, _ = fmt.Fprintf(out, "Stopping Colab VM %q...\n", session)
 		stopRes := client.StopSession(ctx, session)
 		if !stopRes.OK() {
-			return fmt.Errorf("colab stop failed: %s %s", strings.TrimSpace(stopRes.Stdout), strings.TrimSpace(stopRes.Stderr))
+			if store != nil {
+				_ = store.SaveLastErrorLog("colab stop", stopRes.ExitCode, stopRes.Stdout, stopRes.Stderr, stopRes.Err)
+			}
+			return fmt.Errorf("colab stop failed (exit %d): %s", stopRes.ExitCode, summarizeCmdError(stopRes, nil, 300))
 		}
 	} else {
 		_, _ = fmt.Fprintf(out, "Colab VM %q is not active.\n", session)
@@ -2758,6 +2782,213 @@ func dashEmpty(s string) string {
 	return s
 }
 
+var ansiEscapeRe = regexp.MustCompile(`\x1b\[[0-9;?]*[ -/]*[@-~]`)
+
+func stripANSI(s string) string {
+	return ansiEscapeRe.ReplaceAllString(s, "")
+}
+
+func isBoxBorderLine(s string) bool {
+	t := strings.TrimSpace(s)
+	if t == "" {
+		return true
+	}
+	if (strings.HasPrefix(t, "╭") && strings.HasSuffix(t, "╮")) ||
+		(strings.HasPrefix(t, "╰") && strings.HasSuffix(t, "╯")) ||
+		(strings.HasPrefix(t, "┌") && strings.HasSuffix(t, "┐")) ||
+		(strings.HasPrefix(t, "└") && strings.HasSuffix(t, "┘")) {
+		return true
+	}
+	for _, r := range t {
+		switch r {
+		case ' ', '\t', '╭', '╮', '╰', '╯', '─', '│', '┌', '┐', '└', '┘', '━', '┃', '=', '-':
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func cleanBoxLine(s string) string {
+	t := strings.TrimSpace(s)
+	t = strings.TrimLeft(t, "│┃|")
+	t = strings.TrimRight(t, "│┃|")
+	t = strings.TrimSpace(t)
+	return t
+}
+
+func isColabBannerLine(s string) bool {
+	lower := strings.ToLower(strings.TrimSpace(s))
+	return strings.HasPrefix(lower, "[colab] creating session ") ||
+		strings.HasPrefix(lower, "[colab] connecting to ") ||
+		strings.HasPrefix(lower, "traceback (most recent call last)")
+}
+
+// SummarizeCLIError extracts the meaningful tail / exception lines from Python Rich/Typer
+// tracebacks and general CLI failures so logs and alerts always show the real exception
+// (e.g. httpx.ReadTimeout, HTTP 503/403, etc.) instead of a truncated traceback box header.
+func SummarizeCLIError(raw string, maxChars int) string {
+	cleaned := strings.ReplaceAll(stripANSI(raw), "\r\n", "\n")
+	cleaned = strings.ReplaceAll(cleaned, "\r", "\n")
+	rawLines := strings.Split(cleaned, "\n")
+
+	var lines []string
+	for _, l := range rawLines {
+		if t := strings.TrimSpace(l); t != "" {
+			lines = append(lines, t)
+		}
+	}
+	if len(lines) == 0 {
+		return "(no output yet)"
+	}
+
+	// 1. Python Rich traceback: everything after the last box-closing footer (`╰...╯`)
+	// contains the exact exception type, HTTP status, and error message.
+	lastRichFooter := -1
+	for i, l := range lines {
+		if strings.HasPrefix(l, "╰") || (strings.HasPrefix(l, "└") && strings.Contains(l, "─")) {
+			lastRichFooter = i
+		}
+	}
+	var extracted []string
+	if lastRichFooter >= 0 && lastRichFooter+1 < len(lines) {
+		for _, l := range lines[lastRichFooter+1:] {
+			if !isBoxBorderLine(l) {
+				extracted = append(extracted, l)
+			}
+		}
+	}
+
+	// 2. Standard Python traceback (`Traceback (most recent call last):` without Rich box):
+	// extract the exception lines after the final `File "..."` stack frame.
+	if len(extracted) == 0 {
+		hasStdTB := false
+		lastFileIdx := -1
+		for i, l := range rawLines {
+			t := strings.TrimSpace(l)
+			if strings.Contains(t, "Traceback (most recent call last)") {
+				hasStdTB = true
+			}
+			if strings.HasPrefix(t, `File "`) {
+				lastFileIdx = i
+			}
+		}
+		if hasStdTB && lastFileIdx >= 0 {
+			// Skip the `File "..."` line and indented source/caret lines underneath it.
+			j := lastFileIdx + 1
+			for j < len(rawLines) {
+				rl := rawLines[j]
+				t := strings.TrimSpace(rl)
+				if t == "" || strings.HasPrefix(rl, " ") || strings.HasPrefix(rl, "\t") {
+					j++
+					continue
+				}
+				break
+			}
+			for ; j < len(rawLines); j++ {
+				if t := strings.TrimSpace(rawLines[j]); t != "" && !isBoxBorderLine(t) {
+					extracted = append(extracted, t)
+				}
+			}
+		}
+	}
+
+	// 3. Fallback: strip box borders/pipes and take the last 4 informative lines (tail-first).
+	if len(extracted) == 0 {
+		var informative []string
+		for _, l := range lines {
+			if isBoxBorderLine(l) {
+				continue
+			}
+			c := cleanBoxLine(l)
+			if c == "" || isBoxBorderLine(c) {
+				continue
+			}
+			informative = append(informative, c)
+		}
+		// Drop purely boilerplate banner lines when more specific lines follow.
+		var filtered []string
+		for _, l := range informative {
+			if !isColabBannerLine(l) {
+				filtered = append(filtered, l)
+			}
+		}
+		if len(filtered) > 0 {
+			informative = filtered
+		}
+		if len(informative) > 4 {
+			informative = informative[len(informative)-4:]
+		}
+		extracted = informative
+	}
+
+	if len(extracted) == 0 {
+		extracted = lines
+		if len(extracted) > 4 {
+			extracted = extracted[len(extracted)-4:]
+		}
+	}
+
+	out := strings.Join(extracted, " | ")
+	return truncateSmart(out, maxChars)
+}
+
+func summarizeCmdError(res colab.CmdResult, extraErr error, maxChars int) string {
+	combined := strings.TrimSpace(res.Stdout + "\n" + res.Stderr)
+	summary := SummarizeCLIError(combined, maxChars)
+
+	// If stdout/stderr had nothing useful (or only a "[colab] Creating session..." banner before a local timeout),
+	// surface the underlying Go/parse error cleanly.
+	errNote := ""
+	if res.Err != nil && (errors.Is(res.Err, context.DeadlineExceeded) || errors.Is(res.Err, colab.ErrExecLockBusy)) {
+		errNote = res.Err.Error()
+	} else if extraErr != nil {
+		errNote = extraErr.Error()
+	} else if res.Err != nil && (summary == "(no output yet)" || isColabBannerLine(summary)) {
+		errNote = res.Err.Error()
+	}
+
+	if errNote != "" {
+		if summary == "(no output yet)" || isColabBannerLine(summary) {
+			return truncateSmart(errNote, maxChars)
+		}
+		if !strings.Contains(strings.ToLower(summary), strings.ToLower(errNote)) {
+			return truncateSmart(summary+" ("+errNote+")", maxChars)
+		}
+	}
+	return summary
+}
+
+func firstNonNilErr(errs ...error) error {
+	for _, e := range errs {
+		if e != nil {
+			return e
+		}
+	}
+	return nil
+}
+
+// truncateSmart bounds s to maxChars runes, keeping both the leading exception type
+// and the trailing detail when trimming long single-line error summaries.
+func truncateSmart(s string, maxChars int) string {
+	if maxChars <= 0 {
+		return s
+	}
+	runes := []rune(s)
+	if len(runes) <= maxChars {
+		return s
+	}
+	if maxChars < 20 {
+		return string(runes[:maxChars])
+	}
+	if maxChars >= 120 {
+		head := maxChars / 3
+		tail := maxChars - head - 5
+		return string(runes[:head]) + " ... " + string(runes[len(runes)-tail:])
+	}
+	return "..." + string(runes[len(runes)-(maxChars-3):])
+}
+
 func lastLine(s string) string {
 	lines := strings.Split(strings.TrimSpace(s), "\n")
 	for i := len(lines) - 1; i >= 0; i-- {
@@ -2769,10 +3000,14 @@ func lastLine(s string) string {
 }
 
 func truncate(s string, max int) string {
-	if len(s) <= max {
+	runes := []rune(s)
+	if len(runes) <= max {
 		return s
 	}
-	return s[:max-3] + "..."
+	if max <= 3 {
+		return string(runes[:max])
+	}
+	return string(runes[:max-3]) + "..."
 }
 
 func minInt(a, b int) int {

@@ -5,6 +5,8 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -1502,5 +1504,172 @@ func TestWatchdogIdleDoesNotStopWhileNetworkOffline(t *testing.T) {
 	}
 	if !strings.Contains(logBuf.String(), "network connectivity restored") {
 		t.Fatalf("expected reconnect before idle stop, got:\n%s", logBuf.String())
+	}
+}
+
+func TestSummarizeCLIErrorRichTraceback(t *testing.T) {
+	richTB := "[colab] Creating session 'vector-draw-v4' (gpu=g4)...\n" +
+		"\x1b[31m╭───────────────────── Traceback (most recent call last) ──────────────────────╮\x1b[0m\n" +
+		"│ /Users/k/.local/share/uv/tools/google-colab-cli/lib/python3.12/site-packages │\n" +
+		"│ /google_colab_cli/cli.py:182 in new                                          │\n" +
+		"│                                                                              │\n" +
+		"│   179 │   console.print(f\"[colab] Creating session '{name}'...\")             │\n" +
+		"│ ❱ 182 │   runtime = client.assign(variant=variant, accelerator=gpu)          │\n" +
+		"│                                                                              │\n" +
+		"│ /Users/k/.local/share/uv/tools/google-colab-cli/lib/python3.12/site-packages │\n" +
+		"│ /google_colab_cli/api.py:94 in assign                                        │\n" +
+		"│                                                                              │\n" +
+		"│ ❱  94 │   resp.raise_for_status()                                            │\n" +
+		"╰──────────────────────────────────────────────────────────────────────────────╯\n" +
+		"\x1b[1;31mhttpx.HTTPStatusError\x1b[0m: Server error '503 Service Unavailable' for url 'https://colab.research.google.com/tun/m/assign'\n" +
+		"Detail: No G4 accelerators currently available in region us-central1\n"
+
+	got := SummarizeCLIError(richTB, 400)
+	if strings.Contains(got, "Traceback (most recent call last)") || strings.Contains(got, "╭") {
+		t.Fatalf("Rich banner/box leaked into summary: %q", got)
+	}
+	if !strings.Contains(got, "httpx.HTTPStatusError: Server error '503 Service Unavailable'") {
+		t.Fatalf("expected HTTPStatusError in summary, got: %q", got)
+	}
+	if !strings.Contains(got, "No G4 accelerators currently available") {
+		t.Fatalf("expected trailing detail line in summary, got: %q", got)
+	}
+
+	// Chained Rich traceback (two box footers) must extract the final exception after the last footer.
+	chained := "╭─── Traceback (most recent call last) ───╮\n│ inner.py:10 │\n╰─────────────────────────────────────────╯\n" +
+		"TimeoutError: read timed out\n\n" +
+		"The above exception was the direct cause of the following exception:\n\n" +
+		"╭─── Traceback (most recent call last) ───╮\n│ outer.py:55 │\n╰─────────────────────────────────────────╯\n" +
+		"ColabAssignError: HTTP 429 Too Many Requests: quota reached\n"
+	gotChained := SummarizeCLIError(chained, 400)
+	if !strings.Contains(gotChained, "ColabAssignError: HTTP 429 Too Many Requests: quota reached") {
+		t.Fatalf("expected final chained exception, got: %q", gotChained)
+	}
+	if strings.Contains(gotChained, "outer.py") {
+		t.Fatalf("box frame leaked into chained summary: %q", gotChained)
+	}
+
+	// Typer/Rich Error panel box with no trailing lines after `╰...╯`.
+	panel := "╭─ Error ──────────────────────────────────────────────╮\n" +
+		"│ Invalid value for '--gpu': 'G5' is not supported.    │\n" +
+		"╰──────────────────────────────────────────────────────╯\n"
+	gotPanel := SummarizeCLIError(panel, 300)
+	if gotPanel != "Invalid value for '--gpu': 'G5' is not supported." {
+		t.Fatalf("unexpected Rich panel summary: %q", gotPanel)
+	}
+}
+
+func TestSummarizeCLIErrorStandardTracebackAndLocalTimeout(t *testing.T) {
+	stdTB := "Traceback (most recent call last):\n" +
+		"  File \"/opt/colab/client.py\", line 44, in create_session\n" +
+		"    return self._post(\"/assign\")\n" +
+		"  File \"/opt/colab/http.py\", line 121, in _post\n" +
+		"    raise RuntimeError(\"HTTP 500 Internal Server Error\")\n" +
+		"           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n" +
+		"RuntimeError: HTTP 500 Internal Server Error\n" +
+		"backend_code=RESOURCE_EXHAUSTED\n"
+
+	got := SummarizeCLIError(stdTB, 300)
+	if strings.Contains(got, `File "/opt/colab`) || strings.Contains(got, "^^^^") {
+		t.Fatalf("stack frame leaked into standard TB summary: %q", got)
+	}
+	if !strings.Contains(got, "RuntimeError: HTTP 500 Internal Server Error") || !strings.Contains(got, "backend_code=RESOURCE_EXHAUSTED") {
+		t.Fatalf("missing exception lines in standard TB summary: %q", got)
+	}
+
+	// Local command timeout where stdout only printed the boilerplate Creating session banner.
+	timeoutRes := colab.CmdResult{
+		ExitCode: -1,
+		Stdout:   "[colab] Creating session 'vector-draw-v4'...\n",
+		Err:      fmt.Errorf("command timed out after 2m0s: %w", context.DeadlineExceeded),
+	}
+	gotTimeout := summarizeCmdError(timeoutRes, nil, 300)
+	if !strings.Contains(gotTimeout, "command timed out after 2m0s") {
+		t.Fatalf("expected explicit local timeout in summary, got: %q", gotTimeout)
+	}
+	if strings.Contains(gotTimeout, "Creating session") {
+		t.Fatalf("expected boilerplate banner replaced by timeout error, got: %q", gotTimeout)
+	}
+
+	// Plain multi-line output drops boilerplate banner and preserves trailing diagnostic lines.
+	plain := "[colab] Creating session 'demo'...\nline 1 noise\nline 2 noise\nline 3 noise\nline 4 noise\nERROR: G4 quota exceeded for account\nretry_after=60s\n"
+	gotPlain := SummarizeCLIError(plain, 300)
+	if !strings.Contains(gotPlain, "ERROR: G4 quota exceeded for account") || !strings.Contains(gotPlain, "retry_after=60s") {
+		t.Fatalf("expected tail lines in plain output summary, got: %q", gotPlain)
+	}
+
+	// Very long single-line exception preserves both leading exception name and trailing cause.
+	longLine := "ColabHTTPException: " + strings.Repeat("middle-context-", 40) + "FINAL_ROOT_CAUSE=HTTP_503_G4_UNAVAILABLE"
+	gotLong := SummarizeCLIError(longLine, 160)
+	if len([]rune(gotLong)) > 160 {
+		t.Fatalf("expected <=160 runes, got %d: %q", len([]rune(gotLong)), gotLong)
+	}
+	if !strings.HasPrefix(gotLong, "ColabHTTPException:") || !strings.HasSuffix(gotLong, "FINAL_ROOT_CAUSE=HTTP_503_G4_UNAVAILABLE") {
+		t.Fatalf("expected head+tail preserved in long summary, got: %q", gotLong)
+	}
+}
+
+func TestAcquireVMLogsBottomExceptionAndWritesLastErrorLog(t *testing.T) {
+	richFailure := "╭───────────────────── Traceback (most recent call last) ──────────────────────╮\n" +
+		"│ /Users/k/.local/share/uv/tools/google-colab-cli/lib/python3.12/site-packages │\n" +
+		"│ /google_colab_cli/cli.py:210 in new                                          │\n" +
+		"│   208 │   # long rich stack frame padding so byte 240 cuts inside the frame  │\n" +
+		"│ ❱ 210 │   assign_runtime(gpu='g4', high_mem=True)                            │\n" +
+		"╰──────────────────────────────────────────────────────────────────────────────╯\n" +
+		"google.colab_cli.errors.ColabAPIError: HTTP 503 Service Unavailable: backend G4 pool exhausted\n"
+
+	client := &fakeClient{
+		existsQueue: []struct{ exists, uncertain bool }{{false, false}},
+		newResults: []colab.CmdResult{
+			{
+				ExitCode: 1,
+				Stdout:   "[colab] Creating session 'testjob'...\n",
+				Stderr:   richFailure,
+				Err:      errors.New("exit status 1"),
+			},
+		},
+	}
+
+	wd, _, logBuf := makeTestWatchdog(t, client, func(c *config.RunConfig) {
+		c.GPU = "G4"
+		c.AcquireRetries = 1
+	})
+
+	rc, err := wd.Run(context.Background())
+	if rc != 1 || err == nil {
+		t.Fatalf("expected startup failure after 1 failed attempt, got rc=%d err=%v", rc, err)
+	}
+
+	// 1. Watchdog log must show the REAL bottom exception, NOT truncated inside the Rich banner!
+	logStr := logBuf.String()
+	if !strings.Contains(logStr, "ColabAPIError: HTTP 503 Service Unavailable: backend G4 pool exhausted") {
+		t.Fatalf("expected bottom exception in watchdog.log, got:\n%s", logStr)
+	}
+	if strings.Contains(logStr, "╭───") {
+		t.Fatalf("Rich box border should not appear in watchdog.log summary:\n%s", logStr)
+	}
+	if !strings.Contains(logStr, wd.Store.LastErrorLogPath) {
+		t.Fatalf("expected last_error.log path reference in watchdog.log, got:\n%s", logStr)
+	}
+
+	// 2. state.json LastError must also contain the bottom exception.
+	st, stErr := wd.Store.LoadState()
+	if stErr != nil || st == nil {
+		t.Fatalf("LoadState: %v", stErr)
+	}
+	if !strings.Contains(st.LastError, "ColabAPIError: HTTP 503 Service Unavailable: backend G4 pool exhausted") {
+		t.Fatalf("expected bottom exception in state.json LastError, got: %q", st.LastError)
+	}
+
+	// 3. last_error.log must contain the ENTIRE untruncated Rich traceback (top AND bottom).
+	fullBytes, readErr := os.ReadFile(wd.Store.LastErrorLogPath)
+	if readErr != nil {
+		t.Fatalf("read last_error.log: %v", readErr)
+	}
+	full := string(fullBytes)
+	if !strings.Contains(full, "╭───────────────────── Traceback (most recent call last)") ||
+		!strings.Contains(full, "assign_runtime(gpu='g4', high_mem=True)") ||
+		!strings.Contains(full, "ColabAPIError: HTTP 503 Service Unavailable: backend G4 pool exhausted") {
+		t.Fatalf("expected full untruncated traceback in last_error.log, got:\n%s", full)
 	}
 }

@@ -19,7 +19,6 @@ const (
 	DefaultBootstrapTimeout = 600  // 10 minutes max per bootstrap exec
 	DefaultGraceTimeoutSec  = 60   // 60 seconds graceful SIGTERM checkpoint wait before SIGKILL
 	MaxSafeIdleTimeoutSec   = 3600 // 60 minutes guardrail unless --allow-long-idle
-	MaxFailureIdleCapSec    = 900  // 15 minutes cap when entering idle after non-zero exit
 	DefaultCancelIdleSec    = 900  // 15 minutes default idle hold on `cancel` if session had 0
 	ControlProtocolVersion  = 1
 )

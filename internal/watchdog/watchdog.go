@@ -942,11 +942,8 @@ func (w *Watchdog) startNewJobRecord(st *config.SessionState, jobID, jobName str
 	}
 }
 
-func (w *Watchdog) enterIdle(ctx context.Context, st *config.SessionState, reason string, capSec int) {
+func (w *Watchdog) enterIdle(ctx context.Context, st *config.SessionState, reason string) {
 	ttl := w.Cfg.IdleTimeoutSec
-	if capSec > 0 && ttl > capSec {
-		ttl = capSec
-	}
 	if ttl <= 0 {
 		ttl = config.DefaultCancelIdleSec
 	}
@@ -1296,7 +1293,7 @@ func (w *Watchdog) stepPendingTransition(ctx context.Context, st *config.Session
 			if w.Cfg.IdleTimeoutSec <= 0 {
 				w.Cfg.IdleTimeoutSec = config.DefaultCancelIdleSec
 			}
-			w.enterIdle(ctx, st, fmt.Sprintf("%s stop/sync failed after stopping old job; holding VM warm", tr.Action), config.MaxFailureIdleCapSec)
+			w.enterIdle(ctx, st, fmt.Sprintf("%s stop/sync failed after stopping old job; holding VM warm", tr.Action))
 		} else {
 			st.VMState = "running"
 			st.Status = "running"
@@ -1439,7 +1436,7 @@ func (w *Watchdog) completePendingTransition(ctx context.Context, st *config.Ses
 			if w.Cfg.IdleTimeoutSec <= 0 {
 				w.Cfg.IdleTimeoutSec = config.DefaultCancelIdleSec
 			}
-			w.enterIdle(ctx, st, "replace launch failed; holding VM for inspection", config.MaxFailureIdleCapSec)
+			w.enterIdle(ctx, st, "replace launch failed; holding VM for inspection")
 			ack.OK = false
 			ack.Error = err.Error()
 			ack.VMState = st.VMState
@@ -1473,7 +1470,7 @@ func (w *Watchdog) completePendingTransition(ctx context.Context, st *config.Ses
 		_, _ = w.Store.SetQueuePaused(false, "")
 		launched, err := w.tryPopAndLaunchQueued(ctx, st)
 		if err != nil {
-			w.enterIdle(ctx, st, "next queued job failed to launch after cancel", config.MaxFailureIdleCapSec)
+			w.enterIdle(ctx, st, "next queued job failed to launch after cancel")
 			ack.OK = false
 			ack.Error = err.Error()
 			ack.VMState = st.VMState
@@ -1502,7 +1499,7 @@ func (w *Watchdog) completePendingTransition(ctx context.Context, st *config.Ses
 		w.Cfg.IdleTimeoutSec = config.DefaultCancelIdleSec
 		_ = w.Store.SaveConfig(w.Cfg)
 	}
-	w.enterIdle(ctx, st, "active job cancelled; VM kept warm", 0)
+	w.enterIdle(ctx, st, "active job cancelled; VM kept warm")
 	w.notify("Job Cancelled — Holding VM Idle", fmt.Sprintf("Stopped job on %q (synced=%v); holding VM warm until %s.", w.Cfg.Session, doSync, w.idleExpiresAt.Format("15:04:05")), notify.LevelInfo)
 	ack.OK = true
 	ack.VMState = st.VMState
@@ -1652,7 +1649,7 @@ func (w *Watchdog) processControlCommands(ctx context.Context, st *config.Sessio
 					_, _ = w.Store.ClearQueue()
 				}
 				if cmd.IdleTimeoutSec != nil && *cmd.IdleTimeoutSec > 0 {
-					w.enterIdle(ctx, st, "idle timeout updated on cancel", 0)
+					w.enterIdle(ctx, st, "idle timeout updated on cancel")
 				}
 				w.refreshQueueMeta(st)
 				_ = w.Store.SaveState(st)
@@ -1928,7 +1925,7 @@ func (w *Watchdog) attachToLiveVM(ctx context.Context, prevState *config.Session
 		w.logf("attached to warm idle VM %s with %d pending queued job(s) — starting next queued job", w.Cfg.Session, len(q.Jobs))
 		return true, false, nil
 	}
-	w.enterIdle(ctx, st, "attached to warm idle VM", 0)
+	w.enterIdle(ctx, st, "attached to warm idle VM")
 	w.notify("Attached to Idle VM", fmt.Sprintf("Session %q attached to warm idle %s (expires %s).", w.Cfg.Session, dashEmpty(st.GPUName), w.idleExpiresAt.Format("15:04:05")), notify.LevelInfo)
 	return true, false, nil
 }
@@ -2381,7 +2378,7 @@ func (w *Watchdog) Run(ctx context.Context) (int, error) {
 						st.LastError = qErr.Error()
 						w.refreshQueueMeta(st)
 						if w.Cfg.IdleTimeoutSec > 0 {
-							w.enterIdle(ctx, st, "queued job launch failed; holding VM for inspection", config.MaxFailureIdleCapSec)
+							w.enterIdle(ctx, st, "queued job launch failed; holding VM for inspection")
 							w.notify("Queued Job Launch Failed", fmt.Sprintf("Previous job succeeded, but next queued job failed to launch (%v). Holding VM warm.", qErr), notify.LevelWarning)
 							continue
 						}
@@ -2393,7 +2390,7 @@ func (w *Watchdog) Run(ctx context.Context) (int, error) {
 
 					// No queued job to run: hold warm if --idle-timeout > 0, else legacy --keep or auto-stop!
 					if w.Cfg.IdleTimeoutSec > 0 {
-						w.enterIdle(ctx, st, "job exited 0; awaiting next job or idle timeout", 0)
+						w.enterIdle(ctx, st, "job exited 0; awaiting next job or idle timeout")
 						w.notify("Completed — Holding VM Idle", fmt.Sprintf("Job exited 0 (restarts=%d). Holding %s warm for %s (expires %s).", st.Restarts, dashEmpty(st.GPUName), config.FormatDurationSec(st.IdleTimeoutSec), w.idleExpiresAt.Format("15:04:05")), notify.LevelSuccess)
 						continue
 					}
@@ -2455,8 +2452,7 @@ func (w *Watchdog) Run(ctx context.Context) (int, error) {
 				w.refreshQueueMeta(st)
 
 				if w.Cfg.IdleTimeoutSec > 0 {
-					// Cap post-failure idle hold at min(idle_timeout, 15m) for billing safety.
-					w.enterIdle(ctx, st, fmt.Sprintf("job exited %d; holding VM for inspection (capped 15m)", rc), config.MaxFailureIdleCapSec)
+					w.enterIdle(ctx, st, fmt.Sprintf("job exited %d; holding VM for inspection", rc))
 					w.notify("Job Failed — Holding VM Idle", fmt.Sprintf("Job exited %d (workdir synced, queue paused). Holding VM warm for %s (expires %s).\nTail: %s",
 						rc, config.FormatDurationSec(st.IdleTimeoutSec), w.idleExpiresAt.Format("15:04:05"), truncate(lastLine(lastLogTail), 140)), notify.LevelError)
 					continue

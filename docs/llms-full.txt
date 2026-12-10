@@ -201,7 +201,7 @@ Provision (or attach to) a Colab VM, upload code, restore workdir from Drive, ru
 | `--max-restarts` | `10` | Max automatic VM reprovisions/restarts before alerting & failing |
 | `--retry-nonzero` | `false` | Also retry if `--cmd` exits with a non-zero exit code (default: stop & alert immediately to avoid burning CUs on code bugs) |
 | `--continue-on-error` | `false` | Continue running subsequent queued jobs even if a job exits non-zero (default: fail-stop & pause queue) |
-| `--idle-timeout` | `0` *(or `$COLAB_IDLE_TIMEOUT`)* | Keep VM warm with active heartbeats after job exits until TTL (e.g. `20m`, `30m`, `1h`), then auto-stop to `0.00/hr`. Values `> 60m` require `--allow-long-idle`. Post-failure idle is capped at `min(idle_timeout, 15m)`. |
+| `--idle-timeout` | `0` *(or `$COLAB_IDLE_TIMEOUT`)* | Keep VM warm with active heartbeats after job exits (zero or non-zero) until TTL (e.g. `20m`, `30m`, `1h`), then auto-stop to `0.00/hr`. Values `> 60m` require `--allow-long-idle`. |
 | `--allow-long-idle` | `false` | Confirm allowing `--idle-timeout > 60m` |
 | `--replace` | `false` | If a job is already running on this session, gracefully stop & replace it on the same VM |
 | `--attach-if-running` | `false` | If no local watchdog is running but remote `tmux job` is alive, attach seamlessly without interrupting it |
@@ -242,7 +242,7 @@ Run multi-stage pipelines sequentially on the exact same acquired GPU VM:
 - `queue rm -s <session> <job-id>` — removes one pending job and its staged snapshot.
 - `queue clear -s <session>` — removes all pending jobs.
 - `queue resume -s <session>` — unpauses a fail-stopped queue and immediately launches the next job if idle.
-- **Fail-stop safety:** If a job exits non-zero, the queue pauses automatically (unless `--continue-on-error`) and enters a capped `min(idle_timeout, 15m)` inspection hold (or stops immediately if `--idle-timeout 0`).
+- **Fail-stop safety:** If a job exits non-zero, the queue pauses automatically (unless `--continue-on-error`) and holds the VM warm for the full configured `--idle-timeout` so you can inspect or hot-replace on the same GPU (or stops immediately if `--idle-timeout 0`).
 
 ### `colab-runner hold -s <session> --idle-timeout <dur> | --release`
 Set or extend the warm-idle hold timeout on a live session (e.g. `colab-runner hold -s exp --idle-timeout 30m`), or pass `--release` (`--idle-timeout 0`) to stop holding and immediately terminate if idle.

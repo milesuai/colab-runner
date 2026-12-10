@@ -513,7 +513,7 @@ func TestWatchdogSequentialQueueReusesSameVM(t *testing.T) {
 	}
 }
 
-func TestWatchdogFailStopQueuePausesAndCapsIdleAt15m(t *testing.T) {
+func TestWatchdogFailStopQueuePausesAndHonorsConfiguredIdleTimeout(t *testing.T) {
 	now := time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC)
 	client := &fakeClient{
 		existsQueue: []struct{ exists, uncertain bool }{{false, false}},
@@ -522,38 +522,120 @@ func TestWatchdogFailStopQueuePausesAndCapsIdleAt15m(t *testing.T) {
 			func(string) colab.CmdResult {
 				return probeOK(colab.ProbeResult{Heartbeat: true, JobAlive: false, Restored: true, StatusRun: "run-001", ExitCode: intPtr(2), LogTail: "OOM"})
 			},
+			// Heartbeat while idle after 20m (must STILL be alive — NOT prematurely stopped at 15m!)
+			func(string) colab.CmdResult {
+				return probeOK(colab.ProbeResult{Heartbeat: true, JobAlive: false, SyncAlive: true, Restored: true})
+			},
 		},
 	}
 
-	wd, _, _ := makeTestWatchdog(t, client, func(c *config.RunConfig) {
-		c.IdleTimeoutSec = 3600 // 60m configured -> MUST cap to 15m (900s) on failure
+	wd, _, logBuf := makeTestWatchdog(t, client, func(c *config.RunConfig) {
+		c.IdleTimeoutSec = 3600 // 60m configured -> MUST honor full 60m (3600s) on failure
 	})
 	_, _ = wd.Store.EnqueueJob(config.JobSpec{ID: "q-next", Cmd: "python downstream.py"})
 	wd.NowFn = func() time.Time { return now }
 	ticks := 0
 	wd.SleepFn = func(_ context.Context, _ time.Duration) bool {
 		ticks++
-		if ticks == 2 {
-			// Verify idle TTL was capped to 15m (900s) and queue was paused before expiring
+		switch ticks {
+		case 2:
+			// Verify full 60m (3600s) idle TTL was honored and queue was paused.
 			st, _ := wd.Store.LoadState()
-			if st.VMState != "idle" || st.IdleTimeoutSec != 900 || !st.QueuePaused {
-				t.Errorf("expected idle capped at 900s with paused queue, got vm=%s ttl=%d paused=%v", st.VMState, st.IdleTimeoutSec, st.QueuePaused)
+			if st.VMState != "idle" || st.IdleTimeoutSec != 3600 || !st.QueuePaused {
+				t.Errorf("expected idle honored at 3600s with paused queue, got vm=%s ttl=%d paused=%v", st.VMState, st.IdleTimeoutSec, st.QueuePaused)
 			}
-			now = now.Add(16 * time.Minute)
+			// Advance 20m: must NOT stop the VM!
+			now = now.Add(20 * time.Minute)
+		case 3:
+			if client.stopCalls != 0 {
+				t.Errorf("VM must still be held warm at 20m (<60m configured); stopCalls=%d", client.stopCalls)
+			}
+			// Now advance past the full 60m TTL.
+			now = now.Add(45 * time.Minute)
 		}
 		return true
 	}
 
 	rc, err := wd.Run(context.Background())
 	if err != nil || rc != 2 {
-		t.Fatalf("expected rc=2 err=nil, got rc=%d err=%v", rc, err)
+		t.Fatalf("expected rc=2 err=nil, got rc=%d err=%v\nlog:\n%s", rc, err, logBuf.String())
 	}
 	if len(client.bootstrapScripts) != 1 {
 		t.Fatalf("downstream queued job must NOT run after fail-stop; bootstraps=%d", len(client.bootstrapScripts))
 	}
+	if strings.Contains(logBuf.String(), "capped 15m") {
+		t.Fatalf("must not silently cap post-failure idle at 15m:\n%s", logBuf.String())
+	}
 	q, _ := wd.Store.LoadQueue()
 	if !q.Paused || len(q.Jobs) != 1 {
 		t.Fatalf("expected queue paused with 1 remaining job, got %+v", q)
+	}
+}
+
+func TestWatchdogFailStopHonorsLongIdle10hAndAllowsHotReplace(t *testing.T) {
+	now := time.Date(2026, 12, 10, 5, 30, 0, 0, time.UTC)
+	var wd *Watchdog
+	client := &fakeClient{
+		existsQueue: []struct{ exists, uncertain bool }{{false, false}},
+		execHandlers: []func(string) colab.CmdResult{
+			// Job 1 hits transient CUDA OOM (exit 1)
+			func(string) colab.CmdResult {
+				return probeOK(colab.ProbeResult{Heartbeat: true, JobAlive: false, Restored: true, StatusRun: "run-001", ExitCode: intPtr(1), LogTail: "torch.OutOfMemoryError"})
+			},
+			// Still alive in warm idle 4 hours later -> user hot-replaces on the same GPU VM!
+			func(string) colab.CmdResult {
+				_ = wd.Store.WriteCommand(&config.ControlCommand{
+					ID:     "cmd-fix-oom",
+					Action: config.ActionReplace,
+					Job:    &config.JobSpec{ID: "j-fix", Cmd: "python train.py --batch-size 4"},
+				})
+				return probeOK(colab.ProbeResult{Heartbeat: true, JobAlive: false, SyncAlive: true, Restored: true})
+			},
+			// Fixed replacement job completes cleanly!
+			func(string) colab.CmdResult {
+				return probeOK(colab.ProbeResult{Heartbeat: true, JobAlive: false, Restored: true, StatusRun: wd.Cfg.RunID, ExitCode: intPtr(0)})
+			},
+		},
+	}
+
+	var logBuf *bytes.Buffer
+	wd, _, logBuf = makeTestWatchdog(t, client, func(c *config.RunConfig) {
+		c.IdleTimeoutSec = 10 * 3600 // 10h via --allow-long-idle
+		c.AllowLongIdle = true
+	})
+	_, _ = wd.Store.EnqueueJob(config.JobSpec{ID: "q-stage2", Cmd: "python stage2.py"})
+	wd.NowFn = func() time.Time { return now }
+	ticks := 0
+	wd.SleepFn = func(_ context.Context, _ time.Duration) bool {
+		ticks++
+		switch ticks {
+		case 2:
+			st, _ := wd.Store.LoadState()
+			if st.VMState != "idle" || st.IdleTimeoutSec != 36000 || !st.QueuePaused {
+				t.Errorf("expected 10h (36000s) idle hold with paused queue after OOM, got vm=%s ttl=%d paused=%v", st.VMState, st.IdleTimeoutSec, st.QueuePaused)
+			}
+			// Simulate 4 hours passing overnight (far beyond old 15m cap, well within 10h).
+			now = now.Add(4 * time.Hour)
+		case 5:
+			// After replacement job finishes cleanly, expire the 10h idle hold.
+			now = now.Add(11 * time.Hour)
+		}
+		return true
+	}
+
+	rc, err := wd.Run(context.Background())
+	if err != nil || rc != 0 {
+		t.Fatalf("expected clean hot-replace recovery during 10h post-failure idle hold, got rc=%d err=%v\nlog:\n%s", rc, err, logBuf.String())
+	}
+	if client.newCalls != 1 {
+		t.Fatalf("expected zero reprovisions (same warm VM reused after 4h); newCalls=%d", client.newCalls)
+	}
+	if len(client.bootstrapScripts) != 2 {
+		t.Fatalf("expected 2 bootstraps (initial OOM job + hot-replaced fix); got %d", len(client.bootstrapScripts))
+	}
+	ack, ok, _ := wd.Store.ReadAck("cmd-fix-oom")
+	if !ok || !ack.OK || ack.JobID != "j-fix" {
+		t.Fatalf("expected OK replace ack after 4h post-failure idle hold, got ack=%+v ok=%v", ack, ok)
 	}
 }
 
@@ -912,7 +994,7 @@ func TestWatchdogReplaceSyncErrorNeverRelaunchesOldJob(t *testing.T) {
 			},
 			// Poll 2 (now idle): verify VM stays warm in idle and never relaunches old job
 			func(string) colab.CmdResult {
-				now = now.Add(20 * time.Minute) // expire capped 15m idle hold cleanly
+				now = now.Add(20 * time.Minute) // expire default 15m idle hold cleanly
 				return probeOK(colab.ProbeResult{Heartbeat: true, JobAlive: false, SyncAlive: true, Restored: true})
 			},
 		},

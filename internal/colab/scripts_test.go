@@ -360,3 +360,13 @@ func TestGeneratedProbeAndDetachedStopExecuteEndToEnd(t *testing.T) {
 		t.Fatalf("expected idempotent phase=done, got st=%+v err=%v", st2, err)
 	}
 }
+
+func TestNewExecClientSingleShotAssignDefault(t *testing.T) {
+	c := NewExecClient()
+	if c.AssignRetries != 0 {
+		t.Fatalf("expected single-shot AssignRetries=0 by default (avoids 3x 108s colab new stalls), got %d", c.AssignRetries)
+	}
+	if c.RequestTimeout != 60 {
+		t.Fatalf("expected RequestTimeout=60, got %d", c.RequestTimeout)
+	}
+}

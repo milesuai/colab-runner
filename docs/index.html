@@ -439,10 +439,11 @@ for step in range(start_step, total_steps):
               <tr><td><code>--gpu</code></td><td><code>""</code> (CPU)</td><td>GPU or comma-separated fallback list: <code>T4</code>, <code>L4</code>, <code>G4</code>, <code>A100</code>, <code>H100</code>.</td></tr>
               <tr><td><code>--tpu</code></td><td><code>""</code></td><td>TPU accelerator (<code>v5e1</code>, <code>v6e1</code>).</td></tr>
               <tr><td><code>--high-mem</code></td><td><code>false</code></td><td>Request High-RAM VM shape (avoid on scarce A100/H100 unless needed).</td></tr>
-              <tr><td><code>--min-vram-gb</code></td><td><code>0</code></td><td>Reject &amp; retry VM if <code>nvidia-smi</code> reports less than N GiB VRAM (fails fast on live-VM attach unless <code>--reprovision</code>).</td></tr>
+              <tr><td><code>--min-vram-gb</code></td><td><code>0</code></td><td>Reject &amp; retry VM if <code>nvidia-smi</code> reports less than N GiB VRAM (repeatedly mismatched fallback GPUs auto-cool down 2→4→8 rounds; fails fast on live-VM attach unless <code>--reprovision</code>).</td></tr>
               <tr><td><code>--reprovision</code></td><td><code>false</code></td><td>Allow tearing down and reprovisioning an existing live VM if it fails <code>--gpu</code> / <code>--min-vram-gb</code>.</td></tr>
               <tr><td><code>--acquire-retries</code></td><td><code>20</code></td><td>Max GPU acquisition retry rounds (<code>0</code> = retry indefinitely until stopped).</td></tr>
-              <tr><td><code>--acquire-interval</code></td><td><code>30</code></td><td>Base wait seconds between retries (backs off linearly up to <code>120 s</code>).</td></tr>
+              <tr><td><code>--acquire-interval</code></td><td><code>30</code></td><td>Base wait seconds between retries (elapsed-aware: short 10–15 s breather after slow 30 s+ rounds; backs off up to <code>120 s</code> on fast errors).</td></tr>
+              <tr><td><code>--acquire-parallel</code></td><td><code>false</code></td><td>Race fallback <code>--gpu</code> candidates concurrently (e.g. <code>G4,H100,A100:high-mem</code>), keeping the highest-priority match and stopping extras.</td></tr>
               <tr><td><code>--bootstrap-timeout</code></td><td><code>600</code></td><td>Max seconds for remote bootstrap/setup <code>colab exec</code> before timing out (retried once on transient drops).</td></tr>
               <tr><td><code>--heartbeat-interval</code></td><td><code>300</code></td><td>Max seconds between Jupyter kernel keep-alive heartbeats.</td></tr>
               <tr><td><code>--sync-interval</code></td><td><code>300</code></td><td>Seconds between VM-side periodic <code>flock</code>-locked <code>rclone sync</code> runs.</td></tr>

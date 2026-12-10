@@ -48,16 +48,21 @@ type ExecClient struct {
 	AssignRetries  int
 	RetryBackoff   int
 	StateRoot      string        // per-session lock directory root (default ~/.local/state/colab-runner; empty disables locking)
+	LockSession    string        // optional logical session dir name for exec.lock (defaults to the target colab session)
 	LockWait       time.Duration // max time to wait for per-session exec.lock before returning ErrExecLockBusy
 }
 
 func NewExecClient() *ExecClient {
 	return &ExecClient{
 		RequestTimeout: 60,
-		AssignRetries:  2,
-		RetryBackoff:   5,
-		StateRoot:      config.DefaultStateRoot(),
-		LockWait:       45 * time.Second,
+		// Single-shot per `colab new` call by default: Colab takes ~30s per 503 POST,
+		// so internal retries (2 -> 3 POSTs = ~108s/GPU) multiply dead time when
+		// colab-runner's own acquireVM loop already rotates GPUs and retries cleanly.
+		// Users can still override via COLAB_CLI_ASSIGN_RETRIES env var.
+		AssignRetries: 0,
+		RetryBackoff:  5,
+		StateRoot:     config.DefaultStateRoot(),
+		LockWait:      45 * time.Second,
 	}
 }
 
@@ -243,8 +248,12 @@ func (c *ExecClient) Upload(ctx context.Context, session, localPath, remotePath 
 }
 
 func (c *ExecClient) ExecPython(ctx context.Context, session, code string, kernelTimeoutSec int) CmdResult {
-	if c.StateRoot != "" && session != "" {
-		lockPath := filepath.Join(c.StateRoot, session, "exec.lock")
+	lockSess := c.LockSession
+	if lockSess == "" {
+		lockSess = session
+	}
+	if c.StateRoot != "" && lockSess != "" {
+		lockPath := filepath.Join(c.StateRoot, lockSess, "exec.lock")
 		wait := c.LockWait
 		if wait <= 0 {
 			wait = 45 * time.Second

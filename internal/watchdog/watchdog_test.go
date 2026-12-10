@@ -20,28 +20,40 @@ import (
 )
 
 type fakeClient struct {
-	mu               sync.Mutex
-	newCalls         int
-	newGPUs          []string
-	newResults       []colab.CmdResult
-	stopCalls        int
-	stopJobOnlyCalls int
-	startStopScripts []string
-	pollStopCalls    int
-	stopOpHandlers   []func(code string) colab.CmdResult
-	stopOpIdx        int
-	bootstrapScripts []string
-	uploadCalls      int
-	existsQueue      []struct{ exists, uncertain bool }
-	execHandlers     []func(code string) colab.CmdResult
-	execIdx          int
+	mu                sync.Mutex
+	newCalls          int
+	newGPUs           []string
+	newHighMems       []bool
+	newResults        []colab.CmdResult
+	newSessionFn      func(ctx context.Context, session, gpu, tpu string, highMem bool) colab.CmdResult
+	gpuCheckFn        func(session string) colab.CmdResult
+	stopCalls         int
+	stoppedSessions   []string
+	stopJobOnlyCalls  int
+	startStopScripts  []string
+	pollStopCalls     int
+	stopOpHandlers    []func(code string) colab.CmdResult
+	stopOpIdx         int
+	bootstrapScripts  []string
+	bootstrapSessions []string
+	probeSessions     []string
+	uploadCalls       int
+	existsQueue       []struct{ exists, uncertain bool }
+	execHandlers      []func(code string) colab.CmdResult
+	execIdx           int
 }
 
-func (f *fakeClient) NewSession(_ context.Context, _, gpu, _ string, _ bool) colab.CmdResult {
+func (f *fakeClient) NewSession(ctx context.Context, session, gpu, tpu string, highMem bool) colab.CmdResult {
 	f.mu.Lock()
-	defer f.mu.Unlock()
 	f.newCalls++
 	f.newGPUs = append(f.newGPUs, gpu)
+	f.newHighMems = append(f.newHighMems, highMem)
+	fn := f.newSessionFn
+	if fn != nil {
+		f.mu.Unlock()
+		return fn(ctx, session, gpu, tpu, highMem)
+	}
+	defer f.mu.Unlock()
 	if len(f.newResults) > 0 {
 		res := f.newResults[0]
 		f.newResults = f.newResults[1:]
@@ -50,10 +62,11 @@ func (f *fakeClient) NewSession(_ context.Context, _, gpu, _ string, _ bool) col
 	return colab.CmdResult{ExitCode: 0, Stdout: "Session READY."}
 }
 
-func (f *fakeClient) StopSession(_ context.Context, _ string) colab.CmdResult {
+func (f *fakeClient) StopSession(_ context.Context, session string) colab.CmdResult {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.stopCalls++
+	f.stoppedSessions = append(f.stoppedSessions, session)
 	return colab.CmdResult{ExitCode: 0, Stdout: "Session terminated."}
 }
 
@@ -83,11 +96,12 @@ func (f *fakeClient) Upload(_ context.Context, _, _, _ string) colab.CmdResult {
 	return colab.CmdResult{ExitCode: 0}
 }
 
-func (f *fakeClient) ExecPython(_ context.Context, _, code string, _ int) colab.CmdResult {
+func (f *fakeClient) ExecPython(_ context.Context, session, code string, _ int) colab.CmdResult {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if strings.Contains(code, "BOOTSTRAP_OK") {
 		f.bootstrapScripts = append(f.bootstrapScripts, code)
+		f.bootstrapSessions = append(f.bootstrapSessions, session)
 		return colab.CmdResult{ExitCode: 0, Stdout: "[bootstrap] started tmux session 'job'.\nBOOTSTRAP_OK\n"}
 	}
 	if strings.Contains(code, "JOB_STOP_OK") {
@@ -114,6 +128,9 @@ func (f *fakeClient) ExecPython(_ context.Context, _, code string, _ int) colab.
 		}
 		return stopOpOK(colab.StopOpStatus{Phase: "done", JobAlive: false, SyncAlive: true})
 	}
+	if strings.Contains(code, "COLAB_RUNNER_GPU=") && f.gpuCheckFn != nil {
+		return f.gpuCheckFn(session)
+	}
 	if strings.Contains(code, "COLAB_RUNNER_GPU=") && f.execIdx < len(f.execHandlers) {
 		h := f.execHandlers[f.execIdx]
 		f.execIdx++
@@ -122,6 +139,7 @@ func (f *fakeClient) ExecPython(_ context.Context, _, code string, _ int) colab.
 	if strings.Contains(code, "COLAB_RUNNER_GPU=") {
 		return colab.CmdResult{ExitCode: 0, Stdout: `COLAB_RUNNER_GPU={"has_gpu":true,"name":"NVIDIA L4","vram_mib":23034}` + "\n"}
 	}
+	f.probeSessions = append(f.probeSessions, session)
 	if f.execIdx < len(f.execHandlers) {
 		h := f.execHandlers[f.execIdx]
 		f.execIdx++
@@ -1753,5 +1771,281 @@ func TestAcquireVMLogsBottomExceptionAndWritesLastErrorLog(t *testing.T) {
 		!strings.Contains(full, "assign_runtime(gpu='g4', high_mem=True)") ||
 		!strings.Contains(full, "ColabAPIError: HTTP 503 Service Unavailable: backend G4 pool exhausted") {
 		t.Fatalf("expected full untruncated traceback in last_error.log, got:\n%s", full)
+	}
+}
+
+func TestComputeAcquireWaitSecElapsedAware(t *testing.T) {
+	// Fast instant failure (<25s, e.g. 412/429): preserves linear backoff up to 120s.
+	if got := computeAcquireWaitSec(30, 1, 1*time.Second); got != 29 {
+		t.Fatalf("fast attempt 1 = %d, want 29", got)
+	}
+	if got := computeAcquireWaitSec(30, 2, 1*time.Second); got != 59 {
+		t.Fatalf("fast attempt 2 = %d, want 59", got)
+	}
+	if got := computeAcquireWaitSec(30, 5, 1*time.Second); got != 119 {
+		t.Fatalf("fast attempt 5 = %d, want 119", got)
+	}
+
+	// Slow server-paced round (33s, e.g. single-shot 503 parallel race): short 15s breather, NOT 120s!
+	if got := computeAcquireWaitSec(30, 10, 33*time.Second); got != 15 {
+		t.Fatalf("slow 33s round attempt 10 = %d, want 15", got)
+	}
+
+	// Very slow sequential round (93s): short 10s breather, NOT 120s!
+	if got := computeAcquireWaitSec(30, 10, 93*time.Second); got != 10 {
+		t.Fatalf("very slow 93s round attempt 10 = %d, want 10", got)
+	}
+
+	// Explicit long --acquire-interval 180 measured from round start.
+	if got := computeAcquireWaitSec(180, 1, 33*time.Second); got != 147 {
+		t.Fatalf("explicit 180s interval after 33s = %d, want 147", got)
+	}
+
+	// Explicit short --acquire-interval 5 stays bounded at 5s.
+	if got := computeAcquireWaitSec(5, 3, 31*time.Second); got != 5 {
+		t.Fatalf("short 5s interval after 31s = %d, want 5", got)
+	}
+}
+
+func TestParseGPUCandidateSpecsAndHighMemModifier(t *testing.T) {
+	specs := parseGPUCandidateSpecs("G4, H100, A100:high-mem, T4:hm", false)
+	if len(specs) != 4 {
+		t.Fatalf("len=%d, want 4", len(specs))
+	}
+	if specs[0].Name != "G4" || specs[0].HighMem || specs[0].OrigIdx != 0 {
+		t.Fatalf("spec[0]=%+v", specs[0])
+	}
+	if specs[1].Name != "H100" || specs[1].HighMem || specs[1].OrigIdx != 1 {
+		t.Fatalf("spec[1]=%+v", specs[1])
+	}
+	if specs[2].Name != "A100" || !specs[2].HighMem || specs[2].OrigIdx != 2 {
+		t.Fatalf("spec[2]=%+v", specs[2])
+	}
+	if specs[3].Name != "T4" || !specs[3].HighMem || specs[3].OrigIdx != 3 {
+		t.Fatalf("spec[3]=%+v", specs[3])
+	}
+	if err := CheckGPURequirements("NVIDIA A100-SXM4-80GB", 80.0, "G4,H100,A100:high-mem", 75); err != nil {
+		t.Fatalf("expected A100:high-mem to match 80GB A100: %v", err)
+	}
+}
+
+func TestAcquireVMAdaptiveMismatchCooldown(t *testing.T) {
+	// Round 1: G4=503, A100=OK -> 40GB (mismatch #1 -> cooldown 2 rounds, skip rounds 2 & 3, next eligible round 4)
+	// Round 2: G4=503 (A100 skipped!)
+	// Round 3: G4=503 (A100 skipped!)
+	// Round 4: G4=503, A100=OK -> 40GB (mismatch #2 -> cooldown 4 rounds, next eligible round 9)
+	// Round 5: G4=OK -> 95.6 GiB G4 (WINNER!)
+	client := &fakeClient{
+		existsQueue: []struct{ exists, uncertain bool }{{false, false}},
+		newResults: []colab.CmdResult{
+			{ExitCode: 1, Stderr: "503 Service Unavailable"}, // R1 G4
+			{ExitCode: 0, Stdout: "Session READY."},          // R1 A100 (40GB mismatch #1)
+			{ExitCode: 1, Stderr: "503 Service Unavailable"}, // R2 G4
+			{ExitCode: 1, Stderr: "503 Service Unavailable"}, // R3 G4
+			{ExitCode: 1, Stderr: "503 Service Unavailable"}, // R4 G4
+			{ExitCode: 0, Stdout: "Session READY."},          // R4 A100 (40GB mismatch #2)
+			{ExitCode: 0, Stdout: "Session READY."},          // R5 G4 (WINNER!)
+		},
+		execHandlers: []func(string) colab.CmdResult{
+			// R1 A100 GPU check: 40GB
+			func(string) colab.CmdResult {
+				return colab.CmdResult{ExitCode: 0, Stdout: `COLAB_RUNNER_GPU={"has_gpu":true,"name":"NVIDIA A100-SXM4-40GB","vram_mib":40960}` + "\n"}
+			},
+			// R4 A100 GPU check: 40GB again
+			func(string) colab.CmdResult {
+				return colab.CmdResult{ExitCode: 0, Stdout: `COLAB_RUNNER_GPU={"has_gpu":true,"name":"NVIDIA A100-SXM4-40GB","vram_mib":40960}` + "\n"}
+			},
+			// R5 G4 GPU check: 95.6 GiB
+			func(string) colab.CmdResult {
+				return colab.CmdResult{ExitCode: 0, Stdout: `COLAB_RUNNER_GPU={"has_gpu":true,"name":"NVIDIA RTX PRO 6000 Blackwell Server Edition","vram_mib":97887}` + "\n"}
+			},
+			// Job completes cleanly
+			func(string) colab.CmdResult {
+				return probeOK(colab.ProbeResult{Heartbeat: true, JobAlive: false, Restored: true, StatusRun: "run-001", ExitCode: intPtr(0)})
+			},
+		},
+	}
+
+	wd, _, logBuf := makeTestWatchdog(t, client, func(c *config.RunConfig) {
+		c.GPU = "G4,A100"
+		c.MinVRAMGB = 75
+		c.AcquireRetries = 10
+	})
+
+	rc, err := wd.Run(context.Background())
+	if err != nil || rc != 0 {
+		t.Fatalf("expected clean G4 acquisition with A100 cooldown, got rc=%d err=%v\nlog:\n%s", rc, err, logBuf.String())
+	}
+
+	wantGPUs := []string{"G4", "A100", "G4", "G4", "G4", "A100", "G4"}
+	if strings.Join(client.newGPUs, ",") != strings.Join(wantGPUs, ",") {
+		t.Fatalf("newGPUs = %v, want %v\nlog:\n%s", client.newGPUs, wantGPUs, logBuf.String())
+	}
+	if client.stopCalls != 3 { // 2 rejected A100-40GB + 1 final auto-stop
+		t.Fatalf("expected 3 stop calls (2 rejected A100 + 1 auto-stop), got %d", client.stopCalls)
+	}
+	logStr := logBuf.String()
+	if !strings.Contains(logStr, `cooling down gpu="A100" for 2 round(s)`) ||
+		!strings.Contains(logStr, `cooling down gpu="A100" for 4 round(s)`) {
+		t.Fatalf("expected adaptive cooldown logs for A100, got:\n%s", logStr)
+	}
+	if !strings.Contains(logStr, "A100:high-mem") {
+		t.Fatalf("expected one-time A100:high-mem hint after Standard 40GB mismatch, got:\n%s", logStr)
+	}
+}
+
+func TestAcquireVMParallelRacesConcurrentlyPicksHighestPriorityAndStopsExtras(t *testing.T) {
+	// Synchronization barrier proves G4, H100, and A100 actually run concurrently!
+	allStarted := make(chan struct{})
+	var startedCount int
+	var startMu sync.Mutex
+
+	client := &fakeClient{
+		existsQueue: []struct{ exists, uncertain bool }{{false, false}},
+		newSessionFn: func(_ context.Context, session, gpu, _ string, _ bool) colab.CmdResult {
+			startMu.Lock()
+			startedCount++
+			if startedCount == 3 {
+				close(allStarted)
+			}
+			startMu.Unlock()
+			select {
+			case <-allStarted:
+			case <-time.After(3 * time.Second):
+				return colab.CmdResult{ExitCode: 1, Stderr: "racers did not execute concurrently!"}
+			}
+			// All 3 succeed, simulating simultaneous availability; A100 is 40GB, H100 & G4 both pass VRAM!
+			return colab.CmdResult{ExitCode: 0, Stdout: "Session READY."}
+		},
+		gpuCheckFn: func(session string) colab.CmdResult {
+			switch session {
+			case "testjob":
+				return colab.CmdResult{ExitCode: 0, Stdout: `COLAB_RUNNER_GPU={"has_gpu":true,"name":"NVIDIA RTX PRO 6000 Blackwell","vram_mib":97887}` + "\n"}
+			case "testjob-h100":
+				return colab.CmdResult{ExitCode: 0, Stdout: `COLAB_RUNNER_GPU={"has_gpu":true,"name":"NVIDIA H100 80GB HBM3","vram_mib":81559}` + "\n"}
+			case "testjob-a100":
+				return colab.CmdResult{ExitCode: 0, Stdout: `COLAB_RUNNER_GPU={"has_gpu":true,"name":"NVIDIA A100-SXM4-40GB","vram_mib":40960}` + "\n"}
+			default:
+				return colab.CmdResult{ExitCode: 1, Stderr: "unknown session " + session}
+			}
+		},
+		execHandlers: []func(string) colab.CmdResult{
+			func(string) colab.CmdResult {
+				return probeOK(colab.ProbeResult{Heartbeat: true, JobAlive: false, Restored: true, StatusRun: "run-001", ExitCode: intPtr(0)})
+			},
+		},
+	}
+
+	wd, _, logBuf := makeTestWatchdog(t, client, func(c *config.RunConfig) {
+		c.GPU = "G4,H100,A100"
+		c.MinVRAMGB = 75
+		c.AcquireParallel = true
+	})
+
+	rc, err := wd.Run(context.Background())
+	if err != nil || rc != 0 {
+		t.Fatalf("expected parallel race winner G4, got rc=%d err=%v\nlog:\n%s", rc, err, logBuf.String())
+	}
+
+	// Verify both extra/mismatched racers (testjob-a100 and testjob-h100) were stopped, plus final auto-stop on testjob.
+	stopped := make(map[string]int)
+	for _, s := range client.stoppedSessions {
+		stopped[s]++
+	}
+	if stopped["testjob-a100"] != 1 || stopped["testjob-h100"] != 1 || stopped["testjob"] != 1 {
+		t.Fatalf("expected testjob-a100, testjob-h100, and testjob each stopped once; got %v\nlog:\n%s", stopped, logBuf.String())
+	}
+	if len(client.bootstrapSessions) != 1 || client.bootstrapSessions[0] != "testjob" {
+		t.Fatalf("expected bootstrap on primary session 'testjob', got %v", client.bootstrapSessions)
+	}
+	if wd.Cfg.ColabSession != "" {
+		t.Fatalf("expected empty ColabSession when primary candidate won, got %q", wd.Cfg.ColabSession)
+	}
+}
+
+func TestAcquireVMParallelFallbackWinnerRoutesColabSessionCleanly(t *testing.T) {
+	client := &fakeClient{
+		existsQueue: []struct{ exists, uncertain bool }{{false, false}},
+		newSessionFn: func(_ context.Context, session, gpu, _ string, highMem bool) colab.CmdResult {
+			if gpu == "H100" {
+				return colab.CmdResult{ExitCode: 0, Stdout: "Session READY."}
+			}
+			if gpu == "A100" && !highMem {
+				return colab.CmdResult{ExitCode: 1, Stderr: "expected highMem=true for A100:high-mem"}
+			}
+			return colab.CmdResult{ExitCode: 1, Stderr: "503 Service Unavailable"}
+		},
+		gpuCheckFn: func(session string) colab.CmdResult {
+			if session != "testjob-h100" {
+				return colab.CmdResult{ExitCode: 1, Stderr: "unexpected gpu check on " + session}
+			}
+			return colab.CmdResult{ExitCode: 0, Stdout: `COLAB_RUNNER_GPU={"has_gpu":true,"name":"NVIDIA H100 80GB HBM3","vram_mib":81559}` + "\n"}
+		},
+		execHandlers: []func(string) colab.CmdResult{
+			func(string) colab.CmdResult {
+				return probeOK(colab.ProbeResult{Heartbeat: true, JobAlive: false, Restored: true, StatusRun: "run-001", ExitCode: intPtr(0)})
+			},
+		},
+	}
+
+	wd, _, logBuf := makeTestWatchdog(t, client, func(c *config.RunConfig) {
+		c.GPU = "G4,H100,A100:high-mem"
+		c.MinVRAMGB = 75
+		c.AcquireParallel = true
+	})
+
+	rc, err := wd.Run(context.Background())
+	if err != nil || rc != 0 {
+		t.Fatalf("expected fallback H100 parallel win, got rc=%d err=%v\nlog:\n%s", rc, err, logBuf.String())
+	}
+	if wd.Cfg.ColabSession != "testjob-h100" {
+		t.Fatalf("expected cfg.ColabSession=testjob-h100, got %q", wd.Cfg.ColabSession)
+	}
+	st, _ := wd.Store.LoadState()
+	if st == nil || st.ColabSession != "testjob-h100" {
+		t.Fatalf("expected state.ColabSession=testjob-h100, got %+v", st)
+	}
+	if len(client.bootstrapSessions) != 1 || client.bootstrapSessions[0] != "testjob-h100" {
+		t.Fatalf("expected bootstrap on testjob-h100, got %v", client.bootstrapSessions)
+	}
+	if len(client.probeSessions) == 0 || client.probeSessions[0] != "testjob-h100" {
+		t.Fatalf("expected probes on testjob-h100, got %v", client.probeSessions)
+	}
+	if len(client.stoppedSessions) != 1 || client.stoppedSessions[0] != "testjob-h100" {
+		t.Fatalf("expected auto-stop on testjob-h100, got %v", client.stoppedSessions)
+	}
+}
+
+func TestAcquireVMParallelCancelReleasesAnyAcquiredVM(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	client := &fakeClient{
+		existsQueue: []struct{ exists, uncertain bool }{{false, false}},
+		newSessionFn: func(_ context.Context, session, gpu, _ string, _ bool) colab.CmdResult {
+			if gpu == "G4" {
+				// Simulate Ctrl-C arriving right as G4 finishes assigning!
+				cancel()
+				return colab.CmdResult{ExitCode: 0, Stdout: "Session READY."}
+			}
+			return colab.CmdResult{ExitCode: 1, Stderr: "503 Service Unavailable"}
+		},
+	}
+
+	wd, _, _ := makeTestWatchdog(t, client, func(c *config.RunConfig) {
+		c.GPU = "G4,H100"
+		c.AcquireParallel = true
+	})
+
+	_, err := wd.Run(ctx)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+	foundStop := false
+	for _, s := range client.stoppedSessions {
+		if s == "testjob" {
+			foundStop = true
+		}
+	}
+	if !foundStop {
+		t.Fatalf("expected acquired VM 'testjob' to be released on mid-race cancel; stopped=%v", client.stoppedSessions)
 	}
 }

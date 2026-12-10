@@ -175,13 +175,14 @@ Provision (or attach to) a Colab VM, upload code, restore workdir from Drive, ru
 | `--rerun-setup` | `false` | Force re-running `--setup` even when reusing a warm VM with unchanged manifests |
 | `--remote` | `gdrive:colab-work/<session>` | Any `rclone` remote path (`gdrive:`, `gcs:`, `r2:`, `b2:`, `s3:`) |
 | `--workdir` | `/content/work` | Remote working directory on VM NVMe |
-| `--gpu` | `""` *(CPU)* | GPU or comma-separated fallback list: `T4`, `L4`, `G4`, `A100`, `H100` (e.g. `A100,L4,T4`) |
+| `--gpu` | `""` *(CPU)* | GPU or comma-separated fallback list: `T4`, `L4`, `G4`, `A100`, `H100` (e.g. `G4,H100,A100:high-mem`; append `:high-mem`/`:hm` for per-GPU High-RAM) |
 | `--tpu` | `""` | TPU accelerator: `v5e1`, `v6e1` |
-| `--high-mem` | `false` | Request High-RAM shape (avoid on scarce `A100`/`H100` unless required) |
-| `--min-vram-gb` | `0` | Reject & retry VM if `nvidia-smi` reports `< N` GiB VRAM (e.g. `70` to force 80 GB A100); when attaching to an existing VM, fails fast without tearing it down unless `--reprovision` is passed |
+| `--high-mem` | `false` | Request High-RAM shape for all candidates (or use per-GPU `A100:high-mem` in `--gpu`) |
+| `--min-vram-gb` | `0` | Reject & retry VM if `nvidia-smi` reports `< N` GiB VRAM (e.g. `75` to reject 40 GB A100); repeatedly mismatched fallback GPUs auto-cool down (2→4→8 skipped rounds); when attaching to an existing VM, fails fast without tearing it down unless `--reprovision` is passed |
 | `--reprovision` | `false` | Explicitly allow tearing down and reprovisioning an existing live VM if it fails `--gpu` / `--min-vram-gb` |
 | `--acquire-retries` | `20` | Max GPU acquisition retry rounds (`0` = retry indefinitely until `Ctrl-C` / `stop`) |
-| `--acquire-interval` | `30` | Base wait seconds between acquisition retries (backs off linearly up to `120 s`) |
+| `--acquire-interval` | `30` | Base wait seconds between acquisition retries (elapsed-aware: short 10–15 s breather after slow 30 s+ server-paced rounds; backs off up to `120 s` on fast rejections) |
+| `--acquire-parallel` | `false` | Race fallback `--gpu` candidates concurrently (staggered 2 s, distinct Colab session names), keeping the highest-priority valid VM and immediately releasing extras |
 | `--bootstrap-timeout` | `600` | Max seconds for remote bootstrap/setup `colab exec` before timing out (retried once on transient socket drops) |
 | `--heartbeat-interval` | `300` | Max seconds between Jupyter kernel heartbeats |
 | `--sync-interval` | `300` | Seconds between VM-side periodic `rclone sync` runs |

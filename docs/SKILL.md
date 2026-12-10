@@ -69,11 +69,11 @@ colab-runner start -s <session> \
   --cmd "python3 -u train.py --epochs 3"
 ```
 
-### Guaranteeing an 80 GB A100
-Colab assigns 40 GB or 80 GB A100s randomly. Enforce 80 GB with `--min-vram-gb 70`:
+### Guaranteeing an 80 GB+ GPU (Fast Parallel Acquisition)
+Colab assigns 40 GB Standard A100s unless High-RAM is requested (`A100:high-mem`). Enforce 75+ GiB VRAM with `--min-vram-gb 75` and race multiple scarce pools concurrently with `--acquire-parallel` (automatic adaptive cooldown on repeated 40 GB mismatches):
 ```bash
 colab-runner start -s <session> \
-  --gpu A100 --min-vram-gb 70 --acquire-retries 0 --detach \
+  --gpu G4,H100,A100:high-mem --min-vram-gb 75 --acquire-parallel --acquire-retries 0 --detach \
   --git-repo . --git-ref HEAD \
   --cmd "python3 -u train.py"
 ```

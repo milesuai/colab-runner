@@ -40,6 +40,7 @@ var DefaultExcludes = []string{
 // RunConfig holds all settings for a supervised Colab session.
 type RunConfig struct {
 	Session             string   `json:"session"`
+	ColabSession        string   `json:"colab_session,omitempty"` // actual `colab` CLI session name (equals Session unless a parallel fallback racer won)
 	Cmd                 string   `json:"cmd"`
 	JobName             string   `json:"job_name,omitempty"`
 	Remote              string   `json:"remote"`
@@ -57,6 +58,7 @@ type RunConfig struct {
 	Reprovision         bool     `json:"reprovision,omitempty"`
 	AcquireRetries      int      `json:"acquire_retries"`
 	AcquireInterval     int      `json:"acquire_interval"`
+	AcquireParallel     bool     `json:"acquire_parallel,omitempty"`
 	BootstrapTimeoutSec int      `json:"bootstrap_timeout_sec,omitempty"`
 	HeartbeatInterval   int      `json:"heartbeat_interval"`
 	SyncInterval        int      `json:"sync_interval"`
@@ -78,6 +80,17 @@ type RunConfig struct {
 	SlackWebhook        string   `json:"slack_webhook,omitempty"`
 	Webhook             string   `json:"webhook,omitempty"`
 	RunID               string   `json:"run_id"`
+}
+
+// EffectiveColabSession returns the underlying `colab` CLI session name for this run.
+func (c *RunConfig) EffectiveColabSession() string {
+	if c == nil {
+		return ""
+	}
+	if strings.TrimSpace(c.ColabSession) != "" {
+		return strings.TrimSpace(c.ColabSession)
+	}
+	return c.Session
 }
 
 // DefaultSSHKey returns the dedicated Colab SSH key path (never touches other user keys).
@@ -282,6 +295,7 @@ type CachedProbe struct {
 // existing state.json files remain 100% compatible.
 type SessionState struct {
 	Session           string             `json:"session"`
+	ColabSession      string             `json:"colab_session,omitempty"`
 	RunID             string             `json:"run_id"`
 	Status            string             `json:"status"`             // starting, running, idle, replacing, cancelling, recovering, completed, failed, stopped, detached, cancelled
 	VMState           string             `json:"vm_state,omitempty"` // starting, running, idle, replacing, cancelling, recovering, stopping, stopped

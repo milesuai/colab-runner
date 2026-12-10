@@ -23,7 +23,7 @@ import (
 )
 
 var (
-	version = "0.3.3"
+	version = "0.3.4"
 	commit  = ""
 	date    = ""
 )
@@ -427,13 +427,14 @@ func cmdStart(args []string) error {
 	localDir := fs.String("local-dir", "", "Pack a local directory into 1 tar.gz (respecting .gitignore) and unpack into remote workdir")
 	gitRepo := fs.String("git-repo", "", "Export a local git repo via `git archive` at --git-ref (default HEAD) and upload as 1 tar.gz")
 	gitRef := fs.String("git-ref", "", "Git commit/branch/tag for `git archive` (defaults to HEAD when --git-repo is set; defaults --git-repo to '.')")
-	gpu := fs.String("gpu", "", "GPU accelerator or comma-separated fallback list (e.g. T4 or A100,L4,T4)")
+	gpu := fs.String("gpu", "", "GPU accelerator or comma-separated fallback list (e.g. T4 or G4,H100,A100:high-mem)")
 	tpu := fs.String("tpu", "", "TPU accelerator (v5e1, v6e1)")
 	highMem := fs.Bool("high-mem", false, "Request high-RAM machine shape")
 	minVRAM := fs.Float64("min-vram-gb", 0, "Reject & retry VM if assigned GPU has less than this many GiB VRAM (e.g. 70 to require 80GB A100)")
 	reprovision := fs.Bool("reprovision", false, "Allow tearing down and reprovisioning an existing live VM if it fails --gpu / --min-vram-gb")
 	acquireRetries := fs.Int("acquire-retries", 20, "Max VM/GPU acquisition retry rounds when capacity is unavailable (0 = retry indefinitely)")
-	acquireInterval := fs.Int("acquire-interval", 30, "Base wait seconds between GPU acquisition retries (backs off up to 120s)")
+	acquireInterval := fs.Int("acquire-interval", 30, "Base wait seconds between GPU acquisition retries (elapsed-aware; fast failures back off up to 120s)")
+	acquireParallel := fs.Bool("acquire-parallel", false, "Race fallback --gpu candidates concurrently (e.g. G4,H100,A100), keeping the highest-priority match and stopping extras")
 	bootstrapTimeout := fs.Int("bootstrap-timeout", config.DefaultBootstrapTimeout, "Max seconds for remote bootstrap/setup exec before timing out")
 	heartbeatSec := fs.Int("heartbeat-interval", 300, "Kernel heartbeat interval in seconds (keeps Colab alive 12-24h)")
 	syncSec := fs.Int("sync-interval", 300, "Periodic Drive sync interval in seconds")
@@ -700,6 +701,7 @@ func cmdStart(args []string) error {
 		Reprovision:         *reprovision,
 		AcquireRetries:      *acquireRetries,
 		AcquireInterval:     *acquireInterval,
+		AcquireParallel:     *acquireParallel,
 		BootstrapTimeoutSec: *bootstrapTimeout,
 		HeartbeatInterval:   *heartbeatSec,
 		SyncInterval:        *syncSec,
@@ -744,6 +746,7 @@ func cmdStart(args []string) error {
 
 	notifier := notify.New(cfg.Session, cfg.MacOSNotify, cfg.SlackWebhook, cfg.Webhook)
 	client := colab.NewExecClient()
+	client.LockSession = cfg.Session
 	wd := watchdog.New(cfg, store, client, notifier, out)
 	wd.ReplaceExistingOnAttach = *replaceFlag
 	wd.ReplaceNoSyncOnAttach = *noSync || *skipFinalSync
@@ -928,6 +931,7 @@ func cmdAttach(args []string) error {
 
 	notifier := notify.New(cfg.Session, cfg.MacOSNotify, cfg.SlackWebhook, cfg.Webhook)
 	client := colab.NewExecClient()
+	client.LockSession = cfg.Session
 	wd := watchdog.New(cfg, store, client, notifier, out)
 	wd.AttachOnly = true
 
@@ -1603,12 +1607,25 @@ func cmdStop(args []string) error {
 
 	notifier := notify.New(*session, macos, slack, wh)
 	client := colab.NewExecClient()
+	client.LockSession = *session
 	return watchdog.GracefulStopWithOptions(context.Background(), *session, store, client, notifier, watchdog.StopOptions{
 		DoSync:   doSync,
 		Force:    *forceFlag || *killNowFlag,
 		GraceSec: int(graceDur.Seconds()),
 		Timeout:  waitDur,
 	}, os.Stdout)
+}
+
+func resolveColabSession(cfg *config.RunConfig, st *config.SessionState, fallback string) string {
+	if st != nil && strings.TrimSpace(st.ColabSession) != "" {
+		return strings.TrimSpace(st.ColabSession)
+	}
+	if cfg != nil {
+		if eff := cfg.EffectiveColabSession(); eff != "" {
+			return eff
+		}
+	}
+	return fallback
 }
 
 func cmdStatus(args []string) error {
@@ -1633,8 +1650,12 @@ func cmdStatus(args []string) error {
 	q, _ := store.LoadQueue()
 	pid, alive := store.IsWatchdogAlive()
 
+	colabSess := resolveColabSession(cfg, st, *session)
 	fmt.Printf("=== Local Watchdog [%s] ===\n", *session)
 	fmt.Printf("Watchdog PID : %d (alive=%v)\n", pid, alive)
+	if colabSess != *session {
+		fmt.Printf("Colab Session: %s\n", colabSess)
+	}
 	if st != nil {
 		vmState := st.VMState
 		if vmState == "" {
@@ -1763,22 +1784,29 @@ func cmdStatus(args []string) error {
 	}
 
 	client := colab.NewExecClient()
+	client.LockSession = *session
 	client.LockWait = 10 * time.Second
 	ctx := context.Background()
 
 	fmt.Println("\n=== Colab Backend & Usage ===")
-	sRes := client.StatusRaw(ctx, *session)
+	sRes := client.StatusRaw(ctx, colabSess)
 	fmt.Println(strings.TrimSpace(sRes.Stdout + "\n" + sRes.Stderr))
 	uRes := client.UsageRaw(ctx)
 	fmt.Println(strings.TrimSpace(uRes.Stdout))
 
-	exists, _ := client.SessionExists(ctx, *session)
+	exists, _ := client.SessionExists(ctx, colabSess)
+	if !exists && colabSess != *session {
+		if alt, _ := client.SessionExists(ctx, *session); alt {
+			colabSess = *session
+			exists = true
+		}
+	}
 	if exists {
 		workdir := config.DefaultWorkdir
 		if cfg != nil && cfg.Workdir != "" {
 			workdir = cfg.Workdir
 		}
-		probe, _, probeErr := execProbeWithRetry(ctx, client, *session, colab.BuildProbePython(workdir, 10), 30, 3)
+		probe, _, probeErr := execProbeWithRetry(ctx, client, colabSess, colab.BuildProbePython(workdir, 10), 30, 3)
 		if probeErr == nil && probe != nil {
 			fmt.Println("\n=== Remote Runtime ===")
 			logSuffix := ""
@@ -1850,13 +1878,15 @@ func cmdLogs(args []string) error {
 		if cfg != nil && cfg.Workdir != "" {
 			workdir = cfg.Workdir
 		}
+		colabSess := resolveColabSession(cfg, st, *session)
 		client := colab.NewExecClient()
+		client.LockSession = *session
 		client.LockWait = 15 * time.Second
 		ctx := context.Background()
-		if exists, _ := client.SessionExists(ctx, *session); exists {
+		if exists, _ := client.SessionExists(ctx, colabSess); exists {
 			var list *colab.RemoteLogList
 			for try := 1; try <= 3; try++ {
-				res := client.ExecPython(ctx, *session, colab.BuildListLogsPython(workdir), 30)
+				res := client.ExecPython(ctx, colabSess, colab.BuildListLogsPython(workdir), 30)
 				parsed, parseErr := colab.ParseRemoteLogList(res.Stdout)
 				if res.OK() && parseErr == nil {
 					list = parsed
@@ -1931,11 +1961,14 @@ func cmdLogs(args []string) error {
 	}
 
 	cfg, _ := store.LoadConfig()
+	st, _ := store.LoadState()
 	workdir := config.DefaultWorkdir
 	if cfg != nil && cfg.Workdir != "" {
 		workdir = cfg.Workdir
 	}
+	colabSess := resolveColabSession(cfg, st, *session)
 	client := colab.NewExecClient()
+	client.LockSession = *session
 	client.LockWait = 15 * time.Second
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
@@ -1943,7 +1976,7 @@ func cmdLogs(args []string) error {
 	lastPrinted := ""
 	consecutiveErrors := 0
 	for {
-		probe, pRes, err := execProbeWithRetry(ctx, client, *session, colab.BuildProbePythonForLog(workdir, *lines, *jobLog), 30, 3)
+		probe, pRes, err := execProbeWithRetry(ctx, client, colabSess, colab.BuildProbePythonForLog(workdir, *lines, *jobLog), 30, 3)
 		if err != nil {
 			if !*follow {
 				// Seamless fallback to watchdog's last cached log tail when kernel is busy or dropped.
@@ -2008,11 +2041,13 @@ func cmdSSH(args []string) error {
 	}
 
 	keyPath := *sshKey
-	if keyPath == "" {
-		if store, err := config.NewSessionStore(*session, ""); err == nil {
-			if cfg, err := store.LoadConfig(); err == nil && cfg.SSHKey != "" {
-				keyPath = cfg.SSHKey
-			}
+	colabSess := *session
+	if store, err := config.NewSessionStore(*session, ""); err == nil {
+		cfg, _ := store.LoadConfig()
+		st, _ := store.LoadState()
+		colabSess = resolveColabSession(cfg, st, *session)
+		if keyPath == "" && cfg != nil && cfg.SSHKey != "" {
+			keyPath = cfg.SSHKey
 		}
 	}
 	if keyPath == "" {
@@ -2028,7 +2063,7 @@ func cmdSSH(args []string) error {
 		remoteCmd = "tmux attach -t job"
 	}
 	client := colab.NewExecClient()
-	return client.SSHInteractive(*session, keyPath, remoteCmd)
+	return client.SSHInteractive(colabSess, keyPath, remoteCmd)
 }
 
 func cmdSync(args []string) error {
@@ -2047,18 +2082,23 @@ func cmdSync(args []string) error {
 		return fmt.Errorf("--timeout: %w", err)
 	}
 	workdir := config.DefaultWorkdir
+	colabSess := *session
 	if store, err := config.NewSessionStore(*session, ""); err == nil {
-		if cfg, err := store.LoadConfig(); err == nil && cfg != nil && cfg.Workdir != "" {
+		cfg, _ := store.LoadConfig()
+		st, _ := store.LoadState()
+		colabSess = resolveColabSession(cfg, st, *session)
+		if cfg != nil && cfg.Workdir != "" {
 			workdir = cfg.Workdir
 		}
 	}
 	client := colab.NewExecClient()
+	client.LockSession = *session
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
 	lastLine := ""
 	var lastPrint time.Time
-	status, err := watchdog.RunDetachedStopOp(ctx, client, *session, colab.StopOpOptions{
+	status, err := watchdog.RunDetachedStopOp(ctx, client, colabSess, colab.StopOpOptions{
 		Kind:    "sync",
 		Workdir: workdir,
 		DoSync:  true,

@@ -3,9 +3,13 @@
 package config
 
 import (
+	"errors"
 	"os"
 	"syscall"
 )
+
+// ErrWatchdogAlreadyRunning is returned when another live watchdog already owns the session lock.
+var ErrWatchdogAlreadyRunning = errors.New("watchdog already running")
 
 const (
 	processQueryLimitedInfo = 0x1000
@@ -37,4 +41,12 @@ func TerminateProcess(pid int) error {
 // WakeProcess is a no-op on Windows; the watchdog polls control files every second.
 func WakeProcess(pid int) error {
 	return nil
+}
+
+func acquireLifetimeLock(_ string, _ int) (func(), error) {
+	return func() {}, nil
+}
+
+func inspectLifetimeLock(_ string) (exists bool, held bool, pid int) {
+	return false, false, 0
 }

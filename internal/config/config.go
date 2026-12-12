@@ -122,6 +122,9 @@ func DefaultRcloneConfig() string {
 
 // DefaultStateRoot returns ~/.local/state/colab-runner.
 func DefaultStateRoot() string {
+	if env := strings.TrimSpace(os.Getenv("COLAB_RUNNER_STATE_DIR")); env != "" {
+		return ExpandPath(env)
+	}
 	home, _ := os.UserHomeDir()
 	return filepath.Join(home, ".local", "state", "colab-runner")
 }
@@ -348,6 +351,7 @@ type SessionStore struct {
 	ConfigPath       string
 	StatePath        string
 	PIDPath          string
+	WatchdogLockPath string
 	LogPath          string
 	LastErrorLogPath string
 	QueuePath        string
@@ -360,7 +364,25 @@ type SessionStore struct {
 	JobsDir          string
 }
 
+// ValidateSessionName rejects empty, path-traversal, and reserved internal directory names.
+func ValidateSessionName(session string) error {
+	s := strings.TrimSpace(session)
+	if s == "" {
+		return fmt.Errorf("session name cannot be empty")
+	}
+	if s == "." || s == ".." || strings.ContainsAny(s, "/\\") || strings.Contains(s, "..") {
+		return fmt.Errorf("invalid session name %q: must not contain path separators or '..'", session)
+	}
+	if s == "_supervisor" || s == "_account_locks" {
+		return fmt.Errorf("invalid session name %q: reserved internal name", session)
+	}
+	return nil
+}
+
 func NewSessionStore(session string, root string) (*SessionStore, error) {
+	if err := ValidateSessionName(session); err != nil {
+		return nil, err
+	}
 	if root == "" {
 		root = DefaultStateRoot()
 	}
@@ -374,6 +396,7 @@ func NewSessionStore(session string, root string) (*SessionStore, error) {
 		ConfigPath:       filepath.Join(dir, "config.json"),
 		StatePath:        filepath.Join(dir, "state.json"),
 		PIDPath:          filepath.Join(dir, "watchdog.pid"),
+		WatchdogLockPath: filepath.Join(dir, "watchdog.lock"),
 		LogPath:          filepath.Join(dir, "watchdog.log"),
 		LastErrorLogPath: filepath.Join(dir, "last_error.log"),
 		QueuePath:        filepath.Join(dir, "queue.json"),
@@ -444,7 +467,32 @@ func (s *SessionStore) ClearPID() {
 	_ = os.Remove(s.PIDPath)
 }
 
+// AcquireWatchdogLock acquires an exclusive kernel-enforced advisory flock for the
+// lifetime of this session's watchdog. Because the OS releases flocks immediately on
+// SIGKILL/crash/reboot, liveness checks are immune to stale PID reuse.
+func (s *SessionStore) AcquireWatchdogLock(pid int) (func(), error) {
+	if s.WatchdogLockPath == "" {
+		return func() {}, nil
+	}
+	return acquireLifetimeLock(s.WatchdogLockPath, pid)
+}
+
 func (s *SessionStore) IsWatchdogAlive() (int, bool) {
+	if s.WatchdogLockPath != "" {
+		exists, held, lockPID := inspectLifetimeLock(s.WatchdogLockPath)
+		if exists {
+			if !held {
+				return 0, false
+			}
+			if lockPID > 0 {
+				return lockPID, true
+			}
+			if pid, err := s.ReadPID(); err == nil && pid > 0 {
+				return pid, true
+			}
+			return 0, true
+		}
+	}
 	pid, err := s.ReadPID()
 	if err != nil || pid <= 0 {
 		return 0, false

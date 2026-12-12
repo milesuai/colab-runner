@@ -63,3 +63,28 @@ func AcquireSessionExecLock(ctx context.Context, lockPath string, wait time.Dura
 		}
 	}
 }
+
+// IsLockHeld reports whether lockPath exists on disk and its advisory flock is currently
+// held by a live process (kernel-verified; immune to PID reuse after crashes/reboots).
+func IsLockHeld(lockPath string) (exists bool, held bool) {
+	if lockPath == "" {
+		return false, false
+	}
+	f, err := os.OpenFile(lockPath, os.O_RDWR, 0o600)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return false, false
+		}
+		return true, false
+	}
+	defer f.Close()
+	err = syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+	if err == nil {
+		_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+		return true, false
+	}
+	if errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EAGAIN) {
+		return true, true
+	}
+	return true, false
+}

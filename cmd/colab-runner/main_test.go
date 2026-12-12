@@ -109,7 +109,7 @@ func TestFormatDiskLineAndTailLinesStr(t *testing.T) {
 }
 
 func TestStripLaunchdAndDetachFlagsAndScrubEnv(t *testing.T) {
-	in := []string{"-s", "demo", "-d", "--detach=true", "--launchd", "--supervised=true", "--gpu", "G4", "--cmd", "echo hi"}
+	in := []string{"-s", "demo", "-d", "--d", "-detach", "--detach=true", "-launchd", "--launchd", "-supervised", "--supervised=true", "--gpu", "G4", "--cmd", "echo hi"}
 	got := stripLaunchdAndDetachFlags(in)
 	want := []string{"-s", "demo", "--gpu", "G4", "--cmd", "echo hi"}
 	if strings.Join(got, "|") != strings.Join(want, "|") {
@@ -118,11 +118,25 @@ func TestStripLaunchdAndDetachFlagsAndScrubEnv(t *testing.T) {
 	if !argsContainFlag([]string{"start", "--attach-if-running"}, "--attach-if-running") {
 		t.Fatalf("expected argsContainFlag=true for exact flag")
 	}
-	if !argsContainFlag([]string{"start", "--attach-if-running=true"}, "--attach-if-running") {
-		t.Fatalf("expected argsContainFlag=true for =value flag")
+	if !argsContainFlag([]string{"start", "-attach-if-running=true"}, "--attach-if-running") {
+		t.Fatalf("expected argsContainFlag=true for single-dash =value flag")
 	}
 	if argsContainFlag(got, "--attach-if-running") {
 		t.Fatalf("expected argsContainFlag=false when absent")
+	}
+	for _, tc := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"-s", "alpha"}, "alpha"},
+		{[]string{"--s", "beta"}, "beta"},
+		{[]string{"-session", "gamma"}, "gamma"},
+		{[]string{"--session=delta"}, "delta"},
+		{[]string{"-session=eps"}, "eps"},
+	} {
+		if v := extractSessionFlagValue(tc.args); v != tc.want {
+			t.Fatalf("extractSessionFlagValue(%v) = %q, want %q", tc.args, v, tc.want)
+		}
 	}
 
 	baseEnv := []string{

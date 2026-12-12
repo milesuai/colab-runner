@@ -3,6 +3,7 @@ package colab
 import (
 	"bufio"
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"os"
@@ -197,6 +198,165 @@ func AcquireAccountAssignLock(ctx context.Context, stateRoot, accountName string
 	}
 	lockPath := filepath.Join(stateRoot, "_account_locks", acct+".assign.lock")
 	return AcquireSessionExecLock(ctx, lockPath, wait)
+}
+
+const (
+	DefaultPreemptStreakReset       = 30 * time.Minute
+	DefaultPreemptBaseCooldown      = 2 * time.Minute
+	DefaultPreemptMaxCooldown       = 6 * time.Minute
+	DefaultPreemptSingleRacerWindow = 20 * time.Minute
+)
+
+// AccountPreemptState persists a cross-session per-account Colab capacity-crunch streak
+// when newly assigned VMs vanish before job start or within <5m of assignment.
+// While active, all local sessions on that account share the capacity cooldown and
+// drop to single-racer sequential probing (never firing parallel GPU races onto an
+// unstable pool).
+type AccountPreemptState struct {
+	Account           string `json:"account"`
+	ConsecutiveLosses int    `json:"consecutive_losses"`
+	LastLossAt        string `json:"last_loss_at,omitempty"`
+	CooldownUntil     string `json:"cooldown_until,omitempty"`
+	SingleRacerUntil  string `json:"single_racer_until,omitempty"`
+	LastReason        string `json:"last_reason,omitempty"`
+}
+
+func accountPreemptPath(stateRoot, accountName string) string {
+	acct := strings.TrimSpace(accountName)
+	if acct == "" {
+		acct = config.DefaultAccountName
+	}
+	return filepath.Join(stateRoot, "_account_locks", acct+".preempt.json")
+}
+
+// CooldownRemaining reports how long acquisition should wait before probing this account again.
+func (s AccountPreemptState) CooldownRemaining(now time.Time) time.Duration {
+	if strings.TrimSpace(s.CooldownUntil) == "" {
+		return 0
+	}
+	until, err := time.Parse(time.RFC3339, s.CooldownUntil)
+	if err != nil || !now.Before(until) {
+		return 0
+	}
+	return until.Sub(now)
+}
+
+// InSingleRacerMode reports whether this account is currently restricted to 1 racer at a time
+// due to recent early VM loss / preemption.
+func (s AccountPreemptState) InSingleRacerMode(now time.Time) (bool, time.Time) {
+	if strings.TrimSpace(s.SingleRacerUntil) == "" {
+		return false, time.Time{}
+	}
+	until, err := time.Parse(time.RFC3339, s.SingleRacerUntil)
+	if err != nil || !now.Before(until) {
+		return false, time.Time{}
+	}
+	return true, until
+}
+
+// LoadAccountPreemptState reads the persisted cross-session preemption state for an account.
+func LoadAccountPreemptState(stateRoot, accountName string) AccountPreemptState {
+	if strings.TrimSpace(stateRoot) == "" {
+		return AccountPreemptState{}
+	}
+	data, err := os.ReadFile(accountPreemptPath(stateRoot, accountName))
+	if err != nil {
+		return AccountPreemptState{}
+	}
+	var st AccountPreemptState
+	if err := json.Unmarshal(data, &st); err != nil {
+		return AccountPreemptState{}
+	}
+	return st
+}
+
+// RecordAccountEarlyLoss increments the cross-session per-account early-preemption streak,
+// sets a graduated capacity-signal cooldown (2m -> 4m -> 6m), and enables single-racer mode
+// for 20m across all local sessions targeting that account.
+func RecordAccountEarlyLoss(stateRoot, accountName string, now time.Time, reason string) (AccountPreemptState, time.Duration) {
+	acct := strings.TrimSpace(accountName)
+	if acct == "" {
+		acct = config.DefaultAccountName
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	if strings.TrimSpace(stateRoot) == "" {
+		cooldown := DefaultPreemptBaseCooldown
+		return AccountPreemptState{
+			Account:           acct,
+			ConsecutiveLosses: 1,
+			LastLossAt:        now.UTC().Format(time.RFC3339),
+			CooldownUntil:     now.Add(cooldown).UTC().Format(time.RFC3339),
+			SingleRacerUntil:  now.Add(DefaultPreemptSingleRacerWindow).UTC().Format(time.RFC3339),
+			LastReason:        strings.TrimSpace(reason),
+		}, cooldown
+	}
+
+	lockPath := filepath.Join(stateRoot, "_account_locks", acct+".preempt.lock")
+	release, err := AcquireSessionExecLock(context.Background(), lockPath, 2*time.Second)
+	if err == nil {
+		defer release()
+	}
+
+	cur := LoadAccountPreemptState(stateRoot, acct)
+	streak := 1
+	if cur.ConsecutiveLosses > 0 && cur.LastLossAt != "" {
+		if prev, pErr := time.Parse(time.RFC3339, cur.LastLossAt); pErr == nil && now.Sub(prev) <= DefaultPreemptStreakReset {
+			streak = cur.ConsecutiveLosses + 1
+		}
+	}
+	cooldown := time.Duration(streak) * DefaultPreemptBaseCooldown
+	if cooldown > DefaultPreemptMaxCooldown {
+		cooldown = DefaultPreemptMaxCooldown
+	}
+
+	next := AccountPreemptState{
+		Account:           acct,
+		ConsecutiveLosses: streak,
+		LastLossAt:        now.UTC().Format(time.RFC3339),
+		CooldownUntil:     now.Add(cooldown).UTC().Format(time.RFC3339),
+		SingleRacerUntil:  now.Add(DefaultPreemptSingleRacerWindow).UTC().Format(time.RFC3339),
+		LastReason:        strings.TrimSpace(reason),
+	}
+	path := accountPreemptPath(stateRoot, acct)
+	_ = os.MkdirAll(filepath.Dir(path), 0o700)
+	if data, mErr := json.MarshalIndent(next, "", "  "); mErr == nil {
+		tmp := fmt.Sprintf("%s.tmp.%d", path, os.Getpid())
+		if wErr := os.WriteFile(tmp, data, 0o600); wErr == nil {
+			if rErr := os.Rename(tmp, path); rErr != nil {
+				_ = os.Remove(tmp)
+			}
+		}
+	}
+	return next, cooldown
+}
+
+// ClearAccountEarlyLoss resets an account's preemption streak once a VM stays healthy >=5m.
+// Protected by the per-account preempt lock and guarded by acquiredAt so a healthy older VM
+// never erases a fresher preemption recorded by a sibling session after acquiredAt.
+func ClearAccountEarlyLoss(stateRoot, accountName string, acquiredAt time.Time) {
+	if strings.TrimSpace(stateRoot) == "" {
+		return
+	}
+	acct := strings.TrimSpace(accountName)
+	if acct == "" {
+		acct = config.DefaultAccountName
+	}
+	lockPath := filepath.Join(stateRoot, "_account_locks", acct+".preempt.lock")
+	release, err := AcquireSessionExecLock(context.Background(), lockPath, 2*time.Second)
+	if err == nil {
+		defer release()
+	}
+	if !acquiredAt.IsZero() {
+		cur := LoadAccountPreemptState(stateRoot, acct)
+		if cur.LastLossAt != "" {
+			if lastLoss, pErr := time.Parse(time.RFC3339, cur.LastLossAt); pErr == nil && lastLoss.After(acquiredAt) {
+				return
+			}
+		}
+	}
+	_ = os.Remove(accountPreemptPath(stateRoot, acct))
 }
 
 // StripRichTracebackFrames strips ANSI escapes, unsolicited colab update banners, and

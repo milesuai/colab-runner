@@ -23,7 +23,7 @@ import (
 )
 
 var (
-	version = "0.4.2"
+	version = "0.4.3"
 	commit  = ""
 	date    = ""
 )
@@ -64,6 +64,8 @@ func main() {
 		err = cmdAttach(args)
 	case "supervise":
 		err = cmdSupervise(args)
+	case "_supervisor":
+		err = cmdSupervisorDaemon(args)
 	case "replace":
 		err = cmdReplace(args)
 	case "cancel", "stop-job":
@@ -109,9 +111,79 @@ func main() {
 		if errors.As(err, &exitErr) {
 			os.Exit(exitErr.code)
 		}
+		if isRunningSupervised() && (sub == "start" || sub == "attach") {
+			fmt.Fprintf(os.Stderr, "error: %v\n", err)
+			if errors.Is(err, config.ErrWatchdogAlreadyRunning) {
+				if os.Getenv(supervisorManagedEnv) == "1" {
+					os.Exit(exitCodeAlreadyRunning)
+				}
+				return
+			}
+			if isRetryableSupervisedError(err) {
+				os.Exit(exitCodeTempFail)
+			}
+			sess := strings.TrimSpace(os.Getenv(supervisorSessionEnv))
+			if sess == "" {
+				sess = extractSessionFlagValue(args)
+			}
+			if sess != "" {
+				endOwnSessionSupervision(sess)
+			}
+			if os.Getenv(supervisorManagedEnv) == "1" {
+				os.Exit(exitCodeTerminal)
+			}
+			return
+		}
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		os.Exit(1)
 	}
+}
+
+func handleFlagParseError(args []string, err error) error {
+	if errors.Is(err, flag.ErrHelp) {
+		return nil
+	}
+	if isRunningSupervised() {
+		sess := strings.TrimSpace(os.Getenv(supervisorSessionEnv))
+		if sess == "" {
+			sess = extractSessionFlagValue(args)
+		}
+		if sess != "" {
+			endOwnSessionSupervision(sess)
+		}
+		if os.Getenv(supervisorManagedEnv) == "1" {
+			return &exitCodeError{code: exitCodeUsage}
+		}
+		return nil
+	}
+	return &exitCodeError{code: 2}
+}
+
+func isRetryableSupervisedError(err error) bool {
+	if err == nil {
+		return false
+	}
+	return errors.Is(err, watchdog.ErrLocalNetworkOffline) || errors.Is(err, colab.ErrExecLockBusy)
+}
+
+func extractSessionFlagValue(args []string) string {
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		trimmed := strings.TrimLeft(a, "-")
+		if !strings.HasPrefix(a, "-") {
+			continue
+		}
+		if (trimmed == "s" || trimmed == "session") && i+1 < len(args) {
+			return strings.TrimSpace(args[i+1])
+		}
+		if strings.HasPrefix(trimmed, "session=") {
+			return strings.TrimSpace(strings.TrimPrefix(trimmed, "session="))
+		}
+		if strings.HasPrefix(trimmed, "s=") {
+			return strings.TrimSpace(strings.TrimPrefix(trimmed, "s="))
+		}
+	}
+	return ""
 }
 
 type exitCodeError struct {
@@ -424,7 +496,7 @@ func waitForJobCompletion(store *config.SessionStore, runID string) (int, error)
 }
 
 func cmdStart(args []string) error {
-	fs := flag.NewFlagSet("start", flag.ExitOnError)
+	fs := flag.NewFlagSet("start", flag.ContinueOnError)
 	session := fs.String("session", "", "Colab session name (required)")
 	fs.StringVar(session, "s", "", "Colab session name (shorthand)")
 	cmdStr := fs.String("cmd", "", "Shell command to execute inside the remote workdir (required)")
@@ -485,7 +557,7 @@ func cmdStart(args []string) error {
 	runID := fs.String("run-id", "", "Internal: reuse run ID across detached spawn")
 
 	if err := fs.Parse(args); err != nil {
-		return err
+		return handleFlagParseError(args, err)
 	}
 	if *session == "" {
 		return fmt.Errorf("--session / -s is required")
@@ -546,6 +618,9 @@ func cmdStart(args []string) error {
 	// route cleanly to it (seamless warm reuse when idle, or --replace / --enqueue)
 	// rather than spawning a second competing watchdog!
 	if pid, alive := store.IsWatchdogAlive(); alive {
+		if isRunningSupervised() {
+			return fmt.Errorf("%w for session %q (pid %d)", config.ErrWatchdogAlreadyRunning, *session, pid)
+		}
 		st, _ := store.LoadState()
 		if st == nil || st.ControlVersion < config.ControlProtocolVersion {
 			return fmt.Errorf(
@@ -681,22 +756,36 @@ func cmdStart(args []string) error {
 		return nil
 	}
 
-	useLaunchd := (*launchdFlag || *supervisedFlag || (*detach && os.Getenv("COLAB_RUNNER_LAUNCHD") == "1")) && os.Getenv(launchdManagedEnv) != "1"
+	useLaunchd := (*launchdFlag || *supervisedFlag || (*detach && os.Getenv("COLAB_RUNNER_LAUNCHD") == "1")) && !isRunningSupervised()
 	if useLaunchd {
 		exe, err := os.Executable()
 		if err != nil {
 			return fmt.Errorf("resolve executable: %w", err)
 		}
 		reArgs := append([]string{exe, "start"}, stripLaunchdAndDetachFlags(args)...)
-		if !argsContainFlag(reArgs, "--attach-if-running") {
+		if !*replaceFlag && !argsContainFlag(reArgs, "--attach-if-running") {
 			reArgs = append(reArgs, "--attach-if-running")
 		}
-		label, plistPath, err := startLaunchdAgent(*session, reArgs, store.LogPath)
+		// Pin a unique RunID in the supervisor unit so a crash/SIGKILL respawn recognizes its
+		// own already-completed/idle run without re-executing --cmd, while a fresh `start --launchd`
+		// with a new command gets a brand-new RunID and reuses an idle warm VM cleanly!
+		if !argsContainFlag(reArgs, "--run-id") {
+			unitRunID := strings.TrimSpace(*runID)
+			if unitRunID == "" {
+				unitRunID = config.NewRunID()
+			}
+			reArgs = append(reArgs, "--run-id", unitRunID)
+		}
+		label, unitPath, wdPID, err := startLaunchdAgent(*session, reArgs, store.LogPath)
 		if err != nil {
 			return err
 		}
-		fmt.Printf("Launchd-supervised watchdog started for session %q (label=%s)\n", *session, label)
-		fmt.Printf("Plist       : %s\n", plistPath)
+		if wdPID > 0 {
+			fmt.Printf("Supervised watchdog started (pid %d) for session %q (daemon=%s)\n", wdPID, *session, label)
+		} else {
+			fmt.Printf("Supervised watchdog queued for session %q (daemon=%s)\n", *session, label)
+		}
+		fmt.Printf("Unit        : %s\n", unitPath)
 		if idleSec > 0 {
 			fmt.Printf("Warm idle hold: %s after completion\n", config.FormatDurationSec(idleSec))
 			if idleSec > config.MaxSafeIdleTimeoutSec {
@@ -708,7 +797,7 @@ func cmdStart(args []string) error {
 		return nil
 	}
 
-	if *detach {
+	if *detach && !isRunningSupervised() {
 		// Re-exec ourselves without --detach, writing stdout/stderr to watchdog.log.
 		reArgs := append([]string{"start"}, stripLaunchdAndDetachFlags(args)...)
 		exe, err := os.Executable()
@@ -857,6 +946,7 @@ func cmdStart(args []string) error {
 	wd.ReplaceNoSyncOnAttach = *noSync || *skipFinalSync
 	wd.ReplaceForceOnAttach = *forceFlag || *killNowFlag
 	wd.AttachIfRunning = *attachIfRunning
+	wd.OnBeforeExit = makeBeforeExitSupervisionHook(cfg.Session)
 
 	// On macOS, spawn `caffeinate -i -w <our_pid>` so idle system sleep doesn't pause heartbeats overnight.
 	// It exits automatically when colab-runner exits; the display can still sleep normally.
@@ -880,20 +970,11 @@ func cmdStart(args []string) error {
 	defer stopSig()
 
 	rc, runErr := wd.Run(ctx)
-	if runErr != nil && !errors.Is(runErr, context.Canceled) {
-		return runErr
-	}
-	if runErr == nil && rc == 0 {
-		cleanupOwnLaunchdAgentIfManaged(cfg.Session)
-	}
-	if rc != 0 {
-		return &exitCodeError{code: rc}
-	}
-	return nil
+	return finishWatchdogRun(cfg.Session, out, rc, runErr)
 }
 
 func cmdAttach(args []string) error {
-	fs := flag.NewFlagSet("attach", flag.ExitOnError)
+	fs := flag.NewFlagSet("attach", flag.ContinueOnError)
 	session := fs.String("session", "", "Colab session name (required)")
 	fs.StringVar(session, "s", "", "Colab session name (shorthand)")
 	detach := fs.Bool("detach", false, "Run attached watchdog detached in the background")
@@ -918,7 +999,7 @@ func cmdAttach(args []string) error {
 	webhook := fs.String("webhook", "", "Override generic/Discord/ntfy webhook URL")
 
 	if err := fs.Parse(args); err != nil {
-		return err
+		return handleFlagParseError(args, err)
 	}
 	if *session == "" {
 		return fmt.Errorf("--session / -s is required")
@@ -929,7 +1010,7 @@ func cmdAttach(args []string) error {
 		return err
 	}
 	if pid, alive := store.IsWatchdogAlive(); alive {
-		return fmt.Errorf("watchdog (pid %d) is already running for session %q (check 'colab-runner status -s %s')", pid, *session, *session)
+		return fmt.Errorf("%w for session %q (pid %d) (check 'colab-runner status -s %s')", config.ErrWatchdogAlreadyRunning, *session, pid, *session)
 	}
 
 	var idleSec int
@@ -942,25 +1023,29 @@ func cmdAttach(args []string) error {
 		idleSec = sec
 	}
 
-	useLaunchd := (*launchdFlag || *supervisedFlag || (*detach && os.Getenv("COLAB_RUNNER_LAUNCHD") == "1")) && os.Getenv(launchdManagedEnv) != "1"
+	useLaunchd := (*launchdFlag || *supervisedFlag || (*detach && os.Getenv("COLAB_RUNNER_LAUNCHD") == "1")) && !isRunningSupervised()
 	if useLaunchd {
 		exe, err := os.Executable()
 		if err != nil {
 			return fmt.Errorf("resolve executable: %w", err)
 		}
 		reArgs := append([]string{exe, "attach"}, stripLaunchdAndDetachFlags(args)...)
-		label, plistPath, err := startLaunchdAgent(*session, reArgs, store.LogPath)
+		label, unitPath, wdPID, err := startLaunchdAgent(*session, reArgs, store.LogPath)
 		if err != nil {
 			return err
 		}
-		fmt.Printf("Launchd-supervised watchdog attaching to session %q (label=%s)\n", *session, label)
-		fmt.Printf("Plist       : %s\n", plistPath)
+		if wdPID > 0 {
+			fmt.Printf("Supervised watchdog attaching (pid %d) to session %q (daemon=%s)\n", wdPID, *session, label)
+		} else {
+			fmt.Printf("Supervised watchdog queued to attach to session %q (daemon=%s)\n", *session, label)
+		}
+		fmt.Printf("Unit        : %s\n", unitPath)
 		fmt.Printf("Watchdog log: %s\n", store.LogPath)
 		fmt.Printf("Check status: colab-runner status -s %s\n", *session)
 		return nil
 	}
 
-	if *detach {
+	if *detach && !isRunningSupervised() {
 		reArgs := append([]string{"attach"}, stripLaunchdAndDetachFlags(args)...)
 		exe, err := os.Executable()
 		if err != nil {
@@ -1075,6 +1160,7 @@ func cmdAttach(args []string) error {
 		wd.CandidateAccounts = []*config.AccountProfile{acctProf}
 	}
 	wd.AttachOnly = true
+	wd.OnBeforeExit = makeBeforeExitSupervisionHook(cfg.Session)
 
 	if runtime.GOOS == "darwin" && !*noPreventSleep {
 		if caffPath, err := exec.LookPath("caffeinate"); err == nil {
@@ -1096,11 +1182,73 @@ func cmdAttach(args []string) error {
 	defer stopSig()
 
 	rc, runErr := wd.Run(ctx)
-	if runErr != nil && !errors.Is(runErr, context.Canceled) {
-		return runErr
+	return finishWatchdogRun(cfg.Session, out, rc, runErr)
+}
+
+// makeBeforeExitSupervisionHook removes the supervision unit BEFORE Watchdog.Run releases
+// watchdog.pid and watchdog.lock on intentional terminal exits, eliminating any exit-ordering
+// window where a restarting supervisor daemon could spawn a duplicate child.
+func makeBeforeExitSupervisionHook(session string) func(rc int, runErr error) {
+	return func(rc int, runErr error) {
+		if !isRunningSupervised() {
+			return
+		}
+		if errors.Is(runErr, context.Canceled) ||
+			errors.Is(runErr, config.ErrWatchdogAlreadyRunning) ||
+			isRetryableSupervisedError(runErr) {
+			return
+		}
+		endOwnSessionSupervision(session)
 	}
-	if runErr == nil && rc == 0 {
-		cleanupOwnLaunchdAgentIfManaged(cfg.Session)
+}
+
+// finishWatchdogRun handles watchdog exit cleanly for both foreground/detached runs and
+// launchd-supervised runs:
+//   - Retryable failures (network offline at login/wake, API unreachable, exec lock busy):
+//     preserves the unit and exits 75 (EX_TEMPFAIL) so the supervisor retries cleanly.
+//   - Duplicate sibling (ErrWatchdogAlreadyRunning): preserves the live sibling's unit and exits 76.
+//   - Intentional terminal exits (completed, failed job, FATAL / max-restarts exceeded,
+//     exhausted retries, permanent error): removes the unit and ends supervision cleanly.
+func finishWatchdogRun(session string, out io.Writer, rc int, runErr error) error {
+	if errors.Is(runErr, context.Canceled) {
+		if os.Getenv(supervisorManagedEnv) == "1" && hasSupervisorUnit("", session) {
+			return &exitCodeError{code: exitCodeTempFail}
+		}
+		return nil
+	}
+	if isRunningSupervised() {
+		if errors.Is(runErr, config.ErrWatchdogAlreadyRunning) {
+			if os.Getenv(supervisorManagedEnv) == "1" {
+				return &exitCodeError{code: exitCodeAlreadyRunning}
+			}
+			return nil
+		}
+		if isRetryableSupervisedError(runErr) {
+			_, _ = fmt.Fprintf(out, "[%s] [%s] supervisor: deferring due to transient/offline error (%v); keeping unit for retry\n",
+				time.Now().Format("2006-01-02 15:04:05"), session, runErr)
+			return &exitCodeError{code: exitCodeTempFail}
+		}
+		endOwnSessionSupervision(session)
+		if runErr != nil {
+			_, _ = fmt.Fprintf(out, "[%s] [%s] supervisor: ending supervision after terminal error: %v\n",
+				time.Now().Format("2006-01-02 15:04:05"), session, runErr)
+			if os.Getenv(supervisorManagedEnv) == "1" {
+				return &exitCodeError{code: exitCodeTerminal}
+			}
+			return nil
+		}
+		if rc != 0 {
+			_, _ = fmt.Fprintf(out, "[%s] [%s] supervisor: ending supervision after terminal job exit (code %d)\n",
+				time.Now().Format("2006-01-02 15:04:05"), session, rc)
+			if os.Getenv(supervisorManagedEnv) == "1" {
+				return &exitCodeError{code: exitCodeTerminal}
+			}
+			return nil
+		}
+		return nil
+	}
+	if runErr != nil {
+		return runErr
 	}
 	if rc != 0 {
 		return &exitCodeError{code: rc}
@@ -1108,27 +1256,49 @@ func cmdAttach(args []string) error {
 	return nil
 }
 
-// cmdSupervise promotes a session (running or dead watchdog) into a macOS launchd-supervised
-// LaunchAgent without interrupting the remote Colab VM or tmux job.
+func cmdSupervisorDaemon(args []string) error {
+	fs := flag.NewFlagSet("_supervisor", flag.ExitOnError)
+	stateDir := fs.String("state-dir", "", "Override state root directory")
+	if err := fs.Parse(args); err != nil {
+		return handleFlagParseError(args, err)
+	}
+	ctx, stopSig := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stopSig()
+	return runSupervisorDaemon(ctx, SupervisorOptions{
+		StateRoot: *stateDir,
+		Out:       os.Stdout,
+	})
+}
+
+// cmdSupervise promotes a session (running or dead watchdog) into the single persistent
+// macOS launchd supervisor daemon without interrupting the remote Colab VM or tmux job.
 func cmdSupervise(args []string) error {
 	fs := flag.NewFlagSet("supervise", flag.ExitOnError)
-	session := fs.String("session", "", "Colab session name (required)")
+	session := fs.String("session", "", "Colab session name (required unless --uninstall-daemon)")
 	fs.StringVar(session, "s", "", "Colab session name (shorthand)")
-	unload := fs.Bool("unload", false, "Unload and remove the launchd agent for this session (leaves remote VM intact)")
+	unload := fs.Bool("unload", false, "Stop supervising this session (leaves remote VM and live watchdog intact)")
+	uninstallDaemon := fs.Bool("uninstall-daemon", false, "Unload and remove the persistent macOS launchd supervisor daemon plist")
 	idleTimeoutStr := fs.String("idle-timeout", "", "Optional post-job warm-idle hold override")
 	allowLongIdle := fs.Bool("allow-long-idle", false, "Allow --idle-timeout > 60m")
 	accountFlag := fs.String("account", "", "Optional Colab account profile override")
 	if err := fs.Parse(args); err != nil {
-		return err
+		return handleFlagParseError(args, err)
+	}
+	if *uninstallDaemon {
+		if err := uninstallSupervisorDaemon(); err != nil {
+			return err
+		}
+		fmt.Println("Uninstalled macOS launchd supervisor daemon (live watchdogs and remote VMs left intact).")
+		return nil
 	}
 	if *session == "" {
 		return fmt.Errorf("--session / -s is required")
 	}
 	if *unload {
 		if stopLaunchdAgent(*session) {
-			fmt.Printf("Unloaded launchd agent for session %q (remote VM left intact).\n", *session)
+			fmt.Printf("Stopped launchd supervision for session %q (remote VM left intact).\n", *session)
 		} else {
-			fmt.Printf("No launchd agent installed for session %q.\n", *session)
+			fmt.Printf("Session %q is not currently supervised.\n", *session)
 		}
 		return nil
 	}
@@ -1173,10 +1343,12 @@ func cmdSupervise(args []string) error {
 func stripLaunchdAndDetachFlags(args []string) []string {
 	out := make([]string, 0, len(args))
 	for _, a := range args {
-		if a == "--detach" || a == "-d" || strings.HasPrefix(a, "--detach=") || strings.HasPrefix(a, "-d=") ||
-			a == "--launchd" || strings.HasPrefix(a, "--launchd=") ||
-			a == "--supervised" || strings.HasPrefix(a, "--supervised=") {
-			continue
+		if strings.HasPrefix(a, "-") {
+			trimmed := strings.TrimLeft(a, "-")
+			name, _, _ := strings.Cut(trimmed, "=")
+			if name == "d" || name == "detach" || name == "launchd" || name == "supervised" {
+				continue
+			}
 		}
 		out = append(out, a)
 	}
@@ -1184,8 +1356,13 @@ func stripLaunchdAndDetachFlags(args []string) []string {
 }
 
 func argsContainFlag(args []string, flagName string) bool {
+	want := strings.TrimLeft(flagName, "-")
 	for _, a := range args {
-		if a == flagName || strings.HasPrefix(a, flagName+"=") {
+		if !strings.HasPrefix(a, "-") {
+			continue
+		}
+		name, _, _ := strings.Cut(strings.TrimLeft(a, "-"), "=")
+		if name == want {
 			return true
 		}
 	}
@@ -1206,7 +1383,10 @@ func scrubDetachedEnv(base []string) []string {
 			strings.HasPrefix(k, "CODEX_") ||
 			strings.HasPrefix(k, "ANTIGRAVITY_") ||
 			k == "TERM_SESSION_ID" ||
-			k == "COLAB_RUNNER_LAUNCHD" {
+			k == "COLAB_RUNNER_LAUNCHD" ||
+			k == supervisorManagedEnv ||
+			k == supervisorDaemonEnv ||
+			k == launchdManagedEnv {
 			continue
 		}
 		out = append(out, kv)
@@ -1260,7 +1440,7 @@ func cmdReplace(args []string) error {
 	fs.Var(&extraExcludes, "exclude", "Additional rclone & archive exclude pattern for this job (repeatable, e.g. '**/optimizer.pt')")
 
 	if err := fs.Parse(args); err != nil {
-		return err
+		return handleFlagParseError(args, err)
 	}
 	if *session == "" {
 		return fmt.Errorf("--session / -s is required")
@@ -1389,7 +1569,7 @@ func cmdCancel(args []string) error {
 	advanceNext := fs.Bool("next", false, "Immediately start the next queued job instead of pausing in idle")
 
 	if err := fs.Parse(args); err != nil {
-		return err
+		return handleFlagParseError(args, err)
 	}
 	if *session == "" {
 		return fmt.Errorf("--session / -s is required")
@@ -1447,7 +1627,7 @@ func cmdHold(args []string) error {
 	release := fs.Bool("release", false, "Release idle hold immediately (sets idle timeout to 0; stops VM now if idle)")
 
 	if err := fs.Parse(args); err != nil {
-		return err
+		return handleFlagParseError(args, err)
 	}
 	if *session == "" {
 		return fmt.Errorf("--session / -s is required")
@@ -1550,7 +1730,7 @@ func cmdQueueAdd(args []string) error {
 	fs.Var(&extraExcludes, "exclude", "Additional rclone & archive exclude pattern for this job (repeatable, e.g. '**/optimizer.pt')")
 
 	if err := fs.Parse(args); err != nil {
-		return err
+		return handleFlagParseError(args, err)
 	}
 	if *session == "" {
 		return fmt.Errorf("--session / -s is required")
@@ -1671,7 +1851,7 @@ func cmdQueueList(args []string) error {
 	session := fs.String("session", "", "Colab session name (required)")
 	fs.StringVar(session, "s", "", "Colab session name (shorthand)")
 	if err := fs.Parse(args); err != nil {
-		return err
+		return handleFlagParseError(args, err)
 	}
 	if *session == "" {
 		return fmt.Errorf("--session / -s is required")
@@ -1727,7 +1907,7 @@ func cmdQueueRemove(args []string) error {
 	fs.StringVar(session, "s", "", "Colab session name (shorthand)")
 	jobIDFlag := fs.String("id", "", "Queued job ID to remove")
 	if err := fs.Parse(args); err != nil {
-		return err
+		return handleFlagParseError(args, err)
 	}
 	if *session == "" {
 		return fmt.Errorf("--session / -s is required")
@@ -1760,7 +1940,7 @@ func cmdQueueClear(args []string) error {
 	session := fs.String("session", "", "Colab session name (required)")
 	fs.StringVar(session, "s", "", "Colab session name (shorthand)")
 	if err := fs.Parse(args); err != nil {
-		return err
+		return handleFlagParseError(args, err)
 	}
 	if *session == "" {
 		return fmt.Errorf("--session / -s is required")
@@ -1786,7 +1966,7 @@ func cmdQueueResume(args []string) error {
 	session := fs.String("session", "", "Colab session name (required)")
 	fs.StringVar(session, "s", "", "Colab session name (shorthand)")
 	if err := fs.Parse(args); err != nil {
-		return err
+		return handleFlagParseError(args, err)
 	}
 	if *session == "" {
 		return fmt.Errorf("--session / -s is required")
@@ -1826,7 +2006,7 @@ func cmdStop(args []string) error {
 	slackWebhook := fs.String("slack-webhook", "", "Slack incoming webhook URL")
 	webhook := fs.String("webhook", "", "Generic webhook URL")
 	if err := fs.Parse(args); err != nil {
-		return err
+		return handleFlagParseError(args, err)
 	}
 	if *session == "" {
 		return fmt.Errorf("--session / -s is required")
@@ -1947,7 +2127,7 @@ func cmdStatus(args []string) error {
 	cachedOnly := fs.Bool("cached", false, "Show local watchdog state and last cached remote probe without calling `colab`")
 	fs.BoolVar(cachedOnly, "local", false, "Alias for --cached")
 	if err := fs.Parse(args); err != nil {
-		return err
+		return handleFlagParseError(args, err)
 	}
 	if *session == "" {
 		return fmt.Errorf("--session / -s is required")
@@ -2177,7 +2357,7 @@ func cmdLogs(args []string) error {
 	follow := fs.Bool("follow", false, "Poll and stream new lines")
 	fs.BoolVar(follow, "f", false, "Follow logs (shorthand)")
 	if err := fs.Parse(args); err != nil {
-		return err
+		return handleFlagParseError(args, err)
 	}
 	if *session == "" {
 		return fmt.Errorf("--session / -s is required")
@@ -2373,7 +2553,7 @@ func cmdSSH(args []string) error {
 	attach := fs.Bool("attach", false, "Attach directly to tmux session 'job'")
 	sshKey := fs.String("ssh-key", "", "Dedicated SSH key path (default: ~/.ssh/colab_ed25519)")
 	if err := fs.Parse(args); err != nil {
-		return err
+		return handleFlagParseError(args, err)
 	}
 	if *session == "" {
 		return fmt.Errorf("--session / -s is required")
@@ -2417,7 +2597,7 @@ func cmdSync(args []string) error {
 	fs.StringVar(session, "s", "", "Colab session name (shorthand)")
 	timeoutStr := fs.String("timeout", "30m", "Max wait for remote Drive sync (0 = wait until done)")
 	if err := fs.Parse(args); err != nil {
-		return err
+		return handleFlagParseError(args, err)
 	}
 	if *session == "" {
 		return fmt.Errorf("--session / -s is required")
@@ -2518,7 +2698,7 @@ func cmdPull(args []string) error {
 	includeMeta := fs.Bool("include-meta", false, "Also download .colab-runner/ metadata and logs")
 	rcloneConf := fs.String("rclone-config", "", "Path to rclone.conf (default: saved session config or ~/.config/rclone/rclone.conf)")
 	if err := fs.Parse(args); err != nil {
-		return err
+		return handleFlagParseError(args, err)
 	}
 	if *session == "" {
 		return fmt.Errorf("--session / -s is required")
@@ -2554,7 +2734,7 @@ func cmdList(args []string) error {
 	subpath := fs.String("path", "", "Optional subpath inside the remote workdir")
 	rcloneConf := fs.String("rclone-config", "", "Path to rclone.conf")
 	if err := fs.Parse(args); err != nil {
-		return err
+		return handleFlagParseError(args, err)
 	}
 	if *session == "" {
 		return fmt.Errorf("--session / -s is required")
@@ -2583,7 +2763,7 @@ func cmdNotifyTest(args []string) error {
 	slack := fs.String("slack-webhook", os.Getenv("COLAB_SLACK_WEBHOOK_URL"), "Slack webhook URL")
 	webhook := fs.String("webhook", os.Getenv("COLAB_WEBHOOK_URL"), "Generic/Discord/ntfy webhook URL")
 	if err := fs.Parse(args); err != nil {
-		return err
+		return handleFlagParseError(args, err)
 	}
 	n := notify.New(*session, !*noMacOS, *slack, *webhook)
 	errs := n.Send("Test Notification", "colab-runner notifications are configured and working.", notify.LevelInfo)

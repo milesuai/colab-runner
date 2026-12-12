@@ -503,3 +503,38 @@ func TestLearnedCapTTLExpiry(t *testing.T) {
 		t.Fatalf("explicit override G4 = %d(%s), want 3(override)", capVal, src)
 	}
 }
+
+func TestValidateSessionNameAndWatchdogFlockLiveness(t *testing.T) {
+	for _, bad := range []string{"", "..", "a/b", `a\b`, "_supervisor", "_account_locks"} {
+		if err := ValidateSessionName(bad); err == nil {
+			t.Fatalf("expected ValidateSessionName(%q) to fail", bad)
+		}
+	}
+	if err := ValidateSessionName("vector-draw-v5-t2"); err != nil {
+		t.Fatalf("expected valid session name, got: %v", err)
+	}
+
+	// Verify watchdog.lock flock liveness is immune to stale PID reuse after crash/reboot!
+	tmp := t.TempDir()
+	store, err := NewSessionStore("flock-live", tmp)
+	if err != nil {
+		t.Fatalf("NewSessionStore: %v", err)
+	}
+	release, err := store.AcquireWatchdogLock(os.Getpid())
+	if err != nil {
+		t.Fatalf("AcquireWatchdogLock: %v", err)
+	}
+	_ = store.WritePID(os.Getpid())
+	if pid, alive := store.IsWatchdogAlive(); !alive || pid != os.Getpid() {
+		t.Fatalf("expected alive while flock held, got pid=%d alive=%v", pid, alive)
+	}
+	// Second concurrent lock acquire must fail with ErrWatchdogAlreadyRunning!
+	if _, err2 := store.AcquireWatchdogLock(os.Getpid()); !errors.Is(err2, ErrWatchdogAlreadyRunning) {
+		t.Fatalf("expected ErrWatchdogAlreadyRunning while held, got: %v", err2)
+	}
+	// Release flock while LEAVING watchdog.pid containing a live PID (simulating PID reuse after reboot!).
+	release()
+	if pid, alive := store.IsWatchdogAlive(); alive {
+		t.Fatalf("expected IsWatchdogAlive=false once watchdog.lock is released even if watchdog.pid matches a live PID; got pid=%d", pid)
+	}
+}

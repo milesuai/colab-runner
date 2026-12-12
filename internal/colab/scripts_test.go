@@ -595,3 +595,56 @@ func TestAcquireAccountAssignLockSerializesAcrossCallers(t *testing.T) {
 	}
 	relDef2()
 }
+
+func TestAccountPreemptStateStreakCooldownAndClear(t *testing.T) {
+	root := t.TempDir()
+	t0 := time.Date(2026, 12, 12, 0, 0, 0, 0, time.UTC)
+
+	st1, cd1 := RecordAccountEarlyLoss(root, "default", t0, "lost in 55s")
+	if st1.ConsecutiveLosses != 1 || cd1 != 2*time.Minute {
+		t.Fatalf("loss 1: streak=%d cd=%v, want 1 / 2m", st1.ConsecutiveLosses, cd1)
+	}
+	if rem := st1.CooldownRemaining(t0.Add(30 * time.Second)); rem != 90*time.Second {
+		t.Fatalf("CooldownRemaining(30s) = %v, want 90s", rem)
+	}
+	if inSingle, _ := st1.InSingleRacerMode(t0.Add(5 * time.Minute)); !inSingle {
+		t.Fatalf("expected InSingleRacerMode=true at +5m")
+	}
+
+	// Second loss within 30m escalates to streak=2, 4m cooldown.
+	st2, cd2 := RecordAccountEarlyLoss(root, "default", t0.Add(3*time.Minute), "lost in 88s")
+	if st2.ConsecutiveLosses != 2 || cd2 != 4*time.Minute {
+		t.Fatalf("loss 2: streak=%d cd=%v, want 2 / 4m", st2.ConsecutiveLosses, cd2)
+	}
+
+	// Third & fourth losses cap at 6m cooldown.
+	st3, cd3 := RecordAccountEarlyLoss(root, "default", t0.Add(8*time.Minute), "lost in 60s")
+	if st3.ConsecutiveLosses != 3 || cd3 != 6*time.Minute {
+		t.Fatalf("loss 3: streak=%d cd=%v, want 3 / 6m", st3.ConsecutiveLosses, cd3)
+	}
+	_, cd4 := RecordAccountEarlyLoss(root, "default", t0.Add(15*time.Minute), "lost in 60s")
+	if cd4 != 6*time.Minute {
+		t.Fatalf("loss 4: cd=%v, want capped 6m", cd4)
+	}
+
+	// Reload from disk matches persisted state; another account ("tr") is unaffected!
+	loaded := LoadAccountPreemptState(root, "default")
+	if loaded.ConsecutiveLosses != 4 {
+		t.Fatalf("loaded streak=%d, want 4", loaded.ConsecutiveLosses)
+	}
+	if tr := LoadAccountPreemptState(root, "tr"); tr.ConsecutiveLosses != 0 {
+		t.Fatalf("unrelated account tr should have 0 streak, got %+v", tr)
+	}
+
+	// Clearing with an older VM acquisition timestamp must NOT erase a fresher sibling loss (L1)!
+	ClearAccountEarlyLoss(root, "default", t0.Add(10*time.Minute))
+	if still := LoadAccountPreemptState(root, "default"); still.ConsecutiveLosses != 4 {
+		t.Fatalf("ClearAccountEarlyLoss with older acquiredAt must not wipe fresher loss; got %+v", still)
+	}
+
+	// Clearing with an acquiredAt >= last loss resets cleanly.
+	ClearAccountEarlyLoss(root, "default", t0.Add(16*time.Minute))
+	if cleared := LoadAccountPreemptState(root, "default"); cleared.ConsecutiveLosses != 0 {
+		t.Fatalf("expected cleared streak=0, got %+v", cleared)
+	}
+}

@@ -21,7 +21,11 @@ import (
 
 const maxJobHistory = 50
 
-var errLocalNetworkOffline = errors.New("local network or Colab API unreachable")
+// ErrLocalNetworkOffline indicates the local machine cannot reach the Colab API / DNS
+// (e.g. Wi-Fi still reconnecting at macOS login/wake). Supervisors treat this as retryable.
+var ErrLocalNetworkOffline = errors.New("local network or Colab API unreachable")
+
+var errLocalNetworkOffline = ErrLocalNetworkOffline
 
 // Watchdog supervises a single Colab session: provisioning, Drive restore,
 // kernel heartbeat keep-alive, crash recovery, warm-idle holding, sequential
@@ -44,7 +48,8 @@ type Watchdog struct {
 	StopPollInterval        time.Duration // poll interval while a detached remote stop/sync op is running (default 3s)
 	RaceStagger             time.Duration // stagger delay between parallel GPU racers (default 2s; 0 when SleepFn is overridden)
 	RaceDrainTimeout        time.Duration // max time to let in-flight parallel racers finish after a winner is found (default 45s)
-	AccountLockRoot         string        // optional override for per-account assign lock dir (defaults to parent of Store.Dir)
+	AccountLockRoot         string                           // optional override for per-account assign lock dir (defaults to parent of Store.Dir)
+	OnBeforeExit            func(rc int, err error)          // optional callback invoked BEFORE ClearPID & watchdog.lock release (eliminates exit-ordering races)
 
 	logMu                  sync.Mutex
 	activeAccount          *config.AccountProfile
@@ -55,9 +60,11 @@ type Watchdog struct {
 	reattachedToRunningJob bool   // true when ProvisionAndLaunch/acquireVM reattached to an already-running tmux job
 	networkOffline         bool   // true while paused waiting for local DNS/network connectivity
 	lastOfflineLog         time.Time
-	vmAcquiredAt           time.Time // timestamp when current VM was acquired (for early-preemption detection)
-	earlyLossCount         int       // consecutive early (<5m) VM losses/preemptions
-	lowDiskNotified        bool      // throttles low-disk warning to once per job
+	vmAcquiredAt           time.Time         // timestamp when current VM was acquired (for early-preemption detection)
+	earlyLossCount         int               // consecutive early (<5m) VM losses/preemptions
+	earlyLossCleared       bool              // true once current VM passed >=5m healthy mark
+	earlyPreemptSlept      map[string]string // account -> last CooldownUntil timestamp this watchdog already slept through
+	lowDiskNotified        bool              // throttles low-disk warning to once per job
 	gpuName                string
 	vramGB                 float64
 	jobSeq                 int
@@ -1360,10 +1367,20 @@ func (w *Watchdog) acquireVM(ctx context.Context) (gpu string, reattached bool, 
 
 		allPairs := buildAcquirePairs(gpuCandidates, accounts, snapByName, standardFallbacks)
 		now := w.now()
+		lockRoot := w.accountLockRoot()
+		preemptByAcct := make(map[string]colab.AccountPreemptState, len(accounts))
+		for _, a := range accounts {
+			if a != nil {
+				preemptByAcct[a.Name] = colab.LoadAccountPreemptState(lockRoot, a.Name)
+			}
+		}
 
 		var eligiblePairs []acquirePair
 		var mismatchCooled []acquirePair
 		var blockedReasons []string
+		loggedPreemptCooldown := make(map[string]bool)
+		var minPreemptWait time.Duration
+		preemptBlockedCount := 0
 		waitableBlocked := 0
 		entitlementBlockedCount := 0
 
@@ -1375,6 +1392,22 @@ func (w *Watchdog) acquireVM(ctx context.Context) (gpu string, reattached bool, 
 				waitableBlocked++
 				blockedReasons = append(blockedReasons, fmt.Sprintf("%s/%s: account offline", pair.Account.Name, dashEmpty(gpuKey)))
 				continue
+			}
+			if ps := preemptByAcct[pair.Account.Name]; ps.CooldownUntil != "" && w.earlyPreemptSlept[pair.Account.Name] != ps.CooldownUntil {
+				if rem := ps.CooldownRemaining(now); rem > 0 {
+					waitableBlocked++
+					preemptBlockedCount++
+					if minPreemptWait == 0 || rem < minPreemptWait {
+						minPreemptWait = rem
+					}
+					if !loggedPreemptCooldown[pair.Account.Name] {
+						loggedPreemptCooldown[pair.Account.Name] = true
+						reason := fmt.Sprintf("account %q in early-preemption capacity cooldown (streak=%d, retrying in %s)", pair.Account.Name, ps.ConsecutiveLosses, rem.Round(time.Second))
+						w.logf("skipping %s: %s", pair.Account.Name, reason)
+						blockedReasons = append(blockedReasons, reason)
+					}
+					continue
+				}
 			}
 			if snap != nil && snap.BelowBudget {
 				waitableBlocked++
@@ -1467,7 +1500,8 @@ func (w *Watchdog) acquireVM(ctx context.Context) (gpu string, reattached bool, 
 			if entitlementBlockedCount > 0 && waitableBlocked == 0 {
 				return "", false, false, fmt.Errorf("permanent provisioning error: %s", summaryReason)
 			}
-			if maxAttempts > 0 && attempt >= maxAttempts {
+			preemptOnlyBlocked := len(allPairs) > 0 && preemptBlockedCount == len(allPairs)
+			if maxAttempts > 0 && attempt >= maxAttempts && !preemptOnlyBlocked {
 				break
 			}
 			if !notifiedWaiting {
@@ -1479,20 +1513,61 @@ func (w *Watchdog) acquireVM(ctx context.Context) (gpu string, reattached bool, 
 				)
 			}
 			waitSec := minInt(baseWait, 60)
+			if minPreemptWait > 0 {
+				waitSec = minInt(int(minPreemptWait.Seconds())+1, 60)
+			}
 			if waitSec <= 0 {
 				waitSec = 30
 			}
 			w.logf("all candidate (account, GPU) pairs blocked: %s — waiting %ds for a slot to free up...", truncate(summaryReason, 320), waitSec)
+			beforeSleep := w.now()
 			if !w.sleep(ctx, time.Duration(waitSec)*time.Second) {
 				return "", false, false, ctx.Err()
 			}
+			// Don't burn finite --acquire-retries while waiting out a sibling's preemption cooldown
+			// (only decrement when clock actually advanced so frozen-clock tests remain bounded).
+			if preemptOnlyBlocked && w.now().After(beforeSleep) {
+				attempt--
+			}
 			continue
+		}
+
+		// During an active early-preemption streak on an account when --acquire-parallel is on,
+		// enforce single-racer mode (1 GPU candidate per round for that account, rotating across
+		// fallback GPUs each round so no fallback tier is starved and no parallel assign burst
+		// hits an unstable pool). Sequential mode (--acquire-parallel=false) already probes 1 at a time.
+		if w.Cfg.AcquireParallel && len(eligiblePairs) > 1 {
+			byAcct := make(map[string][]acquirePair)
+			for _, p := range eligiblePairs {
+				byAcct[p.Account.Name] = append(byAcct[p.Account.Name], p)
+			}
+			singlePicked := make(map[string]bool)
+			var filtered []acquirePair
+			for _, p := range eligiblePairs {
+				ps := preemptByAcct[p.Account.Name]
+				if inSingle, until := ps.InSingleRacerMode(now); inSingle && len(byAcct[p.Account.Name]) > 1 {
+					if singlePicked[p.Account.Name] {
+						continue
+					}
+					singlePicked[p.Account.Name] = true
+					cands := byAcct[p.Account.Name]
+					chosen := cands[(attempt-1)%len(cands)]
+					w.logf("account %q in single-racer mode (early-preemption streak=%d, until %s); probing 1 candidate (%s, %d/%d) at a time",
+						chosen.Account.Name, ps.ConsecutiveLosses, until.Local().Format("15:04:05"), chosen.GPU.Raw, ((attempt-1)%len(cands))+1, len(cands))
+					filtered = append(filtered, chosen)
+					continue
+				}
+				filtered = append(filtered, p)
+			}
+			if len(filtered) > 0 {
+				eligiblePairs = filtered
+			}
 		}
 
 		// Serialize in-flight `colab new` POST /tun/m/assign rounds per account across all local
 		// colab-runner sessions (prevents multi-watchdog burst assign storms & colliding 412s).
 		var releaseAccountLocks func()
-		if lockRoot := w.accountLockRoot(); lockRoot != "" {
+		if lockRoot != "" {
 			acctSet := make(map[string]bool)
 			var sortedAccts []string
 			for _, p := range eligiblePairs {
@@ -1639,6 +1714,7 @@ func (w *Watchdog) acquireVM(ctx context.Context) (gpu string, reattached bool, 
 					w.vramGB = winner.gpuInfo.VRAMMiB / 1024.0
 				}
 				w.vmAcquiredAt = w.now()
+				w.earlyLossCleared = false
 				w.setActiveAccount(winner.pair.Account)
 				w.setColabSession(winner.colabSess)
 				if multiAccount || winner.colabSess != w.Cfg.Session || !winner.pair.Account.IsDefault() {
@@ -1697,6 +1773,7 @@ func (w *Watchdog) acquireVM(ctx context.Context) (gpu string, reattached bool, 
 							w.vramGB = info.VRAMMiB / 1024.0
 						}
 						w.vmAcquiredAt = w.now()
+						w.earlyLossCleared = false
 						w.setActiveAccount(pair.Account)
 						w.setColabSession(w.Cfg.Session)
 						if multiAccount || !pair.Account.IsDefault() {
@@ -1879,72 +1956,159 @@ func (w *Watchdog) ProvisionAndLaunch(ctx context.Context, forceNew bool) error 
 		}
 	}
 
-	warmReuse := false
-	if !exists {
-		w.rcloneUploaded = false
-		_, reatt, reusedExisting, err := w.acquireVM(ctx)
-		if err != nil {
-			return err
-		}
-		if reatt {
-			return nil
-		}
-		if reusedExisting {
-			warmReuse = true
-		}
-	} else {
-		w.logf("reusing active VM session %s", w.colabSession())
-		if err := w.verifyLiveVMRequirements(ctx, w.Cfg.GPU, w.Cfg.MinVRAMGB); err != nil {
-			if !w.Cfg.Reprovision {
-				return fmt.Errorf("%w; refusing to tear down live VM without --reprovision", err)
-			}
-			w.logf("live VM does not meet requirements (%v) and --reprovision set; syncing and replacing VM...", err)
-			_, _ = RunDetachedStopOp(ctx, w.activeClient(), w.colabSession(), colab.StopOpOptions{
-				Kind:         "stop",
-				Workdir:      w.Cfg.Workdir,
-				StopJob:      true,
-				StopSyncLoop: true,
-				DoSync:       !w.Cfg.NoDriveSync,
-				KillPrevOp:   true,
-			}, 30*time.Minute, w.sleep, nil)
-			_ = w.activeClient().StopSession(ctx, w.colabSession())
-			w.gpuName = ""
-			w.vramGB = 0
+	preStartLosses := 0
+	for {
+		warmReuse := false
+		acquiredFresh := false
+		if !exists {
 			w.rcloneUploaded = false
-			_, reatt, reusedExisting, acqErr := w.acquireVM(ctx)
-			if acqErr != nil {
-				return acqErr
+			_, reatt, reusedExisting, err := w.acquireVM(ctx)
+			if err != nil {
+				return err
 			}
 			if reatt {
 				return nil
 			}
 			if reusedExisting {
 				warmReuse = true
+			} else {
+				acquiredFresh = true
 			}
 		} else {
-			warmReuse = true
-			if w.ReplaceExistingOnAttach {
-				w.logf("stopping any active remote tmux job on reused VM before launch...")
-				if _, stopErr := RunDetachedStopOp(ctx, w.activeClient(), w.colabSession(), colab.StopOpOptions{
+			w.logf("reusing active VM session %s", w.colabSession())
+			if err := w.verifyLiveVMRequirements(ctx, w.Cfg.GPU, w.Cfg.MinVRAMGB); err != nil {
+				if !w.Cfg.Reprovision {
+					return fmt.Errorf("%w; refusing to tear down live VM without --reprovision", err)
+				}
+				w.logf("live VM does not meet requirements (%v) and --reprovision set; syncing and replacing VM...", err)
+				_, _ = RunDetachedStopOp(ctx, w.activeClient(), w.colabSession(), colab.StopOpOptions{
 					Kind:         "stop",
 					Workdir:      w.Cfg.Workdir,
 					StopJob:      true,
-					StopSyncLoop: false,
-					DoSync:       !w.ReplaceNoSyncOnAttach && !w.Cfg.NoDriveSync,
-					Force:        w.ReplaceForceOnAttach,
+					StopSyncLoop: true,
+					DoSync:       !w.Cfg.NoDriveSync,
 					KillPrevOp:   true,
-				}, 30*time.Minute, w.sleep, nil); stopErr != nil {
-					w.logf("WARN: stop-job before attach failed: %v", stopErr)
+				}, 30*time.Minute, w.sleep, nil)
+				_ = w.activeClient().StopSession(ctx, w.colabSession())
+				w.gpuName = ""
+				w.vramGB = 0
+				w.rcloneUploaded = false
+				_, reatt, reusedExisting, acqErr := w.acquireVM(ctx)
+				if acqErr != nil {
+					return acqErr
 				}
-				w.ReplaceExistingOnAttach = false
+				if reatt {
+					return nil
+				}
+				if reusedExisting {
+					warmReuse = true
+				} else {
+					acquiredFresh = true
+				}
+			} else {
+				warmReuse = true
+				if w.ReplaceExistingOnAttach {
+					w.logf("stopping any active remote tmux job on reused VM before launch...")
+					if _, stopErr := RunDetachedStopOp(ctx, w.activeClient(), w.colabSession(), colab.StopOpOptions{
+						Kind:         "stop",
+						Workdir:      w.Cfg.Workdir,
+						StopJob:      true,
+						StopSyncLoop: false,
+						DoSync:       !w.ReplaceNoSyncOnAttach && !w.Cfg.NoDriveSync,
+						Force:        w.ReplaceForceOnAttach,
+						KillPrevOp:   true,
+					}, 30*time.Minute, w.sleep, nil); stopErr != nil {
+						w.logf("WARN: stop-job before attach failed: %v", stopErr)
+					}
+					w.ReplaceExistingOnAttach = false
+				}
 			}
 		}
-	}
 
-	if err := w.ensureCodeSeededForActiveRemote(ctx); err != nil {
-		return err
+		if err := w.ensureCodeSeededForActiveRemote(ctx); err != nil {
+			return err
+		}
+		bootErr := w.bootstrapAndStartJob(ctx, warmReuse, true)
+		if bootErr == nil {
+			return nil
+		}
+		if errors.Is(bootErr, context.Canceled) || ctx.Err() != nil {
+			return bootErr
+		}
+		// If a freshly acquired VM disappeared during upload/bootstrap before the job even started,
+		// treat it as a Colab capacity signal (longer backoff + single-racer streak) rather than
+		// failing fatally before the workload ever ran.
+		if acquiredFresh {
+			vanished, uncertainVanish := w.vmVanishedBeforeJobStart(ctx, bootErr)
+			if vanished {
+				preStartLosses++
+				acct := w.Cfg.EffectiveAccount()
+				lived := time.Duration(0)
+				if !w.vmAcquiredAt.IsZero() {
+					lived = w.now().Sub(w.vmAcquiredAt).Round(time.Second)
+				}
+				if uncertainVanish {
+					// Best-effort cleanup in case the session still exists behind an uncertain check.
+					_ = w.activeClient().StopSession(ctx, w.colabSession())
+				}
+				ps, cooldown := colab.RecordAccountEarlyLoss(w.accountLockRoot(), acct, w.now(), "VM lost during bootstrap before job start")
+				w.earlyLossCount = ps.ConsecutiveLosses
+				if w.Cfg.AcquireRetries > 0 && preStartLosses >= w.Cfg.AcquireRetries {
+					return fmt.Errorf("VM lost before job start (%d/%d pre-start losses, streak=%d on account=%q): %w",
+						preStartLosses, w.Cfg.AcquireRetries, ps.ConsecutiveLosses, acct, bootErr)
+				}
+				msg := fmt.Sprintf("VM lost during bootstrap before job started (lived %s on account=%q colab_session=%q; Colab capacity crunch streak=%d) — backing off %s and enforcing single-racer mode on account %q before re-acquiring...",
+					lived, acct, w.colabSession(), ps.ConsecutiveLosses, cooldown.Round(time.Second), acct)
+				w.logf("WARN: %s", msg)
+				w.recordStateLastError(msg)
+				w.notify("Colab Capacity Crunch — Early Pre-Start VM Loss", msg, notify.LevelWarning)
+				if !w.sleep(ctx, cooldown) {
+					return ctx.Err()
+				}
+				w.markSleptPreemptCooldown(acct, ps.CooldownUntil)
+				exists = false
+				w.gpuName = ""
+				w.vramGB = 0
+				w.rcloneUploaded = false
+				w.vmAcquiredAt = time.Time{}
+				continue
+			}
+		}
+		return bootErr
 	}
-	return w.bootstrapAndStartJob(ctx, warmReuse, true)
+}
+
+func (w *Watchdog) markSleptPreemptCooldown(accountName, cooldownUntil string) {
+	if cooldownUntil == "" {
+		return
+	}
+	if w.earlyPreemptSlept == nil {
+		w.earlyPreemptSlept = make(map[string]string)
+	}
+	w.earlyPreemptSlept[accountName] = cooldownUntil
+}
+
+// vmVanishedBeforeJobStart checks whether a bootstrap/upload failure on a freshly assigned VM
+// was caused by Colab reclaiming the VM before the job even started (as opposed to a user
+// --setup failure or local config error). Never classifies a definitively live VM as vanished.
+func (w *Watchdog) vmVanishedBeforeJobStart(ctx context.Context, bootErr error) (vanished bool, uncertain bool) {
+	if bootErr == nil {
+		return false, false
+	}
+	lower := strings.ToLower(bootErr.Error())
+	if strings.Contains(lower, "rclone config not found at ") {
+		return false, false
+	}
+	exists, unc := w.activeClient().SessionExists(ctx, w.colabSession())
+	if !unc {
+		return !exists, false
+	}
+	// Only fall back to error-text heuristic when SessionExists itself was uncertain.
+	if (strings.Contains(lower, "session") && strings.Contains(lower, "not found")) ||
+		strings.Contains(lower, "404 not found") {
+		return true, true
+	}
+	return false, true
 }
 
 func (w *Watchdog) bootstrapAndStartJob(ctx context.Context, warmReuse bool, uploadRclone bool) error {
@@ -2878,10 +3042,7 @@ func (w *Watchdog) attachToLiveVM(ctx context.Context, prevState *config.Session
 	}
 	exists, uncertain := w.findActiveColabSession(ctx)
 	if uncertain {
-		if w.AttachOnly {
-			return false, false, fmt.Errorf("cannot reach Colab API to inspect session %q (check network connectivity)", w.Cfg.Session)
-		}
-		return false, false, nil
+		return false, false, fmt.Errorf("cannot reach Colab API to inspect session %q (check network connectivity): %w", w.Cfg.Session, ErrLocalNetworkOffline)
 	}
 	if !exists {
 		if w.AttachOnly {
@@ -2892,17 +3053,23 @@ func (w *Watchdog) attachToLiveVM(ctx context.Context, prevState *config.Session
 
 	var probe *colab.ProbeResult
 	var lastProbeErr error
+	lastProbeOffline := false
+	lastProbeLockBusy := false
 	for try := 1; try <= 3; try++ {
 		pRes := w.activeClient().ExecPython(ctx, w.colabSession(), colab.BuildProbePython(w.Cfg.Workdir, 100), 30)
 		p, pErr := colab.ParseProbeOutput(pRes.Stdout)
 		if pRes.OK() && pErr == nil {
 			probe = p
 			lastProbeErr = nil
+			lastProbeOffline = false
+			lastProbeLockBusy = false
 			break
 		}
 		_ = w.Store.SaveLastErrorLog(fmt.Sprintf("attach probe (try %d/3)", try), pRes.ExitCode, pRes.Stdout, pRes.Stderr, firstNonNilErr(pRes.Err, pErr))
+		lastProbeOffline = colab.IsLocalNetworkError(pRes, pErr)
+		lastProbeLockBusy = errors.Is(pRes.Err, colab.ErrExecLockBusy)
 		lastProbeErr = fmt.Errorf("probe remote VM (try %d/3): %s", try, summarizeCmdError(pRes, pErr, 300))
-		if try < 3 && colab.IsTransientExecError(pRes, pErr) {
+		if try < 3 && (colab.IsTransientExecError(pRes, pErr) || lastProbeLockBusy) {
 			if !w.sleep(ctx, 2*time.Second) {
 				return false, false, ctx.Err()
 			}
@@ -2911,16 +3078,31 @@ func (w *Watchdog) attachToLiveVM(ctx context.Context, prevState *config.Session
 		break
 	}
 	if probe == nil {
+		if lastProbeOffline {
+			return false, false, fmt.Errorf("failed to probe live Colab VM %q: %v: %w", w.Cfg.Session, lastProbeErr, ErrLocalNetworkOffline)
+		}
+		if lastProbeLockBusy {
+			return false, false, fmt.Errorf("failed to probe live Colab VM %q: %w", w.Cfg.Session, colab.ErrExecLockBusy)
+		}
 		if w.AttachOnly {
 			return false, false, fmt.Errorf("failed to probe live Colab VM %q: %w", w.Cfg.Session, lastProbeErr)
 		}
 		return false, false, nil
 	}
 
-	// In --attach-if-running mode, only short-circuit startup when a remote tmux job is actually running.
-	if !w.AttachOnly && !probe.JobAlive {
+	// In --attach-if-running mode, attach if a remote tmux job is alive, OR if THIS EXACT
+	// supervised run (matching our pinned w.Cfg.RunID) already finished on this VM or entered
+	// warm-idle hold before a crash/SIGKILL respawn — while a fresh `start --launchd --cmd NEW`
+	// carries a brand-new RunID and therefore reuses the warm VM to execute NEW!
+	sameRunCompleted := w.Cfg.RunID != "" &&
+		((probe.StatusRun != "" && probe.StatusRun == w.Cfg.RunID) ||
+			(prevState != nil && prevState.VMState == "idle" &&
+				(prevState.RunID == w.Cfg.RunID || (prevState.LastJob != nil && prevState.LastJob.RunID == w.Cfg.RunID))))
+	if !w.AttachOnly && !probe.JobAlive && !sameRunCompleted {
 		return false, false, nil
 	}
+	// Attached/reused VMs are not freshly acquired by this Run() instance.
+	w.vmAcquiredAt = time.Time{}
 
 	// Inspect GPU & validate any explicit GPU/VRAM requirements (never tears down live VM!).
 	if err := w.verifyLiveVMRequirements(ctx, w.Cfg.GPU, w.Cfg.MinVRAMGB); err != nil {
@@ -3059,11 +3241,20 @@ func (w *Watchdog) attachToLiveVM(ctx context.Context, prevState *config.Session
 // Run supervises the session lifecycle: initial job, queued follow-up jobs,
 // warm-idle heartbeat hold with safety TTL, mid-flight replace/cancel, and crash recovery.
 // Returns the last job's exit code (0 on success) or a non-nil error.
-func (w *Watchdog) Run(ctx context.Context) (int, error) {
-	// Guard against competing watchdogs on the same session.
+func (w *Watchdog) Run(ctx context.Context) (finalRC int, finalErr error) {
+	// Guard against competing watchdogs on the same session (checks flock first, legacy PID fallback).
 	if pid, alive := w.Store.IsWatchdogAlive(); alive && pid != os.Getpid() {
-		return 1, fmt.Errorf("watchdog already running for session %q (pid %d)", w.Cfg.Session, pid)
+		return 1, fmt.Errorf("%w for session %q (pid %d)", config.ErrWatchdogAlreadyRunning, w.Cfg.Session, pid)
 	}
+	releaseWatchdogLock, lockErr := w.Store.AcquireWatchdogLock(os.Getpid())
+	if lockErr != nil {
+		if errors.Is(lockErr, config.ErrWatchdogAlreadyRunning) {
+			pid, _ := w.Store.ReadPID()
+			return 1, fmt.Errorf("%w for session %q (pid %d)", config.ErrWatchdogAlreadyRunning, w.Cfg.Session, pid)
+		}
+		return 1, fmt.Errorf("acquire watchdog lock: %w", lockErr)
+	}
+	defer releaseWatchdogLock()
 
 	// Preserve monotonic job sequence & history across separate sessions in the same state dir.
 	prevState, _ := w.Store.LoadState()
@@ -3082,6 +3273,13 @@ func (w *Watchdog) Run(ctx context.Context) (int, error) {
 		return 1, fmt.Errorf("write pid: %w", err)
 	}
 	defer w.Store.ClearPID()
+	// Registered AFTER ClearPID and releaseWatchdogLock so LIFO order runs OnBeforeExit FIRST
+	// (eliminates any window where watchdog.pid/lock is gone before supervision unit is removed).
+	defer func() {
+		if w.OnBeforeExit != nil {
+			w.OnBeforeExit(finalRC, finalErr)
+		}
+	}()
 
 	w.Store.CleanupStaleAcks(24 * time.Hour)
 
@@ -3118,7 +3316,11 @@ func (w *Watchdog) Run(ctx context.Context) (int, error) {
 			if prevState != nil && prevState.VMState != "" {
 				st.VMState = prevState.VMState
 			}
-			st.Status = "failed"
+			if errors.Is(attachErr, ErrLocalNetworkOffline) {
+				st.Status = "network_offline"
+			} else {
+				st.Status = "failed"
+			}
 			st.LastError = attachErr.Error()
 			_ = w.Store.SaveState(st)
 			return 1, attachErr
@@ -3147,6 +3349,15 @@ func (w *Watchdog) Run(ctx context.Context) (int, error) {
 				st.VMState = "stopped"
 				_ = w.Store.SaveState(st)
 				return 0, ctx.Err()
+			}
+			if errors.Is(err, ErrLocalNetworkOffline) {
+				if prevState != nil && prevState.VMState != "" {
+					st.VMState = prevState.VMState
+				}
+				st.Status = "network_offline"
+				st.LastError = err.Error()
+				_ = w.Store.SaveState(st)
+				return 1, err
 			}
 			st.Status = "failed"
 			st.VMState = "stopped"
@@ -3355,6 +3566,28 @@ func (w *Watchdog) Run(ctx context.Context) (int, error) {
 				return lastExitCode, nil
 			}
 
+			// Record early (<5m) Colab preemption on the account even if MaxRestarts is already
+			// exhausted, so sibling sessions immediately back off and drop to single-racer mode.
+			var earlyPreemptState colab.AccountPreemptState
+			var earlyCooldown time.Duration
+			var earlyLived time.Duration
+			isEarlyLoss := false
+			if !w.vmAcquiredAt.IsZero() {
+				earlyLived = w.now().Sub(w.vmAcquiredAt).Round(time.Second)
+				if earlyLived >= 0 && earlyLived < 5*time.Minute {
+					isEarlyLoss = true
+					earlyPreemptState, earlyCooldown = colab.RecordAccountEarlyLoss(
+						w.accountLockRoot(),
+						w.Cfg.EffectiveAccount(),
+						w.now(),
+						fmt.Sprintf("VM vanished %s after acquisition (%s)", earlyLived, truncate(errDetail, 120)),
+					)
+					w.earlyLossCount = earlyPreemptState.ConsecutiveLosses
+				}
+				// Reset immediately so a failed recovery attempt cannot double-record the same lost VM.
+				w.vmAcquiredAt = time.Time{}
+			}
+
 			// VM died, was preempted, or kernel permanently wedged while running a job -> auto-recover!
 			if st.Restarts >= w.Cfg.MaxRestarts {
 				msg := fmt.Sprintf("VM lost and max restarts (%d) exceeded. Last log:\n%s", w.Cfg.MaxRestarts, truncate(lastLogTail, 300))
@@ -3374,26 +3607,14 @@ func (w *Watchdog) Run(ctx context.Context) (int, error) {
 			_ = w.Store.SaveState(st)
 
 			backoff := time.Duration(minInt(st.Restarts*5, 30)) * time.Second
-			if !w.vmAcquiredAt.IsZero() {
-				lived := w.now().Sub(w.vmAcquiredAt).Round(time.Second)
-				if lived >= 0 && lived < 5*time.Minute {
-					w.earlyLossCount++
-					earlyWaitSec := minInt(30*w.earlyLossCount, 180)
-					backoff = time.Duration(earlyWaitSec) * time.Second
-					earlyMsg := fmt.Sprintf("early VM loss/preemption detected (lived %s on account=%q gpu=%q colab_session=%q; Colab reclaimed assignment without local unassign, consecutive=%d) — cooling down %ds before re-acquiring (attempt %d/%d)...",
-						lived, w.Cfg.EffectiveAccount(), dashEmpty(st.GPUName), w.colabSession(), w.earlyLossCount, earlyWaitSec, st.Restarts, w.Cfg.MaxRestarts)
-					w.logf("WARN: %s", earlyMsg)
-					st.LastError = truncate(earlyMsg, 400)
-					_ = w.Store.SaveState(st)
-					w.notify("VM Disconnected — Auto-Resuming (Early Preemption)", earlyMsg, notify.LevelWarning)
-				} else {
-					w.logf("VM disconnected/unhealthy — auto-resuming (attempt %d/%d)...", st.Restarts, w.Cfg.MaxRestarts)
-					w.notify(
-						"VM Disconnected — Auto-Resuming",
-						fmt.Sprintf("Attempt %d/%d. Reprovisioning VM and restoring %s.\nLast output: %s", st.Restarts, w.Cfg.MaxRestarts, remoteLabel(w.Cfg), truncate(lastLine(lastLogTail), 140)),
-						notify.LevelWarning,
-					)
-				}
+			if isEarlyLoss {
+				backoff = earlyCooldown
+				earlyMsg := fmt.Sprintf("early VM loss/preemption detected (lived %s on account=%q gpu=%q colab_session=%q; Colab reclaimed assignment without local unassign, streak=%d) — backing off %s and enforcing single-racer mode on account %q before re-acquiring (attempt %d/%d)...",
+					earlyLived, w.Cfg.EffectiveAccount(), dashEmpty(st.GPUName), w.colabSession(), earlyPreemptState.ConsecutiveLosses, backoff.Round(time.Second), w.Cfg.EffectiveAccount(), st.Restarts, w.Cfg.MaxRestarts)
+				w.logf("WARN: %s", earlyMsg)
+				st.LastError = truncate(earlyMsg, 400)
+				_ = w.Store.SaveState(st)
+				w.notify("VM Disconnected — Auto-Resuming (Early Preemption)", earlyMsg, notify.LevelWarning)
 			} else {
 				w.logf("VM disconnected/unhealthy — auto-resuming (attempt %d/%d)...", st.Restarts, w.Cfg.MaxRestarts)
 				w.notify(
@@ -3406,6 +3627,9 @@ func (w *Watchdog) Run(ctx context.Context) (int, error) {
 			// Backoff briefly before reprovisioning.
 			if !w.sleep(ctx, backoff) {
 				return 0, ctx.Err()
+			}
+			if isEarlyLoss {
+				w.markSleptPreemptCooldown(w.Cfg.EffectiveAccount(), earlyPreemptState.CooldownUntil)
 			}
 
 			if err := w.ProvisionAndLaunch(ctx, true); err != nil {
@@ -3452,8 +3676,10 @@ func (w *Watchdog) Run(ctx context.Context) (int, error) {
 		consecutiveFailures = 0
 		w.clearNetworkOffline(st, fmt.Sprintf("resumed monitoring live VM (vm_state=%s, job_alive=%v)", st.VMState, probe.JobAlive))
 		now := w.now()
-		if w.earlyLossCount > 0 && !w.vmAcquiredAt.IsZero() && now.Sub(w.vmAcquiredAt) >= 5*time.Minute {
+		if !w.earlyLossCleared && !w.vmAcquiredAt.IsZero() && now.Sub(w.vmAcquiredAt) >= 5*time.Minute {
+			w.earlyLossCleared = true
 			w.earlyLossCount = 0
+			colab.ClearAccountEarlyLoss(w.accountLockRoot(), w.Cfg.EffectiveAccount(), w.vmAcquiredAt)
 		}
 		st.LastHeartbeatAt = now.Format(time.RFC3339)
 		if probe.LastSync != "" {

@@ -2981,11 +2981,371 @@ func TestEarlyVMLossPreemptionDetectionAndCooldown(t *testing.T) {
 	}
 	foundCooldown := false
 	for _, d := range sleeps {
-		if d == 30*time.Second {
+		if d == 2*time.Minute {
 			foundCooldown = true
 		}
 	}
 	if !foundCooldown {
-		t.Fatalf("expected 30s early-preemption cooldown sleep, got sleeps=%v", sleeps)
+		t.Fatalf("expected 2m early-preemption capacity cooldown sleep, got sleeps=%v", sleeps)
+	}
+}
+
+func TestEarlyVMLossDuringBootstrapRetriesAsCapacitySignalAndEnforcesSingleRacer(t *testing.T) {
+	// Fresh VM #1 vanishes during bootstrap before the job starts -> treated as a Colab capacity
+	// signal (2m backoff + single-racer mode on account "default", probing only G4 instead of
+	// racing G4+A100 in parallel on attempt 2), then VM #2 bootstraps & completes cleanly!
+	now := time.Date(2026, 12, 12, 0, 10, 0, 0, time.UTC)
+	var sleeps []time.Duration
+	lockRoot := t.TempDir()
+
+	bootAttempts := 0
+	var round2GPUs []string
+	var mu sync.Mutex
+
+	client := &fakeClient{
+		existsQueue: []struct{ exists, uncertain bool }{
+			{false, false}, // initial ProvisionAndLaunch
+			{false, false}, // vmVanishedBeforeJobStart SessionExists -> VM gone!
+		},
+		newSessionFn: func(_ context.Context, session, gpu, _ string, _ bool) colab.CmdResult {
+			mu.Lock()
+			if bootAttempts >= 1 {
+				round2GPUs = append(round2GPUs, gpu)
+			}
+			mu.Unlock()
+			if gpu == "G4" {
+				return colab.CmdResult{ExitCode: 0, Stdout: "Session READY."}
+			}
+			return colab.CmdResult{ExitCode: 1, Stderr: "503 Service Unavailable"}
+		},
+		gpuCheckFn: func(_ string) colab.CmdResult {
+			return colab.CmdResult{ExitCode: 0, Stdout: `COLAB_RUNNER_GPU={"has_gpu":true,"name":"NVIDIA RTX PRO 6000 Blackwell Server Edition","vram_mib":97887}` + "\n"}
+		},
+		execHandlers: []func(string) colab.CmdResult{
+			// Probe after VM #2 bootstraps: job completes cleanly!
+			func(string) colab.CmdResult {
+				return probeOK(colab.ProbeResult{Heartbeat: true, JobAlive: false, Restored: true, StatusRun: "run-001", ExitCode: intPtr(0)})
+			},
+		},
+	}
+
+	// Override fakeClient bootstrap behavior via a tiny wrapper so bootstrap #1 fails with VM vanished!
+	wrap := &bootstrapFailOnceClient{
+		fakeClient: client,
+		failBoot: func() colab.CmdResult {
+			mu.Lock()
+			defer mu.Unlock()
+			bootAttempts++
+			if bootAttempts == 1 {
+				now = now.Add(45 * time.Second)
+				return colab.CmdResult{ExitCode: 1, Stderr: "[colab] Session 'testjob' not found."}
+			}
+			return colab.CmdResult{ExitCode: 0, Stdout: "[bootstrap] started tmux session 'job'.\nBOOTSTRAP_OK\n"}
+		},
+	}
+
+	wd, alerts, logBuf := makeTestWatchdog(t, client, func(c *config.RunConfig) {
+		c.GPU = "G4,A100:high-mem"
+		c.MinVRAMGB = 75
+		c.AcquireParallel = true
+		c.AcquireRetries = 5
+		c.MaxRestarts = 0 // even with max-restarts=0, pre-start VM loss is a capacity signal, NOT a job restart!
+	})
+	wd.Client = wrap
+	wd.AccountLockRoot = lockRoot
+	wd.NowFn = func() time.Time { return now }
+	wd.SleepFn = func(_ context.Context, d time.Duration) bool {
+		sleeps = append(sleeps, d)
+		now = now.Add(d)
+		return true
+	}
+
+	rc, err := wd.Run(context.Background())
+	if err != nil || rc != 0 {
+		t.Fatalf("expected pre-start VM loss to retry as capacity signal and succeed, got rc=%d err=%v\nlog:\n%s", rc, err, logBuf.String())
+	}
+	logs := logBuf.String()
+	if !strings.Contains(logs, "VM lost during bootstrap before job started") {
+		t.Fatalf("expected pre-start VM loss warning in log:\n%s", logs)
+	}
+	if !strings.Contains(logs, `account "default" in single-racer mode`) {
+		t.Fatalf("expected single-racer enforcement log after pre-start loss:\n%s", logs)
+	}
+	if len(round2GPUs) != 1 || round2GPUs[0] != "G4" {
+		t.Fatalf("expected round 2 under single-racer mode to probe ONLY G4 (not parallel G4+A100!), got %v\nlog:\n%s", round2GPUs, logs)
+	}
+	found2m := false
+	for _, d := range sleeps {
+		if d == 2*time.Minute {
+			found2m = true
+		}
+	}
+	if !found2m {
+		t.Fatalf("expected 2m capacity-signal backoff sleep, got %v", sleeps)
+	}
+	if !strings.Contains(strings.Join(*alerts, "\n"), "Early Pre-Start VM Loss") {
+		t.Fatalf("expected Early Pre-Start VM Loss notification, got %v", *alerts)
+	}
+}
+
+type bootstrapFailOnceClient struct {
+	*fakeClient
+	failBoot func() colab.CmdResult
+}
+
+func (b *bootstrapFailOnceClient) ExecPython(ctx context.Context, session, code string, timeoutSec int) colab.CmdResult {
+	if strings.Contains(code, "BOOTSTRAP_OK") {
+		return b.failBoot()
+	}
+	return b.fakeClient.ExecPython(ctx, session, code, timeoutSec)
+}
+
+func (b *bootstrapFailOnceClient) ForAccount(acct colab.AccountConfig) colab.Client {
+	return b
+}
+
+func TestMaxRestartsZeroStillRecordsAccountPreemptStreakForSiblingSessions(t *testing.T) {
+	lockRoot := t.TempDir()
+	now := time.Date(2026, 12, 12, 0, 20, 0, 0, time.UTC)
+
+	c1 := &fakeClient{
+		existsQueue: []struct{ exists, uncertain bool }{{false, false}, {false, false}},
+		gpuCheckFn: func(_ string) colab.CmdResult {
+			return colab.CmdResult{ExitCode: 0, Stdout: `COLAB_RUNNER_GPU={"has_gpu":true,"name":"NVIDIA A100-SXM4-80GB","vram_mib":81920}` + "\n"}
+		},
+		execHandlers: []func(string) colab.CmdResult{
+			func(string) colab.CmdResult {
+				now = now.Add(55 * time.Second)
+				return colab.CmdResult{ExitCode: 1, Stderr: "[colab] Session 'testjob' not found."}
+			},
+			func(string) colab.CmdResult {
+				return colab.CmdResult{ExitCode: 1, Stderr: "[colab] Session 'testjob' not found."}
+			},
+		},
+	}
+
+	wd1, _, _ := makeTestWatchdog(t, c1, func(c *config.RunConfig) {
+		c.GPU = "A100:high-mem"
+		c.FailureThreshold = 2
+		c.MaxRestarts = 0
+	})
+	wd1.AccountLockRoot = lockRoot
+	wd1.NowFn = func() time.Time { return now }
+
+	rc, err := wd1.Run(context.Background())
+	if rc != 1 || err == nil || !strings.Contains(err.Error(), "max restarts (0) exceeded") {
+		t.Fatalf("expected FATAL max restarts (0) exceeded, got rc=%d err=%v", rc, err)
+	}
+
+	// Verify sibling sessions on account "default" immediately see streak=1, cooldown=2m, and single-racer mode!
+	ps := colab.LoadAccountPreemptState(lockRoot, "default")
+	if ps.ConsecutiveLosses != 1 {
+		t.Fatalf("expected persisted ConsecutiveLosses=1 after early loss even with MaxRestarts=0, got %+v", ps)
+	}
+	if rem := ps.CooldownRemaining(now); rem <= 0 {
+		t.Fatalf("expected positive CooldownRemaining for sibling sessions, got %v", rem)
+	}
+	if inSingle, _ := ps.InSingleRacerMode(now); !inSingle {
+		t.Fatalf("expected InSingleRacerMode=true for sibling sessions")
+	}
+}
+
+func TestSingleRacerModeRotatesFallbackGPUsWhenFirstGPU503s(t *testing.T) {
+	// H1 regression: during an active preemption streak with --gpu G4,A100:high-mem --acquire-parallel,
+	// Round 1 probes ONLY G4 (503) and Round 2 rotates to ONLY A100:high-mem (succeeds!) —
+	// never starving fallback GPUs AND never launching >1 concurrent racer on the streaked account!
+	lockRoot := t.TempDir()
+	now := time.Date(2026, 12, 12, 0, 30, 0, 0, time.UTC)
+	// Seed an active single-racer streak whose cooldown has already elapsed.
+	_, _ = colab.RecordAccountEarlyLoss(lockRoot, "default", now.Add(-5*time.Minute), "prior early loss")
+
+	var probedGPUs []string
+	client := &fakeClient{
+		existsQueue: []struct{ exists, uncertain bool }{{false, false}, {false, false}},
+		newSessionFn: func(_ context.Context, _, gpu, _ string, _ bool) colab.CmdResult {
+			probedGPUs = append(probedGPUs, gpu)
+			if gpu == "A100" {
+				return colab.CmdResult{ExitCode: 0, Stdout: "Session READY."}
+			}
+			return colab.CmdResult{ExitCode: 1, Stderr: "503 Service Unavailable"}
+		},
+		gpuCheckFn: func(_ string) colab.CmdResult {
+			return colab.CmdResult{ExitCode: 0, Stdout: `COLAB_RUNNER_GPU={"has_gpu":true,"name":"NVIDIA A100-SXM4-80GB","vram_mib":81920}` + "\n"}
+		},
+		execHandlers: []func(string) colab.CmdResult{
+			func(string) colab.CmdResult {
+				return probeOK(colab.ProbeResult{Heartbeat: true, JobAlive: false, Restored: true, StatusRun: "run-001", ExitCode: intPtr(0)})
+			},
+		},
+	}
+
+	wd, _, logBuf := makeTestWatchdog(t, client, func(c *config.RunConfig) {
+		c.GPU = "G4,A100:high-mem"
+		c.MinVRAMGB = 75
+		c.AcquireParallel = true
+		c.AcquireRetries = 4
+	})
+	wd.AccountLockRoot = lockRoot
+	wd.NowFn = func() time.Time { return now }
+
+	rc, err := wd.Run(context.Background())
+	if err != nil || rc != 0 {
+		t.Fatalf("expected single-racer rotation to acquire A100 on round 2, got rc=%d err=%v\nlog:\n%s", rc, err, logBuf.String())
+	}
+	if strings.Join(probedGPUs, ",") != "G4,A100" {
+		t.Fatalf("expected single-racer probes [G4, A100], got %v\nlog:\n%s", probedGPUs, logBuf.String())
+	}
+}
+
+func TestVMVanishedBeforeJobStartNeverTriggersWhenSessionExists(t *testing.T) {
+	// H2 regression: if SessionExists definitively reports exists=true, a user --setup failure
+	// whose stderr contains "session" and "not found" MUST NOT be classified as VM vanished!
+	client := &fakeClient{
+		existsQueue: []struct{ exists, uncertain bool }{{true, false}},
+	}
+	wd, _, _ := makeTestWatchdog(t, client, nil)
+	bootErr := errors.New("bootstrap failed (exit 1): ModuleNotFoundError: onnxruntime session not found")
+	vanished, unc := wd.vmVanishedBeforeJobStart(context.Background(), bootErr)
+	if vanished || unc {
+		t.Fatalf("expected vanished=false, unc=false when SessionExists=true; got vanished=%v unc=%v", vanished, unc)
+	}
+}
+
+func TestAttachIfRunningAfterCrashDuringIdleOrCompletionDoesNotRerunJob(t *testing.T) {
+	// H5 regression: if a supervised watchdog is SIGKILLed right after job-001 wrote status.json
+	// (or while holding the VM in warm idle), respawned `start --attach-if-running` MUST process
+	// the finished status / resume idle instead of re-executing --cmd!
+	client := &fakeClient{
+		existsQueue: []struct{ exists, uncertain bool }{{true, false}},
+		execHandlers: []func(string) colab.CmdResult{
+			// 1. Attach probe: job-001 already finished with StatusRun matching prevState.RunID!
+			func(string) colab.CmdResult {
+				return probeOK(colab.ProbeResult{
+					Heartbeat: true,
+					JobAlive:  false,
+					SyncAlive: true,
+					Restored:  true,
+					StatusRun: "finished-run-id",
+					ExitCode:  intPtr(0),
+					LogFile:   "job-001.log",
+				})
+			},
+			// 2. GPU inspection during attach
+			func(string) colab.CmdResult {
+				return colab.CmdResult{ExitCode: 0, Stdout: `COLAB_RUNNER_GPU={"has_gpu":true,"name":"NVIDIA A100-SXM4-80GB","vram_mib":81920}` + "\n"}
+			},
+			// 3. Main loop immediate poll processes exit_code=0 and stops VM cleanly!
+			func(string) colab.CmdResult {
+				return probeOK(colab.ProbeResult{
+					Heartbeat: true,
+					JobAlive:  false,
+					SyncAlive: true,
+					Restored:  true,
+					StatusRun: "finished-run-id",
+					ExitCode:  intPtr(0),
+					LogFile:   "job-001.log",
+				})
+			},
+		},
+	}
+
+	wd, _, logBuf := makeTestWatchdog(t, client, func(c *config.RunConfig) {
+		c.RunID = "finished-run-id" // pinned RunID from supervisor unit matches the completed remote run!
+		c.IdleTimeoutSec = 0
+	})
+	wd.AttachIfRunning = true
+	_ = wd.Store.SaveState(&config.SessionState{
+		Session: "testjob",
+		RunID:   "finished-run-id",
+		Status:  "running",
+		VMState: "running",
+		JobSeq:  1,
+		CurrentJob: &config.JobRecord{
+			ID:      "job-001",
+			Seq:     1,
+			RunID:   "finished-run-id",
+			Cmd:     "python train.py",
+			LogFile: "job-001.log",
+			Status:  "running",
+		},
+	})
+
+	rc, err := wd.Run(context.Background())
+	if err != nil || rc != 0 {
+		t.Fatalf("expected attach-if-running to finalize completed run without re-running, got rc=%d err=%v\nlog:\n%s", rc, err, logBuf.String())
+	}
+	if len(client.bootstrapScripts) != 0 {
+		t.Fatalf("MUST NOT re-bootstrap / re-run already-completed job! bootstraps=%d\nlog:\n%s", len(client.bootstrapScripts), logBuf.String())
+	}
+}
+
+func TestAttachIfRunningFreshNewRunOnIdleVMExecutesNewCmd(t *testing.T) {
+	// High #1 regression: live warm VM whose previous job already finished (no running watchdog,
+	// VM idle). A fresh `start --launchd --cmd NEW` receives a brand-new pinned RunID != prevState.RunID,
+	// so it MUST reuse the warm VM and launch NEW instead of silently adopting the old finished run!
+	client := &fakeClient{
+		existsQueue: []struct{ exists, uncertain bool }{
+			{true, false}, // attachToLiveVM check
+			{true, false}, // ProvisionAndLaunch warm-reuse check
+		},
+		execHandlers: []func(string) colab.CmdResult{
+			// 1. Attach probe: old job already exited (StatusRun="old-finished-run"), no tmux job running.
+			func(string) colab.CmdResult {
+				return probeOK(colab.ProbeResult{
+					Heartbeat: true,
+					JobAlive:  false,
+					SyncAlive: true,
+					Restored:  true,
+					StatusRun: "old-finished-run",
+					ExitCode:  intPtr(0),
+					LogFile:   "job-001.log",
+				})
+			},
+			// 2. Main loop poll after bootstrapping NEW job: NEW run finishes cleanly!
+			func(string) colab.CmdResult {
+				return probeOK(colab.ProbeResult{
+					Heartbeat: true,
+					JobAlive:  false,
+					SyncAlive: true,
+					Restored:  true,
+					StatusRun: "brand-new-run-id",
+					ExitCode:  intPtr(0),
+					LogFile:   "job-002.log",
+				})
+			},
+		},
+	}
+
+	wd, _, logBuf := makeTestWatchdog(t, client, func(c *config.RunConfig) {
+		c.RunID = "brand-new-run-id"
+		c.Cmd = "python new_job.py"
+		c.IdleTimeoutSec = 0
+	})
+	wd.AttachIfRunning = true
+	_ = wd.Store.SaveState(&config.SessionState{
+		Session: "testjob",
+		RunID:   "old-finished-run",
+		Status:  "idle",
+		VMState: "idle",
+		JobSeq:  1,
+		LastJob: &config.JobRecord{
+			ID:      "job-001",
+			Seq:     1,
+			RunID:   "old-finished-run",
+			Cmd:     "python old_job.py",
+			LogFile: "job-001.log",
+			Status:  "completed",
+		},
+	})
+
+	rc, err := wd.Run(context.Background())
+	if err != nil || rc != 0 {
+		t.Fatalf("expected fresh start on idle VM to run new_job.py, got rc=%d err=%v\nlog:\n%s", rc, err, logBuf.String())
+	}
+	if client.newCalls != 0 {
+		t.Fatalf("expected warm VM reuse with 0 colab new calls, got %d", client.newCalls)
+	}
+	if len(client.bootstrapScripts) != 1 {
+		t.Fatalf("expected new_job.py to be bootstrapped on warm VM (1 bootstrap), got %d\nlog:\n%s", len(client.bootstrapScripts), logBuf.String())
 	}
 }

@@ -53,3 +53,14 @@ func AcquireSessionExecLock(ctx context.Context, lockPath string, wait time.Dura
 		}
 	}
 }
+
+// IsLockHeld reports whether lockPath currently exists on Windows.
+func IsLockHeld(lockPath string) (exists bool, held bool) {
+	if lockPath == "" {
+		return false, false
+	}
+	if _, err := os.Stat(lockPath); err != nil {
+		return false, false
+	}
+	return true, true
+}

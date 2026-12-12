@@ -4637,3 +4637,87 @@ func TestAttachToLiveVMVanishedDuringProbeOrGPUCheckFallsBackAndReportsCleanAtta
 		}
 	})
 }
+
+func TestBootstrapReuploadsDriveConfigWhenAdoptedVMMissingIt(t *testing.T) {
+	var uploadedRemotePaths []string
+	var bootScripts []string
+	client := &fakeClient{
+		uploadFn: func(_, _, remotePath string) colab.CmdResult {
+			uploadedRemotePaths = append(uploadedRemotePaths, remotePath)
+			return colab.CmdResult{ExitCode: 0}
+		},
+		bootstrapOpHandlers: []func(code string) colab.CmdResult{
+			// First bootstrap attempt (warm reuse without re-uploading config) fails with "drive config missing"
+			func(code string) colab.CmdResult {
+				bootScripts = append(bootScripts, code)
+				return bootstrapOpOK(colab.BootstrapOpStatus{
+					Phase: "error",
+					Error: "drive config missing at /root/.config/colab-runner/drive.conf",
+				})
+			},
+			// Second bootstrap attempt after watchdog uploads /content/.colab_runner_drive.conf succeeds!
+			func(code string) colab.CmdResult {
+				bootScripts = append(bootScripts, code)
+				return bootstrapOpOK(colab.BootstrapOpStatus{
+					Phase:     "done",
+					JobAlive:  true,
+					SyncAlive: true,
+					Restored:  true,
+				})
+			},
+		},
+	}
+
+	confFile := filepath.Join(t.TempDir(), "rclone.conf")
+	if err := os.WriteFile(confFile, []byte("[gdrive]\ntype = drive\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	wd, _, _ := makeTestWatchdog(t, client, func(c *config.RunConfig) {
+		c.NoDriveSync = false
+		c.RcloneConfig = confFile
+		c.Remote = "gdrive:colab-work/test"
+	})
+	wd.SleepFn = func(_ context.Context, _ time.Duration) bool { return true }
+	// Simulate an adopted VM where watchdog initially assumed credentials were already on the VM.
+	wd.rcloneUploaded = true
+
+	if err := wd.bootstrapAndStartJob(context.Background(), true, false); err != nil {
+		t.Fatalf("expected bootstrapAndStartJob to auto-upload missing Drive config and succeed, got: %v", err)
+	}
+	if len(uploadedRemotePaths) != 1 || uploadedRemotePaths[0] != "/content/.colab_runner_drive.conf" {
+		t.Fatalf("expected exactly 1 upload to /content/.colab_runner_drive.conf, got %v", uploadedRemotePaths)
+	}
+	if len(bootScripts) != 2 {
+		t.Fatalf("expected 2 bootstrap invocations (initial + retry), got %d", len(bootScripts))
+	}
+	if !strings.Contains(bootScripts[0], `\"rclone_conf_up\":false`) {
+		t.Fatalf("expected first bootstrap script to have rclone_conf_up:false")
+	}
+	if !strings.Contains(bootScripts[1], `\"rclone_conf_up\":true`) {
+		t.Fatalf("expected retry bootstrap script to have rclone_conf_up:true")
+	}
+	if !wd.rcloneUploaded {
+		t.Fatalf("expected wd.rcloneUploaded=true after successful upload + retry")
+	}
+}
+
+func TestProvisionFailsFastBeforeAcquiringVMWhenDriveConfigMissingClientID(t *testing.T) {
+	client := &fakeClient{}
+	badConf := filepath.Join(t.TempDir(), "rclone.conf")
+	if err := os.WriteFile(badConf, []byte("[gdrive]\ntype = drive\ntoken = {\"access_token\":\"a\",\"refresh_token\":\"r\"}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	wd, _, _ := makeTestWatchdog(t, client, func(c *config.RunConfig) {
+		c.NoDriveSync = false
+		c.RcloneConfig = badConf
+		c.Remote = "gdrive:colab-work/test"
+	})
+
+	err := wd.ProvisionAndLaunch(context.Background(), false)
+	if err == nil || !strings.Contains(err.Error(), "missing client_id") {
+		t.Fatalf("expected ProvisionAndLaunch to fail fast on missing client_id, got: %v", err)
+	}
+	if client.newCalls != 0 {
+		t.Fatalf("ProvisionAndLaunch must NOT acquire any Colab VM when Drive config is invalid; newCalls=%d", client.newCalls)
+	}
+}

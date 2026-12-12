@@ -79,7 +79,7 @@ type BootstrapOpStatus struct {
 	LaunchedRunID string  `json:"launched_run_id,omitempty"`
 	PID           int     `json:"pid,omitempty"`
 	PGID          int     `json:"pgid,omitempty"`
-	Phase         string  `json:"phase"` // starting, rclone_install, drive_restore, unpack_code, write_scripts, setup, launch_tmux, done, error, killed
+	Phase         string  `json:"phase"` // starting, drive_restore, unpack_code, write_scripts, setup, launch_tmux, done, error, killed
 	Detail        string  `json:"detail,omitempty"`
 	Error         string  `json:"error,omitempty"`
 	ExitCode      int     `json:"rc,omitempty"`
@@ -133,9 +133,9 @@ REMOTE=%q
 META="$WORKDIR/.colab-runner"
 GUARD="$META/restored.ok"
 EXCLUDES="$META/excludes"
-BASELINE="/tmp/colab_code_baseline.json"
-DYN_EXCLUDES="/tmp/colab_unchanged_code.excludes"
-LOCK="/tmp/colab-runner-sync.lock"
+BASELINE="${COLAB_RUNNER_BOOTSTRAP_DIR:-/tmp}/colab_code_baseline.json"
+DYN_EXCLUDES="${COLAB_RUNNER_BOOTSTRAP_DIR:-/tmp}/colab_unchanged_code.excludes"
+LOCK="${COLAB_RUNNER_BOOTSTRAP_DIR:-/tmp}/colab-runner-sync.lock"
 
 if [ ! -f "$GUARD" ]; then
   echo "[colab-runner-sync] REFUSING sync: guard $GUARD missing (restore not confirmed)" >&2
@@ -145,7 +145,7 @@ fi
 (
   LOCK_WAIT="${COLAB_SYNC_LOCK_WAIT:-300}"
   flock -w "$LOCK_WAIT" 9
-  EXTRA_ARGS=(--exclude "/.colab-runner/code.tar.gz")
+  EXTRA_ARGS=(--exclude "/.colab-runner/code.tar.gz" --exclude "**/.colab_dl_*.partial")
   if [ "${COLAB_SYNC_STATS:-0}" = "1" ]; then
     EXTRA_ARGS+=(--stats 10s --stats-one-line -v)
   fi
@@ -165,6 +165,8 @@ fi
     python3 - "$WORKDIR" "$BASELINE" "$DYN_EXCLUDES" <<'PY'
 import json, os, sys
 from pathlib import Path
+def esc_glob(s):
+    return "".join("\\" + ch if ch in "\\*?[]{}" else ch for ch in s)
 workdir, base_path, out_path = Path(sys.argv[1]), Path(sys.argv[2]), Path(sys.argv[3])
 base = json.loads(base_path.read_text(encoding="utf-8"))
 unchanged = []
@@ -173,7 +175,7 @@ for rel, meta in base.items():
     try:
         st = p.lstat()
         if st.st_size == meta[0] and st.st_mtime_ns == meta[1]:
-            unchanged.append("/" + rel)
+            unchanged.append("/" + esc_glob(rel))
     except OSError:
         pass
 out_path.write_text("\n".join(unchanged) + ("\n" if unchanged else ""), encoding="utf-8")
@@ -182,8 +184,9 @@ PY
       EXTRA_ARGS+=(--exclude-from "$DYN_EXCLUDES")
     fi
   fi
-  rclone sync "$WORKDIR" "$REMOTE" \
-    --drive-chunk-size 128M \
+  DRIVE_BIN="${COLAB_RUNNER_DRIVE_BIN:-/usr/local/bin/colab-runner-drive}"
+  "$DRIVE_BIN" sync "$WORKDIR" "$REMOTE" \
+    --drive-chunk-size 64M \
     --transfers 8 \
     --checkers 16 \
     --fast-list \
@@ -303,7 +306,7 @@ exit "$RC"
 }
 
 // BuildSyncLoopScript creates <workdir>/.colab-runner/run_sync_loop.sh inside tmux session "sync".
-// Writes its own log to /tmp/colab-runner-sync.log (outside workdir) so rclone never races on its own log.
+// Writes its own log to /tmp/colab-runner-sync.log (outside workdir) so Drive sync never races on its own log.
 func BuildSyncLoopScript(cfg *config.RunConfig) string {
 	return fmt.Sprintf(`#!/usr/bin/env bash
 set -u
@@ -329,7 +332,7 @@ func BuildBootstrapPython(cfg *config.RunConfig, rcloneConfUploaded bool) string
 	})
 }
 
-// BuildBootstrapPythonWithOptions returns Python code run via `colab exec` to install rclone,
+// BuildBootstrapPythonWithOptions returns Python code run via `colab exec` to install colab-runner-drive,
 // restore the workdir from Drive (or preserve it on warm reuse), unpack fresh code without Drive
 // overwriting it, smartly skip unchanged --setup on warm VMs, and launch tmux sessions `sync` and `job`.
 func BuildBootstrapPythonWithOptions(cfg *config.RunConfig, opts BootstrapOptions) string {
@@ -349,6 +352,7 @@ func BuildBootstrapPythonWithOptions(cfg *config.RunConfig, opts BootstrapOption
 		"rerun_setup":    opts.RerunSetup,
 		"setup":          cfg.Setup,
 		"run_id":         cfg.RunID,
+		"drive_cli_gz":   buildDriveCLIGzipB64(),
 		"sync_helper":    syncHelperB64,
 		"job_script":     jobScriptB64,
 		"user_cmd":       userCmdB64,
@@ -356,7 +360,7 @@ func BuildBootstrapPythonWithOptions(cfg *config.RunConfig, opts BootstrapOption
 		"excludes":       excludesB64,
 	})
 
-	return fmt.Sprintf(`import base64, glob, hashlib, json, os, shutil, subprocess, sys, tarfile
+	return fmt.Sprintf(`import base64, glob, gzip, hashlib, json, os, shlex, shutil, subprocess, sys, tarfile
 from pathlib import Path
 
 P = json.loads(%q)
@@ -365,6 +369,14 @@ meta = workdir / ".colab-runner"
 workdir.mkdir(parents=True, exist_ok=True)
 meta.mkdir(parents=True, exist_ok=True)
 (meta / "logs").mkdir(parents=True, exist_ok=True)
+
+def atomic_write_bytes(path, data, mode=None):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = Path(str(path) + ".tmp")
+    tmp.write_bytes(data)
+    if mode is not None:
+        os.chmod(tmp, mode)
+    os.replace(tmp, path)
 
 def sh(cmd, check=True):
     r = subprocess.run(["bash", "-lc", cmd], text=True, capture_output=True)
@@ -380,7 +392,10 @@ def unpack_tarball(archive_path):
     baseline = {}
     with tarfile.open(archive_path, "r:gz") as tf:
         members = tf.getmembers()
-        tf.extractall(workdir, filter="data")
+        if hasattr(tarfile, "data_filter"):
+            tf.extractall(workdir, filter="data")
+        else:
+            tf.extractall(workdir)
         for m in members:
             if m.isfile() or m.issym():
                 rel = m.name[2:] if m.name.startswith("./") else m.name.lstrip("/")
@@ -393,58 +408,61 @@ def unpack_tarball(archive_path):
     Path("/tmp/colab_code_baseline.json").write_text(json.dumps(baseline), encoding="utf-8")
     return len(baseline)
 
+drive_bin = Path(os.environ.get("COLAB_RUNNER_DRIVE_BIN", "/usr/local/bin/colab-runner-drive"))
+drive_conf = Path(os.environ.get("COLAB_RUNNER_DRIVE_CONF", "/root/.config/colab-runner/drive.conf"))
+atomic_write_bytes(drive_bin, gzip.decompress(base64.b64decode(P["drive_cli_gz"])), 0o755)
+
 is_warm = bool(P["warm_reuse"]) and (meta / "restored.ok").exists()
 
 if not P["no_drive_sync"]:
-    if P["rclone_conf_up"]:
+    src = Path("/content/.colab_runner_drive.conf")
+    if not src.exists():
         src = Path("/content/.colab_runner_rclone.conf")
-        dst_dir = Path("/root/.config/rclone")
-        dst_dir.mkdir(parents=True, exist_ok=True)
-        dst = dst_dir / "rclone.conf"
+    legacy_rclone_conf = Path("/root/.config/rclone/rclone.conf")
+    if P["rclone_conf_up"] or (not drive_conf.exists() and src.exists()):
+        drive_conf.parent.mkdir(parents=True, exist_ok=True)
         if src.exists():
-            shutil.move(str(src), str(dst))
-            os.chmod(dst, 0o600)
-        elif not dst.exists():
-            raise RuntimeError("rclone config missing at /content/.colab_runner_rclone.conf and /root/.config/rclone/rclone.conf")
-
-    if not shutil.which("rclone"):
-        print("[bootstrap] installing static rclone...", flush=True)
-        sh(
-            "curl -fsSL --connect-timeout 20 --max-time 120 --retry 3 --retry-delay 3 "
-            "https://downloads.rclone.org/rclone-current-linux-amd64.zip -o /tmp/rclone.zip && "
-            "unzip -q -j /tmp/rclone.zip '*/rclone' -d /usr/local/bin && "
-            "chmod +x /usr/local/bin/rclone && rm -f /tmp/rclone.zip"
-        )
+            shutil.move(str(src), str(drive_conf))
+            os.chmod(drive_conf, 0o600)
+        elif not drive_conf.exists() and not legacy_rclone_conf.exists() and not os.environ.get("COLAB_RUNNER_DRIVE_CONFIG"):
+            raise RuntimeError(f"drive config missing at /content/.colab_runner_drive.conf and {drive_conf}")
+    elif not drive_conf.exists() and not legacy_rclone_conf.exists() and not os.environ.get("COLAB_RUNNER_DRIVE_CONFIG"):
+        raise RuntimeError(f"drive config missing at {drive_conf}")
 
     remote = P["remote"]
     code_remote = remote.rstrip("/") + "/.colab-runner/code.tar.gz"
     code_tmp = Path("/tmp/colab_code.tar.gz")
 
     def restore_from_drive():
-        probe = subprocess.run(["rclone", "lsf", "--max-depth", "1", remote], capture_output=True, text=True)
+        probe = subprocess.run([str(drive_bin), "lsf", "--max-depth", "1", remote], capture_output=True, text=True)
         if probe.returncode == 0:
             print(f"[bootstrap] restoring {remote} -> {workdir}...", flush=True)
             sh(
-                f"rclone copy {json.dumps(remote)} {json.dumps(str(workdir))} "
+                f"{shlex.quote(str(drive_bin))} copy {json.dumps(remote)} {json.dumps(str(workdir))} "
                 "--exclude '/.colab-runner/code.tar.gz' "
-                "--transfers 16 --checkers 16 --fast-list --multi-thread-streams 4 --buffer-size 64M "
+                "--transfers 16 --checkers 16 --fast-list --multi-thread-streams 8 --buffer-size 64M "
                 "--contimeout 30s --timeout 2m --low-level-retries 3 --retries 2 "
                 "--stats 10s --stats-one-line -v"
             )
-        else:
+        elif probe.returncode == 3:
             print(f"[bootstrap] remote {remote} does not exist yet (starting fresh workdir).", flush=True)
+        else:
+            raise RuntimeError(f"drive remote check failed (rc={probe.returncode}): {(probe.stderr or probe.stdout).strip()}")
 
     def unpack_drive_code():
-        if subprocess.run(["rclone", "lsf", code_remote], capture_output=True, text=True).returncode == 0:
+        probe = subprocess.run([str(drive_bin), "lsf", code_remote], capture_output=True, text=True)
+        if probe.returncode == 0:
             print(f"[bootstrap] downloading & unpacking code archive {code_remote}...", flush=True)
             sh(
-                f"rclone copyto {json.dumps(code_remote)} {json.dumps(str(code_tmp))} "
+                f"{shlex.quote(str(drive_bin))} copyto {json.dumps(code_remote)} {json.dumps(str(code_tmp))} "
                 "--contimeout 30s --timeout 2m --low-level-retries 3 --retries 2 "
                 "--stats 10s --stats-one-line -v"
             )
             count = unpack_tarball(code_tmp)
             code_tmp.unlink(missing_ok=True)
             print(f"[bootstrap] unpacked {count} archived files into {workdir}.", flush=True)
+        elif probe.returncode != 3:
+            raise RuntimeError(f"drive code archive check failed (rc={probe.returncode}): {(probe.stderr or probe.stdout).strip()}")
 
     if is_warm:
         print("[bootstrap] warm VM reuse: preserving /content/work and /tmp caches (skipping Drive restore).", flush=True)
@@ -468,17 +486,10 @@ else:
     elif is_warm:
         print("[bootstrap] warm VM reuse: preserving /content/work and /tmp caches.", flush=True)
 
-# Mark restore verified BEFORE allowing any outbound rclone sync.
+# Mark restore verified BEFORE allowing any outbound Drive sync.
 (meta / "restored.ok").write_text(P["run_id"] + "\n", encoding="utf-8")
 
 # Write excludes & helper scripts atomically.
-def atomic_write_bytes(path, data, mode=None):
-    tmp = Path(str(path) + ".tmp")
-    tmp.write_bytes(data)
-    if mode is not None:
-        os.chmod(tmp, mode)
-    os.replace(tmp, path)
-
 atomic_write_bytes(meta / "excludes", base64.b64decode(P["excludes"]))
 
 sync_bin = Path("/usr/local/bin/colab-runner-sync")
@@ -1050,7 +1061,7 @@ try:
                 child_pid_path.unlink(missing_ok=True)
 
     if P.get("do_sync") and os.path.exists("/usr/local/bin/colab-runner-sync"):
-        write_state("syncing", "running locked Drive sync (rclone)")
+        write_state("syncing", "running locked Drive sync")
         env = dict(os.environ)
         env["COLAB_SYNC_LOCK_WAIT"] = "1800"
         env["COLAB_SYNC_STATS"] = "1"
@@ -1245,7 +1256,7 @@ emit(cur)
 }
 
 // BuildPollStopOpPython polls the non-blocking detached stop/sync worker in <0.5s,
-// keeping Colab's Jupyter kernel alive and reporting live phase, rclone progress, and disk space.
+// keeping Colab's Jupyter kernel alive and reporting live phase, Drive sync progress, and disk space.
 func BuildPollStopOpPython(opID, kind, workdir string) string {
 	k := normalizeStopOpKind(kind)
 	if workdir == "" {
@@ -1349,7 +1360,7 @@ if log_path.exists():
             if s:
                 tail = s[-240:]
                 break
-        # Prefer last rclone progress line if available while syncing.
+        # Prefer last sync progress line if available while syncing.
     except Exception:
         pass
 
@@ -1390,7 +1401,7 @@ func pyBool(b bool) string {
 	return "False"
 }
 
-const bootstrapWorkerPython = `import base64, datetime, glob, hashlib, json, os, shutil, subprocess, sys, tarfile
+const bootstrapWorkerPython = `import base64, datetime, glob, gzip, hashlib, json, os, shlex, shutil, subprocess, sys, tarfile
 from pathlib import Path
 
 P = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
@@ -1400,6 +1411,8 @@ state_path = state_dir / "colab-runner-bootstrap.json"
 log_path = state_dir / "colab-runner-bootstrap.log"
 setup_marker = Path(os.environ.get("COLAB_RUNNER_SETUP_MARKER", "/tmp/colab_runner_setup.sha256"))
 sync_bin = Path(os.environ.get("COLAB_RUNNER_SYNC_BIN", "/usr/local/bin/colab-runner-sync"))
+drive_bin = Path(os.environ.get("COLAB_RUNNER_DRIVE_BIN", "/usr/local/bin/colab-runner-drive"))
+drive_conf = Path(os.environ.get("COLAB_RUNNER_DRIVE_CONF", "/root/.config/colab-runner/drive.conf"))
 baseline_path = state_dir / "colab_code_baseline.json"
 
 workdir = Path(P["workdir"])
@@ -1494,7 +1507,10 @@ def unpack_tarball(archive_path):
     baseline = {}
     with tarfile.open(archive_path, "r:gz") as tf:
         members = tf.getmembers()
-        tf.extractall(workdir, filter="data")
+        if hasattr(tarfile, "data_filter"):
+            tf.extractall(workdir, filter="data")
+        else:
+            tf.extractall(workdir)
         for m in members:
             if m.isfile() or m.issym():
                 rel = m.name[2:] if m.name.startswith("./") else m.name.lstrip("/")
@@ -1517,29 +1533,26 @@ try:
     if bool(P["warm_reuse"]) and not is_warm:
         print("[bootstrap] warm_reuse requested but restored.ok missing; running full restore.", flush=True)
 
-    rclone_src = Path("/content/.colab_runner_rclone.conf")
+    # Always install pure-Python colab-runner-drive CLI atomically on PATH (zero rclone binary!).
+    drive_bin.parent.mkdir(parents=True, exist_ok=True)
+    atomic_write_bytes(drive_bin, gzip.decompress(base64.b64decode(P["drive_cli_gz"])), 0o755)
+
+    drive_conf_src = Path("/content/.colab_runner_drive.conf")
+    legacy_conf_src = Path("/content/.colab_runner_rclone.conf")
     direct_code = Path("/content/.colab_runner_code.tar.gz")
 
     if not P["no_drive_sync"]:
-        if P["rclone_conf_up"]:
-            dst_dir = Path("/root/.config/rclone")
-            dst_dir.mkdir(parents=True, exist_ok=True)
-            dst = dst_dir / "rclone.conf"
-            if rclone_src.exists():
-                shutil.move(str(rclone_src), str(dst))
-                os.chmod(dst, 0o600)
-            elif not dst.exists():
-                raise RuntimeError("rclone config missing at /content/.colab_runner_rclone.conf and /root/.config/rclone/rclone.conf")
-
-        if not shutil.which("rclone"):
-            write_state("rclone_install", "installing static rclone")
-            print("[bootstrap] installing static rclone...", flush=True)
-            sh(
-                "curl -fsSL --connect-timeout 20 --max-time 120 --retry 3 --retry-delay 3 "
-                "https://downloads.rclone.org/rclone-current-linux-amd64.zip -o /tmp/rclone.zip && "
-                "unzip -q -j /tmp/rclone.zip '*/rclone' -d /usr/local/bin && "
-                "chmod +x /usr/local/bin/rclone && rm -f /tmp/rclone.zip"
-            )
+        src = drive_conf_src if drive_conf_src.exists() else legacy_conf_src
+        legacy_rclone_conf = Path("/root/.config/rclone/rclone.conf")
+        if P["rclone_conf_up"] or (not drive_conf.exists() and src.exists()):
+            drive_conf.parent.mkdir(parents=True, exist_ok=True)
+            if src.exists():
+                shutil.move(str(src), str(drive_conf))
+                os.chmod(drive_conf, 0o600)
+            elif not drive_conf.exists() and not legacy_rclone_conf.exists() and not os.environ.get("COLAB_RUNNER_DRIVE_CONFIG"):
+                raise RuntimeError(f"drive config missing at /content/.colab_runner_drive.conf and {drive_conf}")
+        elif not drive_conf.exists() and not legacy_rclone_conf.exists() and not os.environ.get("COLAB_RUNNER_DRIVE_CONFIG"):
+            raise RuntimeError(f"drive config missing at {drive_conf}")
 
         remote = P["remote"]
         code_remote = remote.rstrip("/") + "/.colab-runner/code.tar.gz"
@@ -1547,33 +1560,38 @@ try:
 
         def restore_from_drive():
             write_state("drive_restore", f"checking remote {remote}")
-            probe = subprocess.run(["rclone", "lsf", "--max-depth", "1", remote], capture_output=True, text=True)
+            probe = subprocess.run([str(drive_bin), "lsf", "--max-depth", "1", remote], capture_output=True, text=True)
             if probe.returncode == 0:
                 write_state("drive_restore", f"restoring {remote} -> {workdir}")
                 print(f"[bootstrap] restoring {remote} -> {workdir}...", flush=True)
                 sh(
-                    f"rclone copy {json.dumps(remote)} {json.dumps(str(workdir))} "
+                    f"{shlex.quote(str(drive_bin))} copy {json.dumps(remote)} {json.dumps(str(workdir))} "
                     "--exclude '/.colab-runner/code.tar.gz' "
-                    "--transfers 16 --checkers 16 --fast-list --multi-thread-streams 4 --buffer-size 64M "
+                    "--transfers 16 --checkers 16 --fast-list --multi-thread-streams 8 --buffer-size 64M "
                     "--contimeout 30s --timeout 2m --low-level-retries 3 --retries 2 "
                     "--stats 10s --stats-one-line -v"
                 )
-            else:
+            elif probe.returncode == 3:
                 print(f"[bootstrap] remote {remote} does not exist yet (starting fresh workdir).", flush=True)
+            else:
+                raise RuntimeError(f"drive remote check failed (rc={probe.returncode}): {(probe.stderr or probe.stdout).strip()}")
 
         def unpack_drive_code():
             write_state("unpack_code", f"checking code archive {code_remote}")
-            if subprocess.run(["rclone", "lsf", code_remote], capture_output=True, text=True).returncode == 0:
+            probe = subprocess.run([str(drive_bin), "lsf", code_remote], capture_output=True, text=True)
+            if probe.returncode == 0:
                 write_state("unpack_code", f"downloading & unpacking {code_remote}")
                 print(f"[bootstrap] downloading & unpacking code archive {code_remote}...", flush=True)
                 sh(
-                    f"rclone copyto {json.dumps(code_remote)} {json.dumps(str(code_tmp))} "
+                    f"{shlex.quote(str(drive_bin))} copyto {json.dumps(code_remote)} {json.dumps(str(code_tmp))} "
                     "--contimeout 30s --timeout 2m --low-level-retries 3 --retries 2 "
                     "--stats 10s --stats-one-line -v"
                 )
                 count = unpack_tarball(code_tmp)
                 code_tmp.unlink(missing_ok=True)
                 print(f"[bootstrap] unpacked {count} archived files into {workdir}.", flush=True)
+            elif probe.returncode != 3:
+                raise RuntimeError(f"drive code archive check failed (rc={probe.returncode}): {(probe.stderr or probe.stdout).strip()}")
 
         if is_warm:
             print("[bootstrap] warm VM reuse: preserving /content/work and /tmp caches (skipping Drive restore).", flush=True)
@@ -1595,7 +1613,7 @@ try:
             print("[bootstrap] warm VM reuse: preserving /content/work and /tmp caches.", flush=True)
 
     write_state("write_scripts", "writing runner helper scripts")
-    # Mark restore verified BEFORE allowing any outbound rclone sync.
+    # Mark restore verified BEFORE allowing any outbound Drive sync.
     (meta / "restored.ok").write_text(P["run_id"] + "\n", encoding="utf-8")
 
     atomic_write_bytes(meta / "excludes", base64.b64decode(P["excludes"]))
@@ -1725,6 +1743,7 @@ func BuildStartBootstrapOpPython(cfg *config.RunConfig, opts BootstrapOptions) s
 		"rerun_setup":    opts.RerunSetup,
 		"setup":          cfg.Setup,
 		"run_id":         cfg.RunID,
+		"drive_cli_gz":   buildDriveCLIGzipB64(),
 		"sync_helper":    syncHelperB64,
 		"job_script":     jobScriptB64,
 		"user_cmd":       userCmdB64,

@@ -23,7 +23,7 @@ import (
 )
 
 var (
-	version = "0.4.5"
+	version = "0.5.0"
 	commit  = ""
 	date    = ""
 )
@@ -773,6 +773,47 @@ func cmdStart(args []string) error {
 			}
 		}
 		return nil
+	}
+
+	if !*noDrive {
+		// Validate Drive OAuth config before launching launchd/detached watchdog or burning any Colab VM.
+		remExplicit := flagWasSet(fs, "remote")
+		rcExplicit := flagWasSet(fs, "rclone-config")
+		checkPair := func(confPath, remSpec string) error {
+			if strings.TrimSpace(confPath) == "" {
+				confPath = config.DefaultRcloneConfig()
+			}
+			confPath = config.ExpandPath(confPath)
+			if strings.TrimSpace(remSpec) == "" {
+				remSpec = config.DefaultRemotePrefix + "/" + *session
+			}
+			return colab.ValidateDriveConfig(confPath, remSpec)
+		}
+		if len(candidateAccounts) > 0 {
+			seen := map[string]bool{}
+			for _, acct := range candidateAccounts {
+				cPath := *rcloneConf
+				if !rcExplicit && strings.TrimSpace(acct.RcloneConfig) != "" {
+					cPath = acct.RcloneConfig
+				}
+				rSpec := *remote
+				if !remExplicit && strings.TrimSpace(acct.RemotePrefix) != "" {
+					rSpec = strings.TrimRight(strings.TrimSpace(acct.RemotePrefix), "/") + "/" + *session
+				}
+				key := cPath + "\x00" + rSpec
+				if seen[key] {
+					continue
+				}
+				seen[key] = true
+				if err := checkPair(cPath, rSpec); err != nil {
+					return err
+				}
+			}
+		} else {
+			if err := checkPair(*rcloneConf, *remote); err != nil {
+				return err
+			}
+		}
 	}
 
 	useLaunchd := (*launchdFlag || *supervisedFlag || (*detach && os.Getenv("COLAB_RUNNER_LAUNCHD") == "1")) && !isRunningSupervised()

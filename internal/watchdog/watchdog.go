@@ -995,7 +995,7 @@ func (w *Watchdog) tryReattachExistingVM(ctx context.Context) (reattached bool, 
 		}
 	}
 	w.setVMMarkers(probe.Restored, probe.SetupDone)
-	w.rcloneUploaded = !w.Cfg.NoDriveSync
+	w.rcloneUploaded = !w.Cfg.NoDriveSync && probe.Restored
 	if probe.JobAlive {
 		w.reattachedToRunningJob = true
 		return true, false, nil
@@ -1992,7 +1992,9 @@ func isRetryableBootstrapWorkerError(st *colab.BootstrapOpStatus) bool {
 	}
 	lower := strings.ToLower(st.Error + " " + st.Detail)
 	if strings.Contains(lower, "tmux session 'job' is already running") ||
-		strings.Contains(lower, "rclone config missing") {
+		strings.Contains(lower, "rclone config missing") ||
+		strings.Contains(lower, "drive config missing") ||
+		strings.Contains(lower, "missing client_id") {
 		return false
 	}
 	for _, marker := range []string{
@@ -2515,6 +2517,11 @@ func (w *Watchdog) runDetachedBootstrapWithRecovery(ctx context.Context, opts co
 // uploads rclone.conf, restores the workdir (or preserves it on warm reuse),
 // runs smart --setup, and starts tmux sessions `sync` and `job`.
 func (w *Watchdog) ProvisionAndLaunch(ctx context.Context, forceNew bool) error {
+	if !w.Cfg.NoDriveSync && len(w.CandidateAccounts) <= 1 && strings.TrimSpace(w.Cfg.RcloneConfig) != "" {
+		if err := colab.ValidateDriveConfig(w.Cfg.RcloneConfig, w.Cfg.Remote); err != nil {
+			return err
+		}
+	}
 	w.reattachedToRunningJob = false
 	exists, uncertain := w.findActiveColabSession(ctx)
 	if uncertain {
@@ -2754,7 +2761,10 @@ func (w *Watchdog) vmVanishedBeforeJobStart(ctx context.Context, bootErr error) 
 		return true, false
 	}
 	lower := strings.ToLower(bootErr.Error())
-	if strings.Contains(lower, "rclone config not found at ") {
+	if strings.Contains(lower, "rclone config not found at ") ||
+		strings.Contains(lower, "drive config not found at ") ||
+		strings.Contains(lower, "drive config missing") ||
+		strings.Contains(lower, "missing client_id") {
 		return false, false
 	}
 	exists, unc := w.activeClient().SessionExists(ctx, w.colabSession())
@@ -2787,18 +2797,26 @@ func (w *Watchdog) classifyUploadError(ctx context.Context, label string, up col
 	return fmt.Errorf("%s failed (exit %d): %s (full output: %s)", label, up.ExitCode, summarizeCmdError(up, nil, 400), errLogPath)
 }
 
+func isDriveConfigMissingErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	lower := strings.ToLower(err.Error())
+	return strings.Contains(lower, "drive config missing") || strings.Contains(lower, "rclone config missing")
+}
+
 func (w *Watchdog) bootstrapAndStartJob(ctx context.Context, warmReuse bool, uploadRclone bool) error {
 	rcloneUploaded := false
 	if !w.Cfg.NoDriveSync {
-		if _, err := os.Stat(w.Cfg.RcloneConfig); err != nil {
-			return fmt.Errorf("rclone config not found at %s (run `rclone config` or pass --no-drive-sync): %w", w.Cfg.RcloneConfig, err)
+		if err := colab.ValidateDriveConfig(w.Cfg.RcloneConfig, w.Cfg.Remote); err != nil {
+			return err
 		}
 		if uploadRclone || !w.rcloneUploaded {
-			w.logf("uploading rclone config...")
-			up := w.activeClient().Upload(ctx, w.colabSession(), w.Cfg.RcloneConfig, "/content/.colab_runner_rclone.conf")
+			w.logf("uploading Drive credentials...")
+			up := w.activeClient().Upload(ctx, w.colabSession(), w.Cfg.RcloneConfig, "/content/.colab_runner_drive.conf")
 			if !up.OK() {
-				_ = w.Store.SaveLastErrorLog("upload rclone.conf", up.ExitCode, up.Stdout, up.Stderr, up.Err)
-				return w.classifyUploadError(ctx, "upload rclone.conf", up)
+				_ = w.Store.SaveLastErrorLog("upload drive.conf", up.ExitCode, up.Stdout, up.Stderr, up.Err)
+				return w.classifyUploadError(ctx, "upload drive.conf", up)
 			}
 			rcloneUploaded = true
 			w.rcloneUploaded = true
@@ -2842,13 +2860,29 @@ func (w *Watchdog) bootstrapAndStartJob(ctx context.Context, warmReuse bool, upl
 		w.logf("bootstrapping VM, restoring workdir (%s), and launching tmux job (log=%s)...", w.Cfg.Remote, jobLogFile)
 	}
 
-	return w.runDetachedBootstrapWithRecovery(ctx, colab.BootstrapOptions{
+	opts := colab.BootstrapOptions{
 		RcloneConfUploaded: rcloneUploaded,
 		WarmReuse:          effectiveWarm,
 		HasNewCode:         w.hasNewCode,
 		RerunSetup:         effectiveRerunSetup,
 		JobLogFile:         jobLogFile,
-	})
+	}
+	err := w.runDetachedBootstrapWithRecovery(ctx, opts)
+	if err != nil && !w.Cfg.NoDriveSync && isDriveConfigMissingErr(err) {
+		w.rcloneUploaded = false
+		if !rcloneUploaded {
+			w.logf("remote VM is missing Drive credentials; uploading Drive config and retrying bootstrap...")
+			up := w.activeClient().Upload(ctx, w.colabSession(), w.Cfg.RcloneConfig, "/content/.colab_runner_drive.conf")
+			if !up.OK() {
+				_ = w.Store.SaveLastErrorLog("upload drive.conf", up.ExitCode, up.Stdout, up.Stderr, up.Err)
+				return w.classifyUploadError(ctx, "upload drive.conf", up)
+			}
+			w.rcloneUploaded = true
+			opts.RcloneConfUploaded = true
+			return w.runDetachedBootstrapWithRecovery(ctx, opts)
+		}
+	}
+	return err
 }
 
 func (w *Watchdog) refreshQueueMeta(st *config.SessionState) {
@@ -3860,7 +3894,7 @@ func (w *Watchdog) attachToLiveVM(ctx context.Context, prevState *config.Session
 
 	now := w.now()
 	w.setVMMarkers(probe.Restored, probe.SetupDone)
-	w.rcloneUploaded = !w.Cfg.NoDriveSync
+	w.rcloneUploaded = !w.Cfg.NoDriveSync && probe.Restored
 	st.JobSeq = w.jobSeq
 	st.RunID = w.Cfg.RunID
 	st.Account = w.Cfg.Account

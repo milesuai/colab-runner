@@ -31,10 +31,13 @@ func TestSyncHelperContainsSafetyGuardAndFlock(t *testing.T) {
 	cfg := &config.RunConfig{Session: "s1", Cmd: "echo hi"}
 	cfg.Normalize()
 	script := BuildSyncHelperScript(cfg)
-	for _, must := range []string{"restored.ok", `LOCK_WAIT="${COLAB_SYNC_LOCK_WAIT:-300}"`, `flock -w "$LOCK_WAIT" 9`, "COLAB_SYNC_STATS", "rclone sync", "--drive-chunk-size 128M", "--local-no-check-updated", ".colabignore"} {
+	for _, must := range []string{"restored.ok", `LOCK_WAIT="${COLAB_SYNC_LOCK_WAIT:-300}"`, `flock -w "$LOCK_WAIT" 9`, "COLAB_SYNC_STATS", "colab-runner-drive", "sync \"$WORKDIR\" \"$REMOTE\"", "--drive-chunk-size 64M", "--local-no-check-updated", ".colabignore"} {
 		if !strings.Contains(script, must) {
 			t.Fatalf("sync helper missing %q", must)
 		}
+	}
+	if strings.Contains(script, "rclone sync") {
+		t.Fatalf("sync helper must NOT invoke rclone on Colab VMs")
 	}
 }
 
@@ -720,9 +723,10 @@ func TestDetachedBootstrapScriptsSyntaxAndHardening(t *testing.T) {
 		}
 	}
 
-	// Verify curl timeout/retry hardening, rclone transfer timeout + stats flags, and marker checks.
+	// Verify pure-Python Drive CLI installation, transfer timeout + stats flags, and marker checks.
 	for _, must := range []string{
-		"--connect-timeout 20 --max-time 120 --retry 3 --retry-delay 3",
+		"drive_cli_gz",
+		"COLAB_RUNNER_DRIVE_BIN",
 		"--contimeout 30s --timeout 2m --low-level-retries 3 --retries 2",
 		"--stats 10s --stats-one-line -v",
 		"setup marker missing on warm VM",
@@ -746,6 +750,8 @@ func TestDetachedBootstrapExecutesStreamsAndKillsEndToEnd(t *testing.T) {
 	bootDir := filepath.Join(tmp, "boot-tmp")
 	setupMarker := filepath.Join(tmp, "setup.sha256")
 	syncBin := filepath.Join(tmp, "bin", "colab-runner-sync")
+	driveBin := filepath.Join(tmp, "bin", "colab-runner-drive")
+	driveConf := filepath.Join(tmp, "drive.conf")
 	fakeBinDir := filepath.Join(tmp, "fakebin")
 	if err := os.MkdirAll(fakeBinDir, 0o755); err != nil {
 		t.Fatalf("mkdir fakebin: %v", err)
@@ -794,6 +800,8 @@ exit 0
 			"COLAB_RUNNER_BOOTSTRAP_DIR="+bootDir,
 			"COLAB_RUNNER_SETUP_MARKER="+setupMarker,
 			"COLAB_RUNNER_SYNC_BIN="+syncBin,
+			"COLAB_RUNNER_DRIVE_BIN="+driveBin,
+			"COLAB_RUNNER_DRIVE_CONF="+driveConf,
 		)
 		out, err := cmd.CombinedOutput()
 		if err != nil {

@@ -45,7 +45,9 @@ type fakeClient struct {
 	restartKernelFn     func(session string) colab.CmdResult
 	probeSessions       []string
 	uploadCalls         int
+	uploadFn            func(session, localPath, remotePath string) colab.CmdResult
 	existsQueue         []struct{ exists, uncertain bool }
+	existsFn            func(session string) (bool, bool)
 	execHandlers        []func(code string) colab.CmdResult
 	execIdx             int
 	sessionsFn          func(ctx context.Context) colab.CmdResult
@@ -125,21 +127,30 @@ func (f *fakeClient) UsageRaw(ctx context.Context) colab.CmdResult {
 	return colab.CmdResult{ExitCode: 0, Stdout: "Current balance: 2500.00 compute units\nUsage rate: 0.00/hr\nActive assignments: 0\n"}
 }
 
-func (f *fakeClient) SessionExists(_ context.Context, _ string) (bool, bool) {
+func (f *fakeClient) SessionExists(_ context.Context, session string) (bool, bool) {
 	f.mu.Lock()
-	defer f.mu.Unlock()
-	if len(f.existsQueue) == 0 {
-		return false, false
+	if len(f.existsQueue) > 0 {
+		v := f.existsQueue[0]
+		f.existsQueue = f.existsQueue[1:]
+		f.mu.Unlock()
+		return v.exists, v.uncertain
 	}
-	v := f.existsQueue[0]
-	f.existsQueue = f.existsQueue[1:]
-	return v.exists, v.uncertain
+	fn := f.existsFn
+	f.mu.Unlock()
+	if fn != nil {
+		return fn(session)
+	}
+	return false, false
 }
 
-func (f *fakeClient) Upload(_ context.Context, _, _, _ string) colab.CmdResult {
+func (f *fakeClient) Upload(_ context.Context, session, localPath, remotePath string) colab.CmdResult {
 	f.mu.Lock()
-	defer f.mu.Unlock()
 	f.uploadCalls++
+	fn := f.uploadFn
+	f.mu.Unlock()
+	if fn != nil {
+		return fn(session, localPath, remotePath)
+	}
 	return colab.CmdResult{ExitCode: 0}
 }
 
@@ -3747,7 +3758,9 @@ func TestDetachedBootstrapLocalOfflineDoesNotFalseTriggerStall(t *testing.T) {
 	})
 
 	client := &fakeClient{
-		existsQueue:         []struct{ exists, uncertain bool }{{false, false}},
+		existsQueue: []struct{ exists, uncertain bool }{{false, false}},
+		// While Mac Wi-Fi/DNS is offline, `colab list` (SessionExists) also cannot reach Colab API -> uncertain=true!
+		existsFn:            func(string) (bool, bool) { return false, true },
 		bootstrapOpHandlers: handlers,
 		execHandlers: []func(string) colab.CmdResult{
 			func(string) colab.CmdResult {
@@ -4099,4 +4112,528 @@ func TestDetachedBootstrapAdoptsExistingSameRunWorkerAndIgnoresExecLockBusy(t *t
 		t.Fatalf("ErrExecLockBusy must NOT trigger kernel restart or stall kill; restarts=%d kills=%d",
 			client.restartKernelCalls, client.killBootstrapCalls)
 	}
+}
+
+func TestAdoptedVMLostDuringBootstrapTriggersPreemptionBackoffAndReacquires(t *testing.T) {
+	// Exact reproduction of vector-draw-v5-t1 (v0.4.4, 01:58:26 -> 01:59:29):
+	// Watchdog adopts an existing unbootstrapped G4 (`exists=true`, `acquiredFresh=false`),
+	// detached bootstrap reaches phase=unpack_code, then Colab reclaims the G4 mid-bootstrap.
+	// ProvisionAndLaunch MUST treat this as a pre-start capacity signal (RecordAccountEarlyLoss
+	// + 2m backoff + single-racer mode + re-acquire) instead of returning a terminal error
+	// that deletes the launchd supervisor unit!
+	lockRoot := t.TempDir()
+	now := time.Date(2026, 12, 12, 1, 58, 26, 0, time.UTC)
+	var sleeps []time.Duration
+	var round2GPUs []string
+	var mu sync.Mutex
+
+	client := &fakeClient{
+		existsQueue: []struct{ exists, uncertain bool }{
+			{true, false},  // 1. attachToLiveVM -> finds existing G4
+			{true, false},  // 2. ProvisionAndLaunch -> finds existing G4 (exists=true, acquiredFresh=false!)
+			{false, false}, // 3. bootstrap poll failure #3 SessionExists -> VM gone (wraps errVMVanished, skipping redundant check!)
+		},
+		newSessionFn: func(_ context.Context, _ string, gpu, _ string, _ bool) colab.CmdResult {
+			mu.Lock()
+			round2GPUs = append(round2GPUs, gpu)
+			mu.Unlock()
+			return colab.CmdResult{ExitCode: 0, Stdout: "Session READY."}
+		},
+		gpuCheckFn: func(_ string) colab.CmdResult {
+			return colab.CmdResult{
+				ExitCode: 0,
+				Stdout:   `COLAB_RUNNER_GPU={"has_gpu":true,"name":"NVIDIA RTX PRO 6000 Blackwell Server Edition","vram_mib":97887,"restored":false,"setup_done":false}` + "\n",
+			}
+		},
+		bootstrapOpHandlers: []func(string) colab.CmdResult{
+			// Adopted G4 bootstrap start -> phase=rclone_install
+			func(string) colab.CmdResult {
+				return bootstrapOpOK(colab.BootstrapOpStatus{
+					RunID: "run-001", PID: 1001, Phase: "rclone_install", LogBytes: 40,
+				})
+			},
+			// Poll 1 -> phase=unpack_code
+			func(string) colab.CmdResult {
+				return bootstrapOpOK(colab.BootstrapOpStatus{
+					RunID: "run-001", PID: 1001, Phase: "unpack_code", LogBytes: 449,
+				})
+			},
+			// Polls 2, 3, 4 -> Colab reclaimed adopted G4 mid-bootstrap!
+			func(string) colab.CmdResult {
+				return colab.CmdResult{ExitCode: 1, Stderr: "[colab] Session 'testjob' not found."}
+			},
+			func(string) colab.CmdResult {
+				return colab.CmdResult{ExitCode: 1, Stderr: "[colab] Session 'testjob' not found."}
+			},
+			func(string) colab.CmdResult {
+				return colab.CmdResult{ExitCode: 1, Stderr: "[colab] Session 'testjob' not found."}
+			},
+			// Re-acquired fresh G4 bootstrap -> succeeds!
+			func(string) colab.CmdResult {
+				return bootstrapOpOK(colab.BootstrapOpStatus{
+					RunID: "run-001", PID: 2002, Phase: "done", JobAlive: true, SyncAlive: true,
+					Restored: true, SetupDone: true, LogTail: "[bootstrap] started tmux session 'job'.",
+				})
+			},
+		},
+		execHandlers: []func(string) colab.CmdResult{
+			// 1. attachToLiveVM probe: adopted G4 has no running tmux job yet.
+			func(string) colab.CmdResult {
+				return probeOK(colab.ProbeResult{Heartbeat: true, JobAlive: false, Restored: false, SetupDone: false})
+			},
+			// 2. Main loop probe after re-acquired VM bootstraps: job finishes cleanly!
+			func(string) colab.CmdResult {
+				return probeOK(colab.ProbeResult{Heartbeat: true, JobAlive: false, Restored: true, SetupDone: true, StatusRun: "run-001", ExitCode: intPtr(0)})
+			},
+		},
+	}
+
+	wd, alerts, logBuf := makeTestWatchdog(t, client, func(c *config.RunConfig) {
+		c.GPU = "G4,A100:high-mem"
+		c.MinVRAMGB = 75
+		c.AcquireParallel = true
+		c.AcquireRetries = 0 // infinite retries, matching supervised production runs
+		c.MaxRestarts = 0    // pre-start loss is a capacity signal, NOT a job restart!
+	})
+	wd.AttachIfRunning = true
+	wd.AccountLockRoot = lockRoot
+	wd.NowFn = func() time.Time { return now }
+	wd.SleepFn = func(_ context.Context, d time.Duration) bool {
+		sleeps = append(sleeps, d)
+		now = now.Add(d)
+		return true
+	}
+
+	rc, err := wd.Run(context.Background())
+	if err != nil || rc != 0 {
+		t.Fatalf("adopted VM lost during bootstrap MUST back off and re-acquire (not terminate supervision!), got rc=%d err=%v\nlog:\n%s", rc, err, logBuf.String())
+	}
+	logs := logBuf.String()
+	if !strings.Contains(logs, "VM lost during bootstrap before job started (unbootstrapped adopted VM on account=") {
+		t.Fatalf("expected unbootstrapped adopted-VM pre-start loss warning in log:\n%s", logs)
+	}
+	if !strings.Contains(logs, `account "default" in single-racer mode`) {
+		t.Fatalf("expected single-racer mode after adopted pre-start loss:\n%s", logs)
+	}
+	if len(round2GPUs) != 1 || round2GPUs[0] != "G4" {
+		t.Fatalf("expected re-acquire under single-racer mode to probe ONLY G4, got %v", round2GPUs)
+	}
+	found2m := false
+	for _, d := range sleeps {
+		if d == 2*time.Minute {
+			found2m = true
+		}
+	}
+	if !found2m {
+		t.Fatalf("expected 2m preemption backoff sleep, got %v", sleeps)
+	}
+	if !strings.Contains(strings.Join(*alerts, "\n"), "Early Pre-Start VM Loss") {
+		t.Fatalf("expected Early Pre-Start VM Loss notification, got %v", *alerts)
+	}
+}
+
+func TestAdoptedVMVanishedDuringGPUVerificationRecoversInsteadOfFailing(t *testing.T) {
+	// If an adopted VM disappears between findActiveColabSession and verifyLiveVMRequirements
+	// (probeGPU returns Session not found), ProvisionAndLaunch must treat it as pre-start VM
+	// loss and re-acquire instead of failing with "refusing to tear down live VM without --reprovision"!
+	lockRoot := t.TempDir()
+	now := time.Date(2026, 12, 12, 2, 0, 0, 0, time.UTC)
+	gpuCalls := 0
+
+	client := &fakeClient{
+		existsQueue: []struct{ exists, uncertain bool }{
+			{true, false},  // 1. ProvisionAndLaunch finds existing session
+			{false, false}, // 2. vmVanishedBeforeJobStart confirms session is gone!
+		},
+		gpuCheckFn: func(_ string) colab.CmdResult {
+			gpuCalls++
+			if gpuCalls == 1 {
+				return colab.CmdResult{ExitCode: 1, Stderr: "[colab] Session 'testjob' not found."}
+			}
+			return colab.CmdResult{ExitCode: 0, Stdout: `COLAB_RUNNER_GPU={"has_gpu":true,"name":"NVIDIA A100-SXM4-80GB","vram_mib":81920}` + "\n"}
+		},
+		execHandlers: []func(string) colab.CmdResult{
+			func(string) colab.CmdResult {
+				return probeOK(colab.ProbeResult{Heartbeat: true, JobAlive: false, Restored: true, SetupDone: true, StatusRun: "run-001", ExitCode: intPtr(0)})
+			},
+		},
+	}
+
+	wd, _, logBuf := makeTestWatchdog(t, client, func(c *config.RunConfig) {
+		c.GPU = "A100:high-mem"
+		c.MinVRAMGB = 75
+		c.Reprovision = false // must NOT falsely trip "refusing to tear down live VM without --reprovision"!
+	})
+	wd.AccountLockRoot = lockRoot
+	wd.NowFn = func() time.Time { return now }
+	wd.SleepFn = func(_ context.Context, d time.Duration) bool {
+		now = now.Add(d)
+		return true
+	}
+
+	rc, err := wd.Run(context.Background())
+	if err != nil || rc != 0 {
+		t.Fatalf("expected vanished adopted VM during GPU check to back off & re-acquire, got rc=%d err=%v\nlog:\n%s", rc, err, logBuf.String())
+	}
+	if client.newCalls != 1 {
+		t.Fatalf("expected 1 fresh VM acquisition after vanished adopted VM, got %d", client.newCalls)
+	}
+	if !strings.Contains(logBuf.String(), "VM lost during GPU verification before job started") {
+		t.Fatalf("expected GPU-verification pre-start loss warning:\n%s", logBuf.String())
+	}
+}
+
+func TestAdoptedVMWithBrokenSetupStillFailsFastWhenVMIsAlive(t *testing.T) {
+	// Negative control: when an adopted VM is STILL ALIVE on Colab and bootstrap fails because
+	// the user's --setup command exited non-zero, ProvisionAndLaunch must fail fast instead of
+	// misclassifying it as a vanished VM capacity signal!
+	client := &fakeClient{
+		existsQueue: []struct{ exists, uncertain bool }{
+			{true, false}, // 1. ProvisionAndLaunch adopts live VM
+			{true, false}, // 2. vmVanishedBeforeJobStart confirms VM is STILL ALIVE!
+		},
+		bootstrapOpHandlers: []func(string) colab.CmdResult{
+			func(string) colab.CmdResult {
+				return bootstrapOpOK(colab.BootstrapOpStatus{
+					RunID: "run-001", PID: 901, Phase: "error", ExitCode: 1,
+					Error: "cmd failed (rc=1): uv pip install broken-pkg",
+				})
+			},
+		},
+	}
+
+	wd, _, logBuf := makeTestWatchdog(t, client, func(c *config.RunConfig) {
+		c.Setup = "uv pip install broken-pkg"
+		c.AcquireRetries = 0
+	})
+	rc, err := wd.Run(context.Background())
+	if rc != 1 || err == nil || !strings.Contains(err.Error(), "uv pip install broken-pkg") {
+		t.Fatalf("expected fast failure on live VM setup error, got rc=%d err=%v\nlog:\n%s", rc, err, logBuf.String())
+	}
+	if client.newCalls != 0 {
+		t.Fatalf("must NOT reprovision when VM is alive and --setup failed; newCalls=%d", client.newCalls)
+	}
+}
+
+func TestAdoptedVMUncertainSessionExistsReturnsRetryableOffline(t *testing.T) {
+	// High #1 regression: if an adopted VM fails bootstrap (or GPU check) AND SessionExists is
+	// uncertain (e.g. Colab API 5xx), ProvisionAndLaunch must return ErrLocalNetworkOffline
+	// (retryable EX_TEMPFAIL under supervision) instead of a terminal error that deletes launchd!
+	client := &fakeClient{
+		existsQueue: []struct{ exists, uncertain bool }{
+			{true, false}, // 1. ProvisionAndLaunch finds existing session
+			{false, true}, // 2. vmVanishedBeforeJobStart -> SessionExists uncertain (API 5xx)
+		},
+		bootstrapOpHandlers: []func(string) colab.CmdResult{
+			func(string) colab.CmdResult {
+				return colab.CmdResult{ExitCode: 1, Stderr: "upstream HTTP 502 Bad Gateway"}
+			},
+			func(string) colab.CmdResult {
+				return colab.CmdResult{ExitCode: 1, Stderr: "upstream HTTP 502 Bad Gateway"}
+			},
+			func(string) colab.CmdResult {
+				return colab.CmdResult{ExitCode: 1, Stderr: "upstream HTTP 502 Bad Gateway"}
+			},
+		},
+	}
+
+	wd, _, logBuf := makeTestWatchdog(t, client, func(c *config.RunConfig) {
+		c.AcquireRetries = 0
+	})
+	rc, err := wd.Run(context.Background())
+	if rc != 1 || !errors.Is(err, ErrLocalNetworkOffline) {
+		t.Fatalf("expected retryable ErrLocalNetworkOffline on uncertain SessionExists, got rc=%d err=%v\nlog:\n%s", rc, err, logBuf.String())
+	}
+	if client.stopCalls != 0 || client.newCalls != 0 {
+		t.Fatalf("must NOT StopSession or reprovision while SessionExists is uncertain; stops=%d news=%d", client.stopCalls, client.newCalls)
+	}
+}
+
+func TestWarmRestoredVMVanishedDuringBootstrapReacquiresWithoutEarlyLossStreak(t *testing.T) {
+	// Medium #3 regression: an older warm VM (restored=true, !acquiredFresh, vmAcquiredAt zero)
+	// that gets reclaimed during a relaunch bootstrap must re-acquire a fresh VM cleanly (keeping
+	// supervision alive!) WITHOUT recording an early-preemption streak or single-racer cooldown
+	// that would penalize sibling sessions on the same account.
+	lockRoot := t.TempDir()
+	now := time.Date(2026, 12, 12, 2, 10, 0, 0, time.UTC)
+	var sleeps []time.Duration
+
+	client := &fakeClient{
+		existsQueue: []struct{ exists, uncertain bool }{
+			{true, false},  // 1. ProvisionAndLaunch reuses warm restored VM
+			{false, false}, // 2. bootstrap poll #3 confirms warm VM vanished
+		},
+		gpuCheckFn: func(_ string) colab.CmdResult {
+			return colab.CmdResult{
+				ExitCode: 0,
+				Stdout:   `COLAB_RUNNER_GPU={"has_gpu":true,"name":"NVIDIA A100-SXM4-80GB","vram_mib":81920,"restored":true,"setup_done":true}` + "\n",
+			}
+		},
+		bootstrapOpHandlers: []func(string) colab.CmdResult{
+			// Start bootstrap on warm VM -> succeeds
+			func(string) colab.CmdResult {
+				return bootstrapOpOK(colab.BootstrapOpStatus{
+					RunID: "run-001", PID: 301, Phase: "unpack_code", LogBytes: 120,
+				})
+			},
+			// 3 polls fail -> VM reclaimed!
+			func(string) colab.CmdResult {
+				return colab.CmdResult{ExitCode: 1, Stderr: "[colab] Session 'testjob' not found."}
+			},
+			func(string) colab.CmdResult {
+				return colab.CmdResult{ExitCode: 1, Stderr: "[colab] Session 'testjob' not found."}
+			},
+			func(string) colab.CmdResult {
+				return colab.CmdResult{ExitCode: 1, Stderr: "[colab] Session 'testjob' not found."}
+			},
+			// Re-acquired fresh VM bootstraps cleanly!
+			func(string) colab.CmdResult {
+				return bootstrapOpOK(colab.BootstrapOpStatus{
+					RunID: "run-001", PID: 302, Phase: "done", JobAlive: true, SyncAlive: true,
+					Restored: true, SetupDone: true,
+				})
+			},
+		},
+		execHandlers: []func(string) colab.CmdResult{
+			func(string) colab.CmdResult {
+				return probeOK(colab.ProbeResult{Heartbeat: true, JobAlive: false, Restored: true, SetupDone: true, StatusRun: "run-001", ExitCode: intPtr(0)})
+			},
+		},
+	}
+
+	wd, alerts, logBuf := makeTestWatchdog(t, client, func(c *config.RunConfig) {
+		c.GPU = "A100:high-mem"
+		c.MinVRAMGB = 75
+		c.AcquireRetries = 0
+	})
+	wd.AccountLockRoot = lockRoot
+	wd.NowFn = func() time.Time { return now }
+	wd.SleepFn = func(_ context.Context, d time.Duration) bool {
+		sleeps = append(sleeps, d)
+		now = now.Add(d)
+		return true
+	}
+
+	rc, err := wd.Run(context.Background())
+	if err != nil || rc != 0 {
+		t.Fatalf("expected warm restored VM vanish to re-acquire cleanly, got rc=%d err=%v\nlog:\n%s", rc, err, logBuf.String())
+	}
+	if client.newCalls != 1 {
+		t.Fatalf("expected 1 fresh VM acquisition, got %d", client.newCalls)
+	}
+	if !strings.Contains(logBuf.String(), "existing/warm VM lost during bootstrap before job started") {
+		t.Fatalf("expected warm-VM recovery log, got:\n%s", logBuf.String())
+	}
+	// Must NOT have bumped the account's early-preemption streak or slept 2m!
+	for _, d := range sleeps {
+		if d >= time.Minute {
+			t.Fatalf("warm restored VM loss must NOT trigger 2m early-preemption backoff; sleeps=%v", sleeps)
+		}
+	}
+	if ps := colab.LoadAccountPreemptState(lockRoot, "default"); ps.ConsecutiveLosses != 0 {
+		t.Fatalf("warm restored VM loss must NOT increment early-loss streak; got %+v", ps)
+	}
+	if strings.Contains(strings.Join(*alerts, "\n"), "Early Pre-Start VM Loss") {
+		t.Fatalf("warm restored VM loss must NOT fire Early Pre-Start VM Loss alert; alerts=%v", *alerts)
+	}
+}
+
+func TestDeadRuntimeProxyNewConnectionErrorClassifiedAsVanishedAndReacquires(t *testing.T) {
+	// Medium #4 regression: when a reclaimed VM's dead runtime proxy causes Upload (or bootstrap
+	// poll) to fail with NewConnectionError / Failed to resolve while the Colab API itself IS
+	// reachable and SessionExists returns (false, false), watchdog must classify it as errVMVanished
+	// and re-acquire instead of misclassifying it as ErrLocalNetworkOffline!
+	lockRoot := t.TempDir()
+	now := time.Date(2026, 12, 12, 2, 15, 0, 0, time.UTC)
+	uploadTry := 0
+
+	client := &fakeClient{
+		existsQueue: []struct{ exists, uncertain bool }{
+			{false, false}, // 1. initial acquire fresh VM
+			{false, false}, // 2. classifyUploadError cross-check -> Colab API says VM is GONE!
+		},
+		uploadFn: func(_, _, _ string) colab.CmdResult {
+			uploadTry++
+			if uploadTry == 1 {
+				return colab.CmdResult{
+					ExitCode: 1,
+					Stderr:   "requests.exceptions.ConnectionError: HTTPSConnectionPool(host='dead-vm.googleusercontent.com'): Failed to establish a new connection: [Errno 8] nodename nor servname provided",
+				}
+			}
+			return colab.CmdResult{ExitCode: 0}
+		},
+		execHandlers: []func(string) colab.CmdResult{
+			func(string) colab.CmdResult {
+				return probeOK(colab.ProbeResult{Heartbeat: true, JobAlive: false, Restored: true, SetupDone: true, StatusRun: "run-001", ExitCode: intPtr(0)})
+			},
+		},
+	}
+
+	wd, _, logBuf := makeTestWatchdog(t, client, func(c *config.RunConfig) {
+		c.NoDriveSync = false
+		c.RcloneConfig = filepath.Join(t.TempDir(), "rclone.conf")
+		if err := os.WriteFile(c.RcloneConfig, []byte("[gdrive]\ntype = drive\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		c.AcquireRetries = 0
+	})
+	wd.AccountLockRoot = lockRoot
+	wd.NowFn = func() time.Time { return now }
+	wd.SleepFn = func(_ context.Context, d time.Duration) bool {
+		now = now.Add(d)
+		return true
+	}
+
+	rc, err := wd.Run(context.Background())
+	if err != nil || rc != 0 {
+		t.Fatalf("expected dead-proxy NewConnectionError + SessionExists=false to classify as vanished & re-acquire, got rc=%d err=%v\nlog:\n%s", rc, err, logBuf.String())
+	}
+	if client.newCalls != 2 {
+		t.Fatalf("expected 2 VM acquisitions (initial + re-acquire after vanished upload), got %d", client.newCalls)
+	}
+	if !strings.Contains(logBuf.String(), "VM lost during bootstrap before job started") {
+		t.Fatalf("expected pre-start loss recovery log, got:\n%s", logBuf.String())
+	}
+}
+
+func TestGPUVerificationExecLockBusyReturnsRetryableLockBusy(t *testing.T) {
+	// Low #7 regression: local exec.lock contention during GPU verification must return
+	// colab.ErrExecLockBusy (retryable EX_TEMPFAIL under supervision) and NEVER abort with
+	// "refusing to tear down live VM without --reprovision".
+	client := &fakeClient{
+		existsQueue: []struct{ exists, uncertain bool }{
+			{true, false}, // ProvisionAndLaunch adopts live VM
+		},
+		gpuCheckFn: func(_ string) colab.CmdResult {
+			return colab.CmdResult{ExitCode: -1, Err: colab.ErrExecLockBusy}
+		},
+	}
+
+	wd, _, logBuf := makeTestWatchdog(t, client, func(c *config.RunConfig) {
+		c.GPU = "A100:high-mem"
+		c.MinVRAMGB = 75
+		c.Reprovision = false
+	})
+	wd.SleepFn = func(_ context.Context, _ time.Duration) bool { return true }
+
+	rc, err := wd.Run(context.Background())
+	if rc != 1 || !errors.Is(err, colab.ErrExecLockBusy) {
+		t.Fatalf("expected retryable colab.ErrExecLockBusy, got rc=%d err=%v\nlog:\n%s", rc, err, logBuf.String())
+	}
+	if client.stopCalls != 0 || client.newCalls != 0 {
+		t.Fatalf("must NOT stop or reprovision live VM on exec.lock contention; stops=%d news=%d", client.stopCalls, client.newCalls)
+	}
+}
+
+func TestTryReattachExistingVMVanishedDuringGPUCheckFallsThroughToAcquire(t *testing.T) {
+	// High #2 regression: if tryReattachExistingVM finds an existing session whose VM vanishes
+	// right before verifyLiveVMRequirements, it must return (false, false, nil) so acquireVM
+	// proceeds cleanly instead of failing fatally.
+	client := &fakeClient{
+		existsQueue: []struct{ exists, uncertain bool }{
+			{true, false},  // 1. tryReattachExistingVM -> findActiveColabSession finds session
+			{false, false}, // 2. probeGPUWithClientStatus -> SessionExists confirms vanished
+		},
+		gpuCheckFn: func(_ string) colab.CmdResult {
+			return colab.CmdResult{ExitCode: 1, Stderr: "[colab] Session 'testjob' not found."}
+		},
+	}
+
+	wd, _, _ := makeTestWatchdog(t, client, func(c *config.RunConfig) {
+		c.GPU = "G4"
+		c.MinVRAMGB = 75
+	})
+	wd.SleepFn = func(_ context.Context, _ time.Duration) bool { return true }
+
+	reatt, warmOK, err := wd.tryReattachExistingVM(context.Background())
+	if err != nil || reatt || warmOK {
+		t.Fatalf("expected vanished VM in tryReattachExistingVM to return (false, false, nil), got (%v, %v, %v)", reatt, warmOK, err)
+	}
+}
+
+func TestAttachToLiveVMVanishedDuringProbeOrGPUCheckFallsBackAndReportsCleanAttachOnlyError(t *testing.T) {
+	// 1) AttachIfRunning: dead-proxy NewConnectionError during attach probe when SessionExists=false
+	// falls back cleanly to provision/acquire (returns false, false, nil) instead of ErrLocalNetworkOffline.
+	t.Run("probe_dead_proxy_falls_back", func(t *testing.T) {
+		client := &fakeClient{
+			existsQueue: []struct{ exists, uncertain bool }{
+				{true, false},  // findActiveColabSession
+				{false, false}, // SessionExists cross-check confirms VM gone
+			},
+			execHandlers: []func(string) colab.CmdResult{
+				func(string) colab.CmdResult {
+					return colab.CmdResult{ExitCode: 1, Stderr: "NewConnectionError: Failed to establish a new connection"}
+				},
+				func(string) colab.CmdResult {
+					return colab.CmdResult{ExitCode: 1, Stderr: "NewConnectionError: Failed to establish a new connection"}
+				},
+				func(string) colab.CmdResult {
+					return colab.CmdResult{ExitCode: 1, Stderr: "NewConnectionError: Failed to establish a new connection"}
+				},
+			},
+		}
+		wd, _, _ := makeTestWatchdog(t, client, nil)
+		wd.AttachIfRunning = true
+		wd.SleepFn = func(_ context.Context, _ time.Duration) bool { return true }
+		attached, skip, err := wd.attachToLiveVM(context.Background(), nil, &config.SessionState{})
+		if err != nil || attached || skip {
+			t.Fatalf("expected fallback (false, false, nil), got (%v, %v, %v)", attached, skip, err)
+		}
+	})
+
+	// 2) AttachIfRunning: VM vanishes during attach GPU check -> falls back to provision/acquire.
+	t.Run("gpu_check_vanished_falls_back", func(t *testing.T) {
+		client := &fakeClient{
+			existsQueue: []struct{ exists, uncertain bool }{
+				{true, false},  // findActiveColabSession
+				{false, false}, // probeGPUWithClientStatus SessionExists confirms VM gone
+			},
+			execHandlers: []func(string) colab.CmdResult{
+				func(string) colab.CmdResult {
+					return probeOK(colab.ProbeResult{Heartbeat: true, JobAlive: true})
+				},
+			},
+			gpuCheckFn: func(_ string) colab.CmdResult {
+				return colab.CmdResult{ExitCode: 1, Stderr: "[colab] Session 'testjob' not found."}
+			},
+		}
+		wd, _, _ := makeTestWatchdog(t, client, func(c *config.RunConfig) {
+			c.GPU = "G4"
+			c.MinVRAMGB = 75
+		})
+		wd.AttachIfRunning = true
+		wd.SleepFn = func(_ context.Context, _ time.Duration) bool { return true }
+		attached, skip, err := wd.attachToLiveVM(context.Background(), nil, &config.SessionState{})
+		if err != nil || attached || skip {
+			t.Fatalf("expected fallback (false, false, nil), got (%v, %v, %v)", attached, skip, err)
+		}
+	})
+
+	// 3) AttachOnly: VM vanishes during attach GPU check -> reports clean vanished error (NOT "refusing to tear down").
+	t.Run("attach_only_gpu_check_vanished_wording", func(t *testing.T) {
+		client := &fakeClient{
+			existsQueue: []struct{ exists, uncertain bool }{
+				{true, false},  // findActiveColabSession
+				{false, false}, // probeGPUWithClientStatus SessionExists confirms VM gone
+			},
+			execHandlers: []func(string) colab.CmdResult{
+				func(string) colab.CmdResult {
+					return probeOK(colab.ProbeResult{Heartbeat: true, JobAlive: true})
+				},
+			},
+			gpuCheckFn: func(_ string) colab.CmdResult {
+				return colab.CmdResult{ExitCode: 1, Stderr: "[colab] Session 'testjob' not found."}
+			},
+		}
+		wd, _, _ := makeTestWatchdog(t, client, func(c *config.RunConfig) {
+			c.GPU = "G4"
+			c.MinVRAMGB = 75
+		})
+		wd.AttachOnly = true
+		wd.SleepFn = func(_ context.Context, _ time.Duration) bool { return true }
+		_, _, err := wd.attachToLiveVM(context.Background(), nil, &config.SessionState{})
+		if err == nil || !strings.Contains(err.Error(), "is no longer active during attach") || strings.Contains(err.Error(), "refusing to tear down") {
+			t.Fatalf("expected clean vanished-session attach error, got: %v", err)
+		}
+	})
 }

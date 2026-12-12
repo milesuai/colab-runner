@@ -27,6 +27,9 @@ var ErrLocalNetworkOffline = errors.New("local network or Colab API unreachable"
 
 var errLocalNetworkOffline = ErrLocalNetworkOffline
 
+// errVMVanished indicates a remote Colab VM session was explicitly confirmed gone via SessionExists.
+var errVMVanished = errors.New("Colab VM session is no longer active")
+
 // Watchdog supervises a single Colab session: provisioning, Drive restore,
 // kernel heartbeat keep-alive, crash recovery, warm-idle holding, sequential
 // job queueing, mid-flight job replacement, and notifications.
@@ -810,7 +813,11 @@ func (w *Watchdog) recordVMMarkersFromGPUInfo(info *colab.GPUInfo) {
 }
 
 func (w *Watchdog) probeGPUWithClient(ctx context.Context, c colab.Client, colabSess string, saveErrLog bool) (*colab.GPUInfo, string) {
-	var lastDetail string
+	info, detail, _, _, _ := w.probeGPUWithClientStatus(ctx, c, colabSess, saveErrLog)
+	return info, detail
+}
+
+func (w *Watchdog) probeGPUWithClientStatus(ctx context.Context, c colab.Client, colabSess string, saveErrLog bool) (info *colab.GPUInfo, lastDetail string, offline bool, lockBusy bool, vanished bool) {
 	// Retry nvidia-smi up to 3 times on transient initial kernel websocket errors
 	// so we never throw away a healthy newly-allocated GPU.
 	gpuCheckCode := colab.BuildGPUCheckPythonWithWorkdir(w.Cfg.Workdir)
@@ -818,20 +825,38 @@ func (w *Watchdog) probeGPUWithClient(ctx context.Context, c colab.Client, colab
 		res := c.ExecPython(ctx, colabSess, gpuCheckCode, 30)
 		parsed, err := colab.ParseGPUInfo(res.Stdout)
 		if res.OK() && err == nil {
-			return parsed, ""
+			return parsed, "", false, false, false
 		}
 		if saveErrLog && w.Store != nil {
 			_ = w.Store.SaveLastErrorLog(fmt.Sprintf("gpu probe (try %d/3)", try), res.ExitCode, res.Stdout, res.Stderr, firstNonNilErr(res.Err, err))
 		}
+		lockBusy = errors.Is(res.Err, colab.ErrExecLockBusy)
+		offline = colab.IsLocalNetworkError(res, err)
 		lastDetail = fmt.Sprintf("failed to inspect GPU via nvidia-smi (try %d/3): %s", try, summarizeCmdError(res, err, 240))
+		if !res.OK() && colab.IsDefinitiveSessionLost(res.Stdout+" "+res.Stderr) {
+			exists, uncertain := c.SessionExists(ctx, colabSess)
+			if !exists && !uncertain {
+				return nil, lastDetail, false, false, true
+			}
+			if uncertain {
+				return nil, lastDetail, true, false, false
+			}
+		}
 		if try < 3 {
 			w.logf("transient GPU probe error; retrying in 3s: %s", lastDetail)
 			if !w.sleep(ctx, 3*time.Second) {
-				return nil, "cancelled"
+				return nil, "cancelled", false, false, false
 			}
 		}
 	}
-	return nil, lastDetail
+	// Before classifying a runtime-proxy connection/DNS error as local offline,
+	// cross-check the Colab API via SessionExists so a reclaimed VM's dead proxy isn't misclassified.
+	if offline {
+		if exists, uncertain := c.SessionExists(ctx, colabSess); !exists && !uncertain {
+			return nil, lastDetail, false, false, true
+		}
+	}
+	return nil, lastDetail, offline, lockBusy, false
 }
 
 func (w *Watchdog) probeGPU(ctx context.Context) (*colab.GPUInfo, string) {
@@ -874,8 +899,20 @@ func (w *Watchdog) verifyLiveVMRequirements(ctx context.Context, requestedGPU st
 		return nil
 	}
 	if w.gpuName == "" && w.vramGB == 0 {
-		info, detail := w.probeGPU(ctx)
+		info, detail, offline, lockBusy, vanished := w.probeGPUWithClientStatus(ctx, w.activeClient(), w.colabSession(), true)
 		if info == nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			if lockBusy {
+				return fmt.Errorf("failed to inspect live VM GPU: %s: %w", detail, colab.ErrExecLockBusy)
+			}
+			if offline {
+				return fmt.Errorf("failed to inspect live VM GPU: %s: %w", detail, errLocalNetworkOffline)
+			}
+			if vanished {
+				return fmt.Errorf("failed to inspect live VM GPU: %s: %w", detail, errVMVanished)
+			}
 			return fmt.Errorf("failed to inspect live VM GPU: %s", detail)
 		}
 		w.recordVMMarkersFromGPUInfo(info)
@@ -937,6 +974,18 @@ func (w *Watchdog) tryReattachExistingVM(ctx context.Context) (reattached bool, 
 		return false, false, nil
 	}
 	if err := w.verifyLiveVMRequirements(ctx, w.Cfg.GPU, w.Cfg.MinVRAMGB); err != nil {
+		if errors.Is(err, context.Canceled) || ctx.Err() != nil || errors.Is(err, errLocalNetworkOffline) || errors.Is(err, colab.ErrExecLockBusy) {
+			return false, false, err
+		}
+		if w.gpuName == "" && w.vramGB == 0 {
+			vanished, uncertain := w.vmVanishedBeforeJobStart(ctx, err)
+			if vanished {
+				return false, false, nil
+			}
+			if uncertain {
+				return false, false, fmt.Errorf("%w: %w", err, errLocalNetworkOffline)
+			}
+		}
 		return false, false, err
 	}
 	if w.gpuName == "" && w.vramGB == 0 {
@@ -2169,7 +2218,7 @@ func (w *Watchdog) runDetachedBootstrapWithRecovery(ctx context.Context, opts co
 				if try == 2 && !lastStartOffline {
 					exists, uncertain := client.SessionExists(ctx, session)
 					if !exists && !uncertain {
-						return fmt.Errorf("Colab VM session %q is no longer active during bootstrap start: %w", session, startErr)
+						return fmt.Errorf("Colab VM session %q is no longer active during bootstrap start: %w: %w", session, startErr, errVMVanished)
 					}
 					if exists {
 						tryRestartKernel(ctx, "during bootstrap start")
@@ -2188,6 +2237,9 @@ func (w *Watchdog) runDetachedBootstrapWithRecovery(ctx context.Context, opts co
 		}
 		if status == nil {
 			if lastStartOffline {
+				if exists, uncertain := client.SessionExists(ctx, session); !exists && !uncertain {
+					return fmt.Errorf("Colab VM session %q is no longer active during bootstrap start: %w: %w", session, startErr, errVMVanished)
+				}
 				return fmt.Errorf("%v: %w", startErr, errLocalNetworkOffline)
 			}
 			if sawAmbiguousStart {
@@ -2220,6 +2272,7 @@ func (w *Watchdog) runDetachedBootstrapWithRecovery(ctx context.Context, opts co
 		pollFailStartedAt := time.Time{}
 		lastPollOK := true
 		consecutivePollFailures := 0
+		consecutiveOfflinePolls := 0
 		kernelRestartedOnPoll := false
 		sawOfflinePoll := false
 
@@ -2362,8 +2415,19 @@ func (w *Watchdog) runDetachedBootstrapWithRecovery(ctx context.Context, opts co
 				if colab.IsLocalNetworkError(res, parseErr) {
 					sawOfflinePoll = true
 					lastPollOK = false
+					consecutiveOfflinePolls++
 					if pollFailStartedAt.IsZero() {
 						pollFailStartedAt = w.now()
+					}
+					// Cross-check the Colab API every 3 offline polls so a reclaimed VM's dead
+					// runtime proxy (NewConnectionError / DNS failure on the VM host) is detected
+					// as vanished instead of spinning until overallDeadline.
+					if consecutiveOfflinePolls >= 3 && consecutiveOfflinePolls%3 == 0 {
+						exists, uncertain := client.SessionExists(ctx, session)
+						if !exists && !uncertain {
+							return fmt.Errorf("Colab VM session %q is no longer active during bootstrap (last phase=%s): %s: %w",
+								session, status.Phase, errDetail, errVMVanished)
+						}
 					}
 					if lastOfflineLogAt.IsZero() || w.now().Sub(lastOfflineLogAt) >= 5*time.Minute {
 						lastOfflineLogAt = w.now()
@@ -2372,6 +2436,7 @@ func (w *Watchdog) runDetachedBootstrapWithRecovery(ctx context.Context, opts co
 					continue
 				}
 				sawOfflinePoll = false
+				consecutiveOfflinePolls = 0
 				lastPollOK = false
 				if pollFailStartedAt.IsZero() {
 					pollFailStartedAt = w.now()
@@ -2381,8 +2446,8 @@ func (w *Watchdog) runDetachedBootstrapWithRecovery(ctx context.Context, opts co
 				if consecutivePollFailures >= 3 {
 					exists, uncertain := client.SessionExists(ctx, session)
 					if !exists && !uncertain {
-						return fmt.Errorf("Colab VM session %q is no longer active during bootstrap (last phase=%s): %s",
-							session, status.Phase, errDetail)
+						return fmt.Errorf("Colab VM session %q is no longer active during bootstrap (last phase=%s): %s: %w",
+							session, status.Phase, errDetail, errVMVanished)
 					}
 					if uncertain {
 						sawOfflinePoll = true
@@ -2422,6 +2487,7 @@ func (w *Watchdog) runDetachedBootstrapWithRecovery(ctx context.Context, opts co
 			lastPollOK = true
 			sawOfflinePoll = false
 			consecutivePollFailures = 0
+			consecutiveOfflinePolls = 0
 
 			if bootstrapProgressAdvanced(&lastProgressSnap, st) {
 				lastProgressSnap = *st
@@ -2479,6 +2545,70 @@ func (w *Watchdog) ProvisionAndLaunch(ctx context.Context, forceNew bool) error 
 	}
 
 	preStartLosses := 0
+	handlePreStartVMLoss := func(causeErr error, stage string, uncertainVanish bool, acquiredFresh bool) error {
+		preStartLosses++
+		acct := w.Cfg.EffectiveAccount()
+		if uncertainVanish {
+			// Best-effort cleanup in case the session still exists behind an uncertain check.
+			_ = w.activeClient().StopSession(ctx, w.colabSession())
+		}
+		// Only record an early-preemption capacity streak when this VM was freshly
+		// acquired, lived <5m, or was an adopted unbootstrapped VM (restored.ok missing).
+		// Older warm VMs (e.g. a 12h runtime reclaimed during --retry-nonzero / crash relaunch)
+		// still re-acquire cleanly without falsely penalizing sibling sessions on the account.
+		isEarlyLoss := acquiredFresh ||
+			(!w.vmAcquiredAt.IsZero() && w.now().Sub(w.vmAcquiredAt) < 5*time.Minute) ||
+			(w.lastKnownRestored != nil && !*w.lastKnownRestored)
+
+		if isEarlyLoss {
+			ageLabel := "unbootstrapped adopted VM"
+			if !w.vmAcquiredAt.IsZero() {
+				lived := w.now().Sub(w.vmAcquiredAt).Round(time.Second)
+				if lived < 0 {
+					lived = 0
+				}
+				ageLabel = fmt.Sprintf("lived %s", lived)
+			}
+			ps, cooldown := colab.RecordAccountEarlyLoss(w.accountLockRoot(), acct, w.now(), fmt.Sprintf("VM lost during %s before job start", stage))
+			w.earlyLossCount = ps.ConsecutiveLosses
+			if w.Cfg.AcquireRetries > 0 && preStartLosses >= w.Cfg.AcquireRetries {
+				return fmt.Errorf("VM lost before job start (%d/%d pre-start losses, streak=%d on account=%q): %w",
+					preStartLosses, w.Cfg.AcquireRetries, ps.ConsecutiveLosses, acct, causeErr)
+			}
+			msg := fmt.Sprintf("VM lost during %s before job started (%s on account=%q colab_session=%q; Colab capacity crunch streak=%d) — backing off %s and enforcing single-racer mode on account %q before re-acquiring...",
+				stage, ageLabel, acct, w.colabSession(), ps.ConsecutiveLosses, cooldown.Round(time.Second), acct)
+			w.logf("WARN: %s", msg)
+			w.recordStateLastError(msg)
+			w.notify("Colab Capacity Crunch — Early Pre-Start VM Loss", msg, notify.LevelWarning)
+			if !w.sleep(ctx, cooldown) {
+				return ctx.Err()
+			}
+			w.markSleptPreemptCooldown(acct, ps.CooldownUntil)
+		} else {
+			if w.Cfg.AcquireRetries > 0 && preStartLosses >= w.Cfg.AcquireRetries {
+				return fmt.Errorf("VM lost before job start (%d/%d pre-start losses on account=%q): %w",
+					preStartLosses, w.Cfg.AcquireRetries, acct, causeErr)
+			}
+			msg := fmt.Sprintf("existing/warm VM lost during %s before job started (account=%q colab_session=%q) — re-acquiring a fresh VM...",
+				stage, acct, w.colabSession())
+			w.logf("WARN: %s", msg)
+			w.recordStateLastError(msg)
+			if !w.sleep(ctx, 5*time.Second) {
+				return ctx.Err()
+			}
+		}
+
+		exists = false
+		w.ReplaceExistingOnAttach = false
+		w.setColabSession("")
+		w.gpuName = ""
+		w.vramGB = 0
+		w.rcloneUploaded = false
+		w.clearVMMarkers()
+		w.vmAcquiredAt = time.Time{}
+		return nil
+	}
+
 	for {
 		warmReuse := false
 		acquiredFresh := false
@@ -2500,6 +2630,27 @@ func (w *Watchdog) ProvisionAndLaunch(ctx context.Context, forceNew bool) error 
 		} else {
 			w.logf("reusing active VM session %s", w.colabSession())
 			if err := w.verifyLiveVMRequirements(ctx, w.Cfg.GPU, w.Cfg.MinVRAMGB); err != nil {
+				if errors.Is(err, context.Canceled) || ctx.Err() != nil {
+					return err
+				}
+				if errors.Is(err, errLocalNetworkOffline) || errors.Is(err, colab.ErrExecLockBusy) {
+					return err
+				}
+				// If GPU inspection failed because the adopted VM itself already vanished
+				// (NOT a verified GPU/VRAM mismatch!), treat as pre-start VM loss instead
+				// of falsely aborting with "refusing to tear down live VM without --reprovision".
+				if w.gpuName == "" && w.vramGB == 0 {
+					vanished, uncertainVanish := w.vmVanishedBeforeJobStart(ctx, err)
+					if vanished {
+						if retryErr := handlePreStartVMLoss(err, "GPU verification", uncertainVanish, false); retryErr != nil {
+							return retryErr
+						}
+						continue
+					}
+					if uncertainVanish {
+						return fmt.Errorf("%w: %w", err, errLocalNetworkOffline)
+					}
+				}
 				if !w.Cfg.Reprovision {
 					return fmt.Errorf("%w; refusing to tear down live VM without --reprovision", err)
 				}
@@ -2513,6 +2664,7 @@ func (w *Watchdog) ProvisionAndLaunch(ctx context.Context, forceNew bool) error 
 					KillPrevOp:   true,
 				}, 30*time.Minute, w.sleep, nil)
 				_ = w.activeClient().StopSession(ctx, w.colabSession())
+				w.setColabSession("")
 				w.gpuName = ""
 				w.vramGB = 0
 				w.rcloneUploaded = false
@@ -2560,48 +2712,22 @@ func (w *Watchdog) ProvisionAndLaunch(ctx context.Context, forceNew bool) error 
 			return bootErr
 		}
 		// M3: Never classify a local offline / DNS outage as VM preemption or call StopSession on a live VM!
-		if errors.Is(bootErr, errLocalNetworkOffline) {
+		if errors.Is(bootErr, errLocalNetworkOffline) || errors.Is(bootErr, colab.ErrExecLockBusy) {
 			return bootErr
 		}
-		// If a freshly acquired VM disappeared during upload/bootstrap before the job even started,
-		// treat it as a Colab capacity signal (longer backoff + single-racer streak) rather than
-		// failing fatally before the workload ever ran.
-		if acquiredFresh {
-			vanished, uncertainVanish := w.vmVanishedBeforeJobStart(ctx, bootErr)
-			if vanished {
-				preStartLosses++
-				acct := w.Cfg.EffectiveAccount()
-				lived := time.Duration(0)
-				if !w.vmAcquiredAt.IsZero() {
-					lived = w.now().Sub(w.vmAcquiredAt).Round(time.Second)
-				}
-				if uncertainVanish {
-					// Best-effort cleanup in case the session still exists behind an uncertain check.
-					_ = w.activeClient().StopSession(ctx, w.colabSession())
-				}
-				ps, cooldown := colab.RecordAccountEarlyLoss(w.accountLockRoot(), acct, w.now(), "VM lost during bootstrap before job start")
-				w.earlyLossCount = ps.ConsecutiveLosses
-				if w.Cfg.AcquireRetries > 0 && preStartLosses >= w.Cfg.AcquireRetries {
-					return fmt.Errorf("VM lost before job start (%d/%d pre-start losses, streak=%d on account=%q): %w",
-						preStartLosses, w.Cfg.AcquireRetries, ps.ConsecutiveLosses, acct, bootErr)
-				}
-				msg := fmt.Sprintf("VM lost during bootstrap before job started (lived %s on account=%q colab_session=%q; Colab capacity crunch streak=%d) — backing off %s and enforcing single-racer mode on account %q before re-acquiring...",
-					lived, acct, w.colabSession(), ps.ConsecutiveLosses, cooldown.Round(time.Second), acct)
-				w.logf("WARN: %s", msg)
-				w.recordStateLastError(msg)
-				w.notify("Colab Capacity Crunch — Early Pre-Start VM Loss", msg, notify.LevelWarning)
-				if !w.sleep(ctx, cooldown) {
-					return ctx.Err()
-				}
-				w.markSleptPreemptCooldown(acct, ps.CooldownUntil)
-				exists = false
-				w.gpuName = ""
-				w.vramGB = 0
-				w.rcloneUploaded = false
-				w.clearVMMarkers()
-				w.vmAcquiredAt = time.Time{}
-				continue
+		// Any VM (freshly acquired OR adopted) that disappears during upload/bootstrap before the
+		// job starts recovers by re-acquiring instead of failing fatally and terminating supervision!
+		vanished, uncertainVanish := w.vmVanishedBeforeJobStart(ctx, bootErr)
+		if vanished {
+			if retryErr := handlePreStartVMLoss(bootErr, "bootstrap", uncertainVanish, acquiredFresh); retryErr != nil {
+				return retryErr
 			}
+			continue
+		}
+		// When SessionExists is uncertain (e.g. Colab API 5xx), treat as retryable
+		// rather than returning a terminal error that deletes the supervisor unit.
+		if uncertainVanish {
+			return fmt.Errorf("%w: %w", bootErr, errLocalNetworkOffline)
 		}
 		return bootErr
 	}
@@ -2617,12 +2743,15 @@ func (w *Watchdog) markSleptPreemptCooldown(accountName, cooldownUntil string) {
 	w.earlyPreemptSlept[accountName] = cooldownUntil
 }
 
-// vmVanishedBeforeJobStart checks whether a bootstrap/upload failure on a freshly assigned VM
-// was caused by Colab reclaiming the VM before the job even started (as opposed to a user
-// --setup failure or local config error). Never classifies a definitively live VM as vanished.
+// vmVanishedBeforeJobStart checks whether a GPU-check/upload/bootstrap failure on an assigned
+// or adopted VM was caused by Colab reclaiming the VM before the job started (as opposed to a
+// user --setup failure or local config error). Never classifies a definitively live VM as vanished.
 func (w *Watchdog) vmVanishedBeforeJobStart(ctx context.Context, bootErr error) (vanished bool, uncertain bool) {
 	if bootErr == nil || errors.Is(bootErr, errLocalNetworkOffline) {
 		return false, false
+	}
+	if errors.Is(bootErr, errVMVanished) {
+		return true, false
 	}
 	lower := strings.ToLower(bootErr.Error())
 	if strings.Contains(lower, "rclone config not found at ") {
@@ -2639,6 +2768,25 @@ func (w *Watchdog) vmVanishedBeforeJobStart(ctx context.Context, bootErr error) 
 	return false, true
 }
 
+func (w *Watchdog) classifyUploadError(ctx context.Context, label string, up colab.CmdResult) error {
+	if errors.Is(up.Err, colab.ErrExecLockBusy) {
+		return fmt.Errorf("%s failed: %w", label, colab.ErrExecLockBusy)
+	}
+	if colab.IsLocalNetworkError(up, up.Err) {
+		// Cross-check the Colab API so a dead runtime proxy on a reclaimed VM is classified
+		// as vanished rather than local offline.
+		if exists, uncertain := w.activeClient().SessionExists(ctx, w.colabSession()); !exists && !uncertain {
+			return fmt.Errorf("%s failed (exit %d): %s: %w", label, up.ExitCode, summarizeCmdError(up, nil, 400), errVMVanished)
+		}
+		return fmt.Errorf("%s failed (exit %d): %s: %w", label, up.ExitCode, summarizeCmdError(up, nil, 400), errLocalNetworkOffline)
+	}
+	errLogPath := ""
+	if w.Store != nil {
+		errLogPath = w.Store.LastErrorLogPath
+	}
+	return fmt.Errorf("%s failed (exit %d): %s (full output: %s)", label, up.ExitCode, summarizeCmdError(up, nil, 400), errLogPath)
+}
+
 func (w *Watchdog) bootstrapAndStartJob(ctx context.Context, warmReuse bool, uploadRclone bool) error {
 	rcloneUploaded := false
 	if !w.Cfg.NoDriveSync {
@@ -2650,7 +2798,7 @@ func (w *Watchdog) bootstrapAndStartJob(ctx context.Context, warmReuse bool, upl
 			up := w.activeClient().Upload(ctx, w.colabSession(), w.Cfg.RcloneConfig, "/content/.colab_runner_rclone.conf")
 			if !up.OK() {
 				_ = w.Store.SaveLastErrorLog("upload rclone.conf", up.ExitCode, up.Stdout, up.Stderr, up.Err)
-				return fmt.Errorf("upload rclone.conf failed (exit %d): %s (full output: %s)", up.ExitCode, summarizeCmdError(up, nil, 400), w.Store.LastErrorLogPath)
+				return w.classifyUploadError(ctx, "upload rclone.conf", up)
 			}
 			rcloneUploaded = true
 			w.rcloneUploaded = true
@@ -2661,7 +2809,8 @@ func (w *Watchdog) bootstrapAndStartJob(ctx context.Context, warmReuse bool, upl
 		w.logf("uploading code archive directly to VM...")
 		upCode := w.activeClient().Upload(ctx, w.colabSession(), w.localArchivePath, "/content/.colab_runner_code.tar.gz")
 		if !upCode.OK() {
-			return fmt.Errorf("upload code archive failed (exit %d): %s %s", upCode.ExitCode, strings.TrimSpace(upCode.Stdout), strings.TrimSpace(upCode.Stderr))
+			_ = w.Store.SaveLastErrorLog("upload code archive", upCode.ExitCode, upCode.Stdout, upCode.Stderr, upCode.Err)
+			return w.classifyUploadError(ctx, "upload code archive", upCode)
 		}
 	}
 
@@ -3622,6 +3771,14 @@ func (w *Watchdog) attachToLiveVM(ctx context.Context, prevState *config.Session
 	}
 	if probe == nil {
 		if lastProbeOffline {
+			if exists, uncertain := w.activeClient().SessionExists(ctx, w.colabSession()); !exists && !uncertain {
+				if w.AttachOnly {
+					return false, false, fmt.Errorf("Colab VM session %q is no longer active during attach: %w", w.Cfg.Session, lastProbeErr)
+				}
+				w.logf("live VM vanished during attach probe; falling back to provision/acquire...")
+				w.setColabSession("")
+				return false, false, nil
+			}
 			return false, false, fmt.Errorf("failed to probe live Colab VM %q: %v: %w", w.Cfg.Session, lastProbeErr, ErrLocalNetworkOffline)
 		}
 		if lastProbeLockBusy {
@@ -3642,6 +3799,7 @@ func (w *Watchdog) attachToLiveVM(ctx context.Context, prevState *config.Session
 			(prevState != nil && prevState.VMState == "idle" &&
 				(prevState.RunID == w.Cfg.RunID || (prevState.LastJob != nil && prevState.LastJob.RunID == w.Cfg.RunID))))
 	if !w.AttachOnly && !probe.JobAlive && !sameRunCompleted {
+		w.setVMMarkers(probe.Restored, probe.SetupDone)
 		return false, false, nil
 	}
 	// Attached/reused VMs are not freshly acquired by this Run() instance.
@@ -3649,6 +3807,26 @@ func (w *Watchdog) attachToLiveVM(ctx context.Context, prevState *config.Session
 
 	// Inspect GPU & validate any explicit GPU/VRAM requirements (never tears down live VM!).
 	if err := w.verifyLiveVMRequirements(ctx, w.Cfg.GPU, w.Cfg.MinVRAMGB); err != nil {
+		if errors.Is(err, context.Canceled) || ctx.Err() != nil || errors.Is(err, errLocalNetworkOffline) || errors.Is(err, colab.ErrExecLockBusy) {
+			return false, false, err
+		}
+		if !w.AttachOnly && !sameRunCompleted && w.gpuName == "" && w.vramGB == 0 {
+			vanished, uncertain := w.vmVanishedBeforeJobStart(ctx, err)
+			if vanished {
+				w.logf("live VM vanished during attach GPU check; falling back to provision/acquire...")
+				if uncertain {
+					_ = w.activeClient().StopSession(ctx, w.colabSession())
+				}
+				w.setColabSession("")
+				return false, false, nil
+			}
+			if uncertain {
+				return false, false, fmt.Errorf("%w: %w", err, errLocalNetworkOffline)
+			}
+		}
+		if errors.Is(err, errVMVanished) {
+			return false, false, fmt.Errorf("Colab VM session %q is no longer active during attach: %w", w.Cfg.Session, err)
+		}
 		return false, false, fmt.Errorf("%w; refusing to tear down live VM during attach", err)
 	}
 	if w.gpuName == "" && w.vramGB == 0 {
@@ -4343,6 +4521,10 @@ func (w *Watchdog) Run(ctx context.Context) (finalRC int, finalErr error) {
 					if err := w.ProvisionAndLaunch(ctx, false); err != nil {
 						w.logf("retry relaunch failed: %v", err)
 					} else {
+						st.Account = w.Cfg.Account
+						st.ColabSession = w.Cfg.ColabSession
+						st.GPUName = w.gpuName
+						st.VRAMGB = w.vramGB
 						st.Status = "running"
 						st.VMState = "running"
 						_ = w.Store.SaveState(st)
@@ -4420,6 +4602,10 @@ func (w *Watchdog) Run(ctx context.Context) (finalRC int, finalErr error) {
 			if err := w.ProvisionAndLaunch(ctx, false); err != nil {
 				w.logf("relaunch failed: %v", err)
 			} else {
+				st.Account = w.Cfg.Account
+				st.ColabSession = w.Cfg.ColabSession
+				st.GPUName = w.gpuName
+				st.VRAMGB = w.vramGB
 				st.Status = "running"
 				st.VMState = "running"
 				_ = w.Store.SaveState(st)

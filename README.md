@@ -16,7 +16,8 @@ A standalone Go CLI supervisor for [`google-colab-cli`](https://github.com/googl
   - Uploads in ~1–2s regardless of file count, unpacks into `/content/work` on every fresh/recovered VM, and automatically skips unchanged archived source files during periodic Drive syncs so only outputs & modified files consume Drive QPS.
 - **Unattended Whole-Workdir Save/Restore (`rclone`):** Restores `<remote>` (default `gdrive:colab-work/<session>`, or `gcs:`, `r2:`, `b2:`) into `/content/work` on every boot, runs a locked (`flock`) periodic background sync loop, traps `SIGTERM` for emergency syncs, and guards against empty-VM overwrites via `.colab-runner/restored.ok`.
 - **Warm Server Reuse, Mid-Flight Replace & Job Queue (`--idle-timeout`, `replace`, `cancel`, `queue`, `hold`):** Keep hard-to-acquire GPUs (`G4`, `H100`, `A100`) warm between jobs with active kernel heartbeats and a bounded safety idle TTL (`--idle-timeout 30m`, default `0` = immediate auto-stop; guardrail >60m requires `--allow-long-idle`). Hot-swap a running job mid-flight (`replace`), stop only the job while holding the VM (`cancel`), or chain sequential jobs (`queue add/ls/rm/clear/resume`) on the exact same VM — preserving `/tmp/hf_cache`, skipping unchanged `--setup`, preventing Drive restore from overwriting fresh code, and separating per-job logs (`logs/job-001.log`, `job-002.log`).
-- **GPU Acquisition Retry & Fallback Loop:** Supports comma-separated GPU fallback lists (e.g. `--gpu A100,L4,T4`) and automatic backoff retries (`--acquire-retries`, `--acquire-interval`, `0` = retry indefinitely) when Colab GPUs are temporarily out of capacity, sending a single throttled alert while waiting.
+- **Multi-Account & Quota-Aware Acquisition (`account`, `limits`, `--accounts auto`, `--gpu auto`, `--min-balance-cu`):** Configure multiple Google Colab accounts (`colab-runner account login acct2`) with isolated `0600` OAuth credentials (`--auth adc`) and optional per-account Drive remotes. `colab-runner limits` shows per-account CU balance, burn rate, active assignments by GPU type, known/learned caps (defaults `G4=2`, `H100=1`), and acquirable GPUs. Acquisition races `(account, GPU)` pairs across accounts, skips accounts at quota or below `--min-balance-cu`, distinguishes HTTP `412` quota refusals (learning & persisting new caps) from HTTP `503` capacity, prefers cost-efficient GPUs (`G4 → A100 → H100`) under `--gpu auto` / `--gpu-order cost`, and remembers each session's account for `status`, `attach`, `queue`, `logs`, `ssh`, `sync`, `pull`, and `stop`.
+- **GPU Acquisition Retry & Fallback Loop:** Supports comma-separated GPU fallback lists (e.g. `--gpu G4,A100:high-mem,H100` or `--gpu auto`), parallel racing (`--acquire-parallel`), VRAM verification (`--min-vram-gb`), adaptive mismatch cooldown, and automatic backoff retries (`--acquire-retries`, `--acquire-interval`, `0` = retry indefinitely) when Colab GPUs are temporarily out of capacity, sending a single throttled alert while waiting.
 - **Exception Handling & Auto-Resume Watchdog:** Tolerates transient network blips (cross-checking Colab's backend session list), then automatically reprovisions a fresh VM, restores code + workdir outputs, re-runs optional `--setup`, and resumes your command.
 - **Easy Output Retrieval (`pull` / `ls`):** Download results from Drive to your Mac anytime (even after the VM stops) via `colab-runner pull` and inspect remote outputs via `colab-runner ls`.
 - **Safe Manual & Automatic Shutdown:** `colab-runner stop -s <name>` stops the local watchdog, gracefully stops the remote job, flushes a final locked Drive sync, terminates the VM, and prints `colab usage` (`0.00/hr`).
@@ -84,6 +85,13 @@ colab-runner stop -s myjob
 colab-runner ls -s myjob
 colab-runner pull -s myjob ./outputs
 colab-runner pull -s myjob ./outputs --path checkpoints/best.pt
+
+# 6. Multi-account fleet & quota-aware acquisition (double concurrent GPU caps!)
+colab-runner account login acct2                    # interactive OAuth2 login (no gcloud needed)
+colab-runner account set acct2 --min-balance-cu 100 # protect CU floor (optional --remote-prefix gdrive2:colab-work)
+colab-runner limits                                 # per-account CU balance, burn rate, active VMs & caps
+colab-runner start -s myjob --gpu auto --min-vram-gb 75 --accounts auto --acquire-parallel --acquire-retries 0 --detach \
+  --local-dir . --cmd "python -u train.py"
 ```
 
 ## Notifications

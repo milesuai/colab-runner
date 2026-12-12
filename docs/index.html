@@ -436,14 +436,18 @@ for step in range(start_step, total_steps):
               <tr><td><code>--rerun-setup</code></td><td><code>false</code></td><td>Force re-running <code>--setup</code> even when reusing a warm VM with unchanged manifests.</td></tr>
               <tr><td><code>--remote</code></td><td><code>gdrive:colab-work/&lt;s&gt;</code></td><td>Any <code>rclone</code> remote path (<code>gdrive:</code>, <code>gcs:</code>, <code>r2:</code>, <code>b2:</code>, <code>s3:</code>).</td></tr>
               <tr><td><code>--workdir</code></td><td><code>/content/work</code></td><td>Remote working directory on VM NVMe.</td></tr>
-              <tr><td><code>--gpu</code></td><td><code>""</code> (CPU)</td><td>GPU or comma-separated fallback list: <code>T4</code>, <code>L4</code>, <code>G4</code>, <code>A100</code>, <code>H100</code>.</td></tr>
+              <tr><td><code>--gpu</code></td><td><code>""</code> (CPU)</td><td>GPU, <code>auto</code> (cost order: <code>G4,A100:high-mem,H100</code>), or comma-separated fallback list: <code>T4</code>, <code>L4</code>, <code>G4</code>, <code>A100:high-mem</code>, <code>H100</code>.</td></tr>
+              <tr><td><code>--gpu-order</code></td><td><code>explicit</code></td><td>GPU ordering: <code>explicit</code> or <code>cost</code> (<code>G4 → A100 → H100 → L4 → T4</code>; default for <code>--gpu auto</code>).</td></tr>
               <tr><td><code>--tpu</code></td><td><code>""</code></td><td>TPU accelerator (<code>v5e1</code>, <code>v6e1</code>).</td></tr>
-              <tr><td><code>--high-mem</code></td><td><code>false</code></td><td>Request High-RAM VM shape (avoid on scarce A100/H100 unless needed).</td></tr>
+              <tr><td><code>--high-mem</code></td><td><code>false</code></td><td>Request High-RAM VM shape (or use per-GPU <code>A100:high-mem</code>).</td></tr>
               <tr><td><code>--min-vram-gb</code></td><td><code>0</code></td><td>Reject &amp; retry VM if <code>nvidia-smi</code> reports less than N GiB VRAM (repeatedly mismatched fallback GPUs auto-cool down 2→4→8 rounds; fails fast on live-VM attach unless <code>--reprovision</code>).</td></tr>
+              <tr><td><code>--account</code></td><td><code>""</code></td><td>Pin session to a specific Colab account profile (managed via <code>colab-runner account login</code>).</td></tr>
+              <tr><td><code>--accounts</code></td><td><code>""</code></td><td>Comma-separated Colab accounts or <code>auto</code> for all enabled accounts; skips accounts at quota or below CU budget floor.</td></tr>
+              <tr><td><code>--min-balance-cu</code></td><td><code>0</code></td><td>Minimum CU balance floor per account (skip acquiring when account balance &lt;= floor).</td></tr>
               <tr><td><code>--reprovision</code></td><td><code>false</code></td><td>Allow tearing down and reprovisioning an existing live VM if it fails <code>--gpu</code> / <code>--min-vram-gb</code>.</td></tr>
               <tr><td><code>--acquire-retries</code></td><td><code>20</code></td><td>Max GPU acquisition retry rounds (<code>0</code> = retry indefinitely until stopped).</td></tr>
               <tr><td><code>--acquire-interval</code></td><td><code>30</code></td><td>Base wait seconds between retries (elapsed-aware: short 10–15 s breather after slow 30 s+ rounds; backs off up to <code>120 s</code> on fast errors).</td></tr>
-              <tr><td><code>--acquire-parallel</code></td><td><code>false</code></td><td>Race fallback <code>--gpu</code> candidates concurrently (e.g. <code>G4,H100,A100:high-mem</code>), keeping the highest-priority match and stopping extras.</td></tr>
+              <tr><td><code>--acquire-parallel</code></td><td><code>false</code></td><td>Race eligible <code>(account, GPU)</code> candidates concurrently (e.g. <code>--gpu auto --accounts auto</code>), skipping at-quota pairs, keeping the highest-priority match and stopping extras.</td></tr>
               <tr><td><code>--bootstrap-timeout</code></td><td><code>600</code></td><td>Max seconds for remote bootstrap/setup <code>colab exec</code> before timing out (retried once on transient drops).</td></tr>
               <tr><td><code>--heartbeat-interval</code></td><td><code>300</code></td><td>Max seconds between Jupyter kernel keep-alive heartbeats.</td></tr>
               <tr><td><code>--sync-interval</code></td><td><code>300</code></td><td>Seconds between VM-side periodic <code>flock</code>-locked <code>rclone sync</code> runs.</td></tr>
@@ -490,11 +494,11 @@ for step in range(start_step, total_steps):
               </thead>
               <tbody>
                 <tr><td><code>CPU</code></td><td>~0.08 CCU/hr</td><td>—</td><td>Still billed; auto-stopped on completion.</td></tr>
-                <tr><td><code>T4</code></td><td>~1.24 CCU/hr</td><td>15 GiB</td><td>Best value for 12–24h runs (~17 CU / 13.5 h).</td></tr>
-                <tr><td><code>L4</code></td><td>~1.71 CCU/hr</td><td>24 GiB</td><td>Fast Ada GPU, high availability; great fallback (<code>T4,L4</code>).</td></tr>
-                <tr><td><code>A100</code></td><td>~5.4–7.5 CCU/hr</td><td>40 / 80 GiB</td><td>Use <code>--min-vram-gb 70</code> to guarantee 80 GB.</td></tr>
-                <tr><td><code>G4</code></td><td>~8.7–10.1 CCU/hr</td><td>96 GiB</td><td>RTX PRO 6000, FP8/FP4, huge VRAM.</td></tr>
-                <tr><td><code>H100</code></td><td>~18+ CCU/hr</td><td>80 GiB</td><td>Scarcest; pair with <code>--acquire-retries 0</code> off-peak.</td></tr>
+                <tr><td><code>T4</code></td><td>~1.3 CCU/hr</td><td>15 GiB</td><td>Best value for small 12–24h runs; no 3-session total cap.</td></tr>
+                <tr><td><code>L4</code></td><td>~2.7 CCU/hr</td><td>24 GiB</td><td>Fast Ada GPU, high availability; great fallback (<code>T4,L4</code>).</td></tr>
+                <tr><td><code>G4</code></td><td>~12.35 CCU/hr</td><td>96 GiB</td><td>RTX PRO 6000, default cap 2/acct; #1 in <code>--gpu auto</code> cost order.</td></tr>
+                <tr><td><code>A100</code></td><td>~13.1 CCU/hr</td><td>40 / 80 GiB</td><td>Use <code>A100:high-mem --min-vram-gb 75</code> for 80 GB; #2 in cost order.</td></tr>
+                <tr><td><code>H100</code></td><td>~29.4 CCU/hr</td><td>80 GiB</td><td>Default cap 1/acct; highest burn rate; #3 in cost order.</td></tr>
               </tbody>
             </table>
           </div>

@@ -39,47 +39,53 @@ var DefaultExcludes = []string{
 
 // RunConfig holds all settings for a supervised Colab session.
 type RunConfig struct {
-	Session             string   `json:"session"`
-	ColabSession        string   `json:"colab_session,omitempty"` // actual `colab` CLI session name (equals Session unless a parallel fallback racer won)
-	Cmd                 string   `json:"cmd"`
-	JobName             string   `json:"job_name,omitempty"`
-	Remote              string   `json:"remote"`
-	Workdir             string   `json:"workdir"`
-	Setup               string   `json:"setup,omitempty"`
-	RerunSetup          bool     `json:"rerun_setup,omitempty"`
-	LocalDir            string   `json:"local_dir,omitempty"`
-	GitRepo             string   `json:"git_repo,omitempty"`
-	GitRef              string   `json:"git_ref,omitempty"`
-	GitCommit           string   `json:"git_commit,omitempty"`
-	GPU                 string   `json:"gpu,omitempty"`
-	TPU                 string   `json:"tpu,omitempty"`
-	HighMem             bool     `json:"high_mem"`
-	MinVRAMGB           float64  `json:"min_vram_gb,omitempty"`
-	Reprovision         bool     `json:"reprovision,omitempty"`
-	AcquireRetries      int      `json:"acquire_retries"`
-	AcquireInterval     int      `json:"acquire_interval"`
-	AcquireParallel     bool     `json:"acquire_parallel,omitempty"`
-	BootstrapTimeoutSec int      `json:"bootstrap_timeout_sec,omitempty"`
-	HeartbeatInterval   int      `json:"heartbeat_interval"`
-	SyncInterval        int      `json:"sync_interval"`
-	PollInterval        int      `json:"poll_interval"`
-	FailureThreshold    int      `json:"failure_threshold"`
-	MaxRestarts         int      `json:"max_restarts"`
-	RetryNonZero        bool     `json:"retry_nonzero"`
-	ContinueOnError     bool     `json:"continue_on_error,omitempty"`
-	KeepOnExit          bool     `json:"keep_on_exit"`
-	IdleTimeoutSec      int      `json:"idle_timeout_sec,omitempty"`
-	AllowLongIdle       bool     `json:"allow_long_idle,omitempty"`
-	NoDriveSync         bool     `json:"no_drive_sync"`
-	BaseNoDriveSync     *bool    `json:"base_no_drive_sync,omitempty"`
-	SSHKey              string   `json:"ssh_key"`
-	RcloneConfig        string   `json:"rclone_config"`
-	Excludes            []string `json:"excludes"`
-	BaseExcludes        []string `json:"base_excludes,omitempty"`
-	MacOSNotify         bool     `json:"macos_notify"`
-	SlackWebhook        string   `json:"slack_webhook,omitempty"`
-	Webhook             string   `json:"webhook,omitempty"`
-	RunID               string   `json:"run_id"`
+	Session              string   `json:"session"`
+	ColabSession         string   `json:"colab_session,omitempty"` // actual `colab` CLI session name (equals Session unless a parallel fallback racer won)
+	Account              string   `json:"account,omitempty"`       // active/pinned Colab account profile (empty = "default")
+	Accounts             []string `json:"accounts,omitempty"`      // candidate accounts for multi-account acquisition/recovery
+	Cmd                  string   `json:"cmd"`
+	JobName              string   `json:"job_name,omitempty"`
+	Remote               string   `json:"remote"`
+	RemoteExplicit       bool     `json:"remote_explicit,omitempty"`
+	Workdir              string   `json:"workdir"`
+	Setup                string   `json:"setup,omitempty"`
+	RerunSetup           bool     `json:"rerun_setup,omitempty"`
+	LocalDir             string   `json:"local_dir,omitempty"`
+	GitRepo              string   `json:"git_repo,omitempty"`
+	GitRef               string   `json:"git_ref,omitempty"`
+	GitCommit            string   `json:"git_commit,omitempty"`
+	GPU                  string   `json:"gpu,omitempty"`
+	GPUOrder             string   `json:"gpu_order,omitempty"` // "explicit" (default) or "cost" (G4 -> A100 -> H100)
+	TPU                  string   `json:"tpu,omitempty"`
+	HighMem              bool     `json:"high_mem"`
+	MinVRAMGB            float64  `json:"min_vram_gb,omitempty"`
+	MinBalanceCU         float64  `json:"min_balance_cu,omitempty"` // optional per-run CU budget floor override
+	Reprovision          bool     `json:"reprovision,omitempty"`
+	AcquireRetries       int      `json:"acquire_retries"`
+	AcquireInterval      int      `json:"acquire_interval"`
+	AcquireParallel      bool     `json:"acquire_parallel,omitempty"`
+	BootstrapTimeoutSec  int      `json:"bootstrap_timeout_sec,omitempty"`
+	HeartbeatInterval    int      `json:"heartbeat_interval"`
+	SyncInterval         int      `json:"sync_interval"`
+	PollInterval         int      `json:"poll_interval"`
+	FailureThreshold     int      `json:"failure_threshold"`
+	MaxRestarts          int      `json:"max_restarts"`
+	RetryNonZero         bool     `json:"retry_nonzero"`
+	ContinueOnError      bool     `json:"continue_on_error,omitempty"`
+	KeepOnExit           bool     `json:"keep_on_exit"`
+	IdleTimeoutSec       int      `json:"idle_timeout_sec,omitempty"`
+	AllowLongIdle        bool     `json:"allow_long_idle,omitempty"`
+	NoDriveSync          bool     `json:"no_drive_sync"`
+	BaseNoDriveSync      *bool    `json:"base_no_drive_sync,omitempty"`
+	SSHKey               string   `json:"ssh_key"`
+	RcloneConfig         string   `json:"rclone_config"`
+	RcloneConfigExplicit bool     `json:"rclone_config_explicit,omitempty"`
+	Excludes             []string `json:"excludes"`
+	BaseExcludes         []string `json:"base_excludes,omitempty"`
+	MacOSNotify          bool     `json:"macos_notify"`
+	SlackWebhook         string   `json:"slack_webhook,omitempty"`
+	Webhook              string   `json:"webhook,omitempty"`
+	RunID                string   `json:"run_id"`
 }
 
 // EffectiveColabSession returns the underlying `colab` CLI session name for this run.
@@ -91,6 +97,14 @@ func (c *RunConfig) EffectiveColabSession() string {
 		return strings.TrimSpace(c.ColabSession)
 	}
 	return c.Session
+}
+
+// EffectiveAccount returns the active Colab account profile name (defaulting to "default").
+func (c *RunConfig) EffectiveAccount() string {
+	if c == nil || strings.TrimSpace(c.Account) == "" {
+		return DefaultAccountName
+	}
+	return strings.TrimSpace(c.Account)
 }
 
 // DefaultSSHKey returns the dedicated Colab SSH key path (never touches other user keys).
@@ -296,6 +310,7 @@ type CachedProbe struct {
 type SessionState struct {
 	Session           string             `json:"session"`
 	ColabSession      string             `json:"colab_session,omitempty"`
+	Account           string             `json:"account,omitempty"`
 	RunID             string             `json:"run_id"`
 	Status            string             `json:"status"`             // starting, running, idle, replacing, cancelling, recovering, completed, failed, stopped, detached, cancelled
 	VMState           string             `json:"vm_state,omitempty"` // starting, running, idle, replacing, cancelling, recovering, stopping, stopped

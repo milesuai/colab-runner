@@ -370,3 +370,115 @@ func TestNewExecClientSingleShotAssignDefault(t *testing.T) {
 		t.Fatalf("expected RequestTimeout=60, got %d", c.RequestTimeout)
 	}
 }
+
+func TestParseSessionsUsageAndWhoami(t *testing.T) {
+	sessionsRaw := strings.Join([]string{
+		"[vector-draw-v42] gpu-g4-s-abc123 | Hardware: G4 | Shape: Standard | Variant: GPU",
+		"[vector-draw-v5-art] gpu-g4-s-def456 | Hardware: G4 | Shape: Standard | Variant: GPU",
+		"[vector-draw-v5-bake-a100] gpu-a100-hm-ghi789 | Hardware: A100 | Shape: High-RAM | Variant: GPU",
+		"[?] gpu-h100-s-zzz999 | Hardware: H100 | Shape: Standard | Variant: GPU",
+		"unrelated banner line",
+	}, "\n")
+
+	assigns := ParseSessionsOutput(sessionsRaw)
+	if len(assigns) != 4 {
+		t.Fatalf("expected 4 parsed assignments, got %d: %+v", len(assigns), assigns)
+	}
+	if assigns[2].Name != "vector-draw-v5-bake-a100" || assigns[2].Accelerator != "A100" || assigns[2].Shape != "High-RAM" {
+		t.Fatalf("unexpected assignment[2]: %+v", assigns[2])
+	}
+	counts := CountAssignmentsByAccelerator(assigns)
+	if counts["G4"] != 2 || counts["A100"] != 1 || counts["H100"] != 1 {
+		t.Fatalf("unexpected accelerator counts: %+v", counts)
+	}
+
+	usageRaw := "Current balance: 1612.56 compute units\nUsage rate: 37.80/hr\nActive assignments: 3\n"
+	u := ParseUsageInfo(usageRaw)
+	if !u.HasBalance || u.Balance != 1612.56 {
+		t.Fatalf("expected balance 1612.56, got %+v", u)
+	}
+	if !u.HasUsageRate || u.UsageRateHourly != 37.80 {
+		t.Fatalf("expected usage rate 37.80, got %+v", u)
+	}
+	if !u.HasActiveCount || u.ActiveAssignments != 3 {
+		t.Fatalf("expected active=3, got %+v", u)
+	}
+
+	if email := ParseWhoamiEmail("Auth provider: adc\nEmail:         user.two@gmail.com\nExpires in:    59m\n"); email != "user.two@gmail.com" {
+		t.Fatalf("ParseWhoamiEmail got %q", email)
+	}
+	if email := ParseWhoamiEmail("Logged in as: user.two@gmail.com\n"); email != "user.two@gmail.com" {
+		t.Fatalf("ParseWhoamiEmail(Logged in as) got %q", email)
+	}
+}
+
+func TestErrorClassifiers412Vs503Vs400(t *testing.T) {
+	quotaCases := []string{
+		"[colab] Allocation refused (precondition failed). Check your compute unit balance or active sessions with `colab usage`.",
+		"HTTP/1.1 412 Precondition Failed",
+		"TooManyAssignmentsError: limit reached",
+	}
+	for _, msg := range quotaCases {
+		res := CmdResult{ExitCode: 1, Stderr: msg}
+		if !IsQuotaRefusedError(res) {
+			t.Fatalf("expected IsQuotaRefusedError=true for %q", msg)
+		}
+		if IsCapacityError(res) {
+			t.Fatalf("expected IsCapacityError=false for 412 quota error %q", msg)
+		}
+	}
+
+	entitle := CmdResult{ExitCode: 1, Stderr: "[colab] Backend rejected accelerator 'H100'. You may not have quota or entitlement for this accelerator type."}
+	if !IsAcceleratorEntitlementError(entitle) {
+		t.Fatalf("expected IsAcceleratorEntitlementError=true")
+	}
+	if IsQuotaRefusedError(entitle) {
+		t.Fatalf("entitlement 400 should not be classified as 412 quota refusal")
+	}
+
+	capRes := CmdResult{ExitCode: 1, Stderr: "ColabRequestError: Failed to issue request POST https://colab.research.google.com/tun/m/assign: Service Unavailable"}
+	if !IsCapacityError(capRes) {
+		t.Fatalf("expected IsCapacityError=true for 503 Service Unavailable")
+	}
+	if IsQuotaRefusedError(capRes) {
+		t.Fatalf("503 should not be classified as 412 quota refusal")
+	}
+}
+
+func TestExecClientAccountArgsAndEnv(t *testing.T) {
+	// Default OAuth2 account: zero extra flags, no GOOGLE_APPLICATION_CREDENTIALS injection.
+	t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", "")
+	def := NewExecClient()
+	gotDefArgs := def.colabArgs("sessions")
+	if len(gotDefArgs) != 1 || gotDefArgs[0] != "sessions" {
+		t.Fatalf("expected bare args [sessions] for default account, got %v", gotDefArgs)
+	}
+	for _, kv := range def.envForColab() {
+		if strings.HasPrefix(kv, "GOOGLE_APPLICATION_CREDENTIALS=") && kv != "GOOGLE_APPLICATION_CREDENTIALS=" {
+			t.Fatalf("expected default oauth2 account not to inject GOOGLE_APPLICATION_CREDENTIALS, got %q", kv)
+		}
+	}
+
+	// Second ADC account: injects --auth adc --config <sessions.json> and GOOGLE_APPLICATION_CREDENTIALS.
+	acct2 := def.WithAccount(AccountConfig{
+		Name:            "acct2",
+		AuthProvider:    config.AuthProviderADC,
+		CredentialsFile: "/tmp/acct2/credentials.json",
+		SessionsFile:    "/tmp/acct2/sessions.json",
+	})
+	gotAcct2Args := acct2.colabArgs("new", "-s", "sess1", "--gpu", "G4")
+	wantPrefix := []string{"--auth", "adc", "--config", "/tmp/acct2/sessions.json", "new", "-s", "sess1", "--gpu", "G4"}
+	if strings.Join(gotAcct2Args, "|") != strings.Join(wantPrefix, "|") {
+		t.Fatalf("unexpected acct2 args:\ngot:  %v\nwant: %v", gotAcct2Args, wantPrefix)
+	}
+	env2 := acct2.envForColab()
+	foundGAC := false
+	for _, kv := range env2 {
+		if kv == "GOOGLE_APPLICATION_CREDENTIALS=/tmp/acct2/credentials.json" {
+			foundGAC = true
+		}
+	}
+	if !foundGAC {
+		t.Fatalf("expected GOOGLE_APPLICATION_CREDENTIALS=/tmp/acct2/credentials.json in env")
+	}
+}

@@ -69,13 +69,24 @@ colab-runner start -s <session> \
   --cmd "python3 -u train.py --epochs 3"
 ```
 
-### Guaranteeing an 80 GB+ GPU (Fast Parallel Acquisition)
-Colab assigns 40 GB Standard A100s unless High-RAM is requested (`A100:high-mem`). Enforce 75+ GiB VRAM with `--min-vram-gb 75` and race multiple scarce pools concurrently with `--acquire-parallel` (automatic adaptive cooldown on repeated 40 GB mismatches):
+### Guaranteeing an 80 GB+ GPU (Fast Parallel Multi-Account & Quota-Aware Acquisition)
+Colab assigns 40 GB Standard A100s unless High-RAM is requested (`A100:high-mem`), and enforces per-account concurrent GPU caps (e.g. `G4=2`, `H100=1`, returning HTTP `412` when reached). Enforce 75+ GiB VRAM with `--min-vram-gb 75`, use `--gpu auto` (cost-efficient order: `G4 → A100:high-mem → H100`), and race across all enabled accounts with `--accounts auto --acquire-parallel`:
 ```bash
+# Inspect per-account CU balances, burn rates, active assignments, known/learned caps, and acquirable GPUs:
+colab-runner limits
+colab-runner limits --json
+
+# Acquire across all enabled accounts, skipping at-quota or below-floor accounts automatically:
 colab-runner start -s <session> \
-  --gpu G4,H100,A100:high-mem --min-vram-gb 75 --acquire-parallel --acquire-retries 0 --detach \
+  --gpu auto --min-vram-gb 75 --accounts auto --min-balance-cu 100 \
+  --acquire-parallel --acquire-retries 0 --detach \
   --git-repo . --git-ref HEAD \
   --cmd "python3 -u train.py"
+
+# Manage additional Google Colab accounts (interactive OAuth login done by the user):
+colab-runner account login acct2
+colab-runner account set acct2 --min-balance-cu 100 --cap G4=2 --cap H100=1
+colab-runner account ls
 ```
 
 ### Resuming a Previously Stopped Run

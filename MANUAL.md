@@ -175,14 +175,18 @@ Provision (or attach to) a Colab VM, upload code, restore workdir from Drive, ru
 | `--rerun-setup` | `false` | Force re-running `--setup` even when reusing a warm VM with unchanged manifests |
 | `--remote` | `gdrive:colab-work/<session>` | Any `rclone` remote path (`gdrive:`, `gcs:`, `r2:`, `b2:`, `s3:`) |
 | `--workdir` | `/content/work` | Remote working directory on VM NVMe |
-| `--gpu` | `""` *(CPU)* | GPU or comma-separated fallback list: `T4`, `L4`, `G4`, `A100`, `H100` (e.g. `G4,H100,A100:high-mem`; append `:high-mem`/`:hm` for per-GPU High-RAM) |
+| `--gpu` | `""` *(CPU)* | GPU, `auto` (cost order: `G4,A100:high-mem,H100`), or comma-separated fallback list: `T4`, `L4`, `G4`, `A100`, `H100` (e.g. `G4,A100:high-mem,H100`; append `:high-mem`/`:hm` for per-GPU High-RAM) |
+| `--gpu-order` | `explicit` | GPU ordering: `explicit` (keep `--gpu` list order) or `cost` (sort by cost-efficiency: `G4 → A100 → H100 → L4 → T4`; enabled automatically for `--gpu auto`) |
 | `--tpu` | `""` | TPU accelerator: `v5e1`, `v6e1` |
 | `--high-mem` | `false` | Request High-RAM shape for all candidates (or use per-GPU `A100:high-mem` in `--gpu`) |
 | `--min-vram-gb` | `0` | Reject & retry VM if `nvidia-smi` reports `< N` GiB VRAM (e.g. `75` to reject 40 GB A100); repeatedly mismatched fallback GPUs auto-cool down (2→4→8 skipped rounds); when attaching to an existing VM, fails fast without tearing it down unless `--reprovision` is passed |
+| `--account` | `""` *(or `$COLAB_RUNNER_ACCOUNT`)* | Pin session to a specific Colab account profile (default: `default` single-account, or all enabled accounts when `--accounts auto` is passed) |
+| `--accounts` | `""` *(or `$COLAB_RUNNER_ACCOUNTS`)* | Comma-separated Colab account profiles to consider (e.g. `default,acct2`), or `auto` for all enabled accounts with credentials; skips accounts at GPU quota or below CU budget floor |
+| `--min-balance-cu` | `0` | Minimum CU balance floor per account (skip acquiring on accounts with balance `<= floor`; combines with per-account `min_balance_cu` in `accounts.json`) |
 | `--reprovision` | `false` | Explicitly allow tearing down and reprovisioning an existing live VM if it fails `--gpu` / `--min-vram-gb` |
 | `--acquire-retries` | `20` | Max GPU acquisition retry rounds (`0` = retry indefinitely until `Ctrl-C` / `stop`) |
 | `--acquire-interval` | `30` | Base wait seconds between acquisition retries (elapsed-aware: short 10–15 s breather after slow 30 s+ server-paced rounds; backs off up to `120 s` on fast rejections) |
-| `--acquire-parallel` | `false` | Race fallback `--gpu` candidates concurrently (staggered 2 s, distinct Colab session names), keeping the highest-priority valid VM and immediately releasing extras |
+| `--acquire-parallel` | `false` | Race eligible `(account, GPU)` candidates concurrently (staggered 2 s, isolated session names per account), keeping the highest-priority valid VM and immediately releasing extras |
 | `--bootstrap-timeout` | `600` | Max seconds for remote bootstrap/setup `colab exec` before timing out (retried once on transient socket drops) |
 | `--heartbeat-interval` | `300` | Max seconds between Jupyter kernel heartbeats |
 | `--sync-interval` | `300` | Seconds between VM-side periodic `rclone sync` runs |
@@ -269,6 +273,21 @@ Safely closes a job early before completion:
 3. Runs a final `flock`-locked `rclone sync` to Google Drive without blocking the Jupyter kernel (unless `--no-sync` / `--skip-final-sync`).
 4. Calls `colab stop -s <session>`, prints `colab usage` (`Usage rate: 0.00/hr`, `Active assignments: 0`), and sends a **Stopped Manually** notification.
 
+### `colab-runner account <login|add|ls|set|rm>`
+Manage multiple Google Colab account profiles (`~/.config/colab-runner/accounts.json`, override root with `COLAB_RUNNER_CONFIG_DIR`):
+- The built-in `default` account uses your existing `colab` OS-keyring OAuth login and `~/.config/colab-cli/sessions.json` (100% backward compatible with all existing single-account sessions).
+- `account login <name> [--min-balance-cu N] [--cap G4=2] [--priority N] [--remote-prefix gdrive2:colab-work] [--rclone-config PATH]` — runs Google OAuth2 sign-in interactively using `colab`'s own Python environment (no `gcloud` required), saves mode-`0600` credentials under `~/.config/colab-runner/accounts/<name>/credentials.json` + isolated `sessions.json`, and authenticates via official `colab --auth adc --config <sessions.json>`. Tokens are never placed in job commands or logs.
+- `account add <name> [--credentials-file PATH] [--min-balance-cu N] [--cap G4=2] [--remote-prefix ...]` — registers or imports an existing ADC `authorized_user` credentials file.
+- `account ls` — lists all configured accounts, credential status, Drive overrides, budget floors, and effective GPU caps (`default`, `learned`, `override`).
+- `account set <name> [--min-balance-cu N] [--cap GPU=N] [--clear-learned-caps] [--priority N] [--remote-prefix ...] [--rclone-config ...] [--enable|--disable]` — updates per-account caps, budget floors, priority, or Drive remote overrides (`--cap G4=0` disables the default cap).
+- `account rm <name>` — removes a non-default profile from `accounts.json` (leaves credential files on disk for safety).
+
+### `colab-runner limits [--account NAME | --accounts auto|a,b] [--min-balance-cu N] [--json]`
+*(Alias: `quotas`)* Inspects every selected account concurrently via `colab sessions` (`/tun/m/assignments`) and `colab usage` (`/tun/m/ccu-info`), displaying:
+- CU balance, budget floor & headroom, live hourly burn rate, and active assignments grouped by GPU type.
+- Per-GPU concurrent usage vs known/learned/default caps (`G4=2`, `H100=1` by default; HTTP `412` quota refusals automatically learn & persist new caps).
+- Which GPUs are immediately acquirable on each account, plus a combined fleet summary and cost-preferred next `(account, GPU)` recommendation.
+
 ### `colab-runner notify-test [-s label]`
 Sends a test alert to macOS Notification Center, Slack (`$COLAB_SLACK_WEBHOOK_URL`), and/or generic webhook (`$COLAB_WEBHOOK_URL`).
 
@@ -276,14 +295,14 @@ Sends a test alert to macOS Notification Center, Slack (`$COLAB_SLACK_WEBHOOK_UR
 
 ## 6. GPU Strategy & Cost Control
 
-| Accelerator | Approx. Burn Rate | VRAM | Practical Notes |
-|---|---|---|---|
-| `CPU` (omit `--gpu`) | `~0.08 CCU/hr` | — | Not free (`0.08/hr`); still auto-stopped cleanly |
-| `T4` | `~1.24 CCU/hr` | 15 GiB | Best value for 12–24h runs (~17 CU per 13.5 h); occasionally busy during peak US/EU hours |
-| `L4` | `~1.71 CCU/hr` | 24 GiB | Fast Ada GPU, FP8-capable, high availability — great fallback (`--gpu T4,L4`) |
-| `A100` | `~5.4–7.5 CCU/hr` | 40 or 80 GiB | Colab assigns 40 GB or 80 GB randomly; pass `--min-vram-gb 70` to guarantee 80 GB |
-| `G4` (RTX PRO 6000) | `~8.7–10.1 CCU/hr` | 96 GiB | Huge VRAM, FP8/FP4, often better value than `H100` |
-| `H100` | `~18+ CCU/hr` | 80 GiB | Scarcest & highest burn rate; use off-peak (`02:00–08:00 UTC`) with `--acquire-retries 0` |
+| Accelerator | Approx. Burn Rate | VRAM | Default Cap/Acct | Practical Notes |
+|---|---|---|---|---|
+| `CPU` (omit `--gpu`) | `~0.08 CCU/hr` | — | — | Not free (`0.08/hr`); still auto-stopped cleanly |
+| `T4` | `~1.3 CCU/hr` | 15 GiB | — | Best value for small 12–24h runs; no hard 3-session total cap |
+| `L4` | `~2.7 CCU/hr` | 24 GiB | — | Fast Ada GPU, FP8-capable, high availability — great fallback (`--gpu T4,L4`) |
+| `G4` (RTX PRO 6000) | `~12.35 CCU/hr` | 96 GiB | `2` | Best work per CU for large models (FP8/FP4, 96 GiB); #1 in `--gpu auto` / `--gpu-order cost` |
+| `A100` | `~13.1 CCU/hr` *(80 GB high-mem)* | 40 or 80 GiB | *(learned on 412)* | Pass `A100:high-mem --min-vram-gb 75` to guarantee 80 GB; #2 in cost order |
+| `H100` | `~29.4 CCU/hr` | 80 GiB | `1` | Highest burn rate; #3 in cost order; pair with `--acquire-retries 0` |
 
 **Tips:**
 - Use comma-separated fallbacks when flexible: `--gpu A100,L4` or `--gpu T4,L4`.

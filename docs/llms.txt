@@ -31,9 +31,16 @@ go install github.com/milesuai/colab-runner/cmd/colab-runner@latest
 ## Essential Commands
 
 ```bash
-# Start unattended GPU run (with warm 30m idle hold to reuse scarce GPUs between stages)
+# Check per-account balances, active GPU counts, known/learned caps (G4=2, H100=1), and manage extra accounts
+colab-runner limits
+colab-runner limits --json
+colab-runner account login acct2   # interactive OAuth2 login (stored 0600, no gcloud needed)
+colab-runner account ls
+
+# Start unattended GPU run across accounts (cost order G4 -> A100:high-mem -> H100, quota-aware, 30m warm hold)
 colab-runner start -s myjob \
-  --gpu G4,A100 --min-vram-gb 70 --idle-timeout 30m --acquire-retries 0 --detach \
+  --gpu auto --min-vram-gb 75 --accounts auto --min-balance-cu 100 \
+  --acquire-parallel --idle-timeout 30m --acquire-retries 0 --detach \
   --git-repo . --git-ref HEAD \
   --setup "uv pip install --system -q -r requirements.txt" \
   --cmd "python3 -u train.py"

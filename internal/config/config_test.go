@@ -359,3 +359,113 @@ func TestSaveLastErrorLogRoundTrip(t *testing.T) {
 		t.Fatalf("expected atomic rename without leftover .tmp file")
 	}
 }
+
+func TestAccountStoreRoundTripCapsAndResolve(t *testing.T) {
+	tmp := t.TempDir()
+	store, err := NewAccountStore(tmp)
+	if err != nil {
+		t.Fatalf("NewAccountStore: %v", err)
+	}
+
+	// Implicit "default" account always exists with default caps G4=2, H100=1.
+	list, err := store.List()
+	if err != nil {
+		t.Fatalf("List: %v", err)
+	}
+	if len(list) != 1 || list[0].Name != DefaultAccountName {
+		t.Fatalf("expected implicit default account, got %+v", list)
+	}
+	if capVal, src := list[0].EffectiveCap("g4"); capVal != 2 || src != "default" {
+		t.Fatalf("expected default G4 cap=2(default), got %d(%s)", capVal, src)
+	}
+	if capVal, src := list[0].EffectiveCap("H100"); capVal != 1 || src != "default" {
+		t.Fatalf("expected default H100 cap=1(default), got %d(%s)", capVal, src)
+	}
+	if capVal, src := list[0].EffectiveCap("A100"); capVal != 0 || src != "" {
+		t.Fatalf("expected uncapped A100 by default, got %d(%s)", capVal, src)
+	}
+
+	// Add second ADC account with credentials file on disk.
+	creds2 := store.DefaultCredentialsPath("acct2")
+	if err := os.MkdirAll(filepath.Dir(creds2), 0o700); err != nil {
+		t.Fatalf("mkdir acct2: %v", err)
+	}
+	if err := os.WriteFile(creds2, []byte(`{"type":"authorized_user"}`), 0o600); err != nil {
+		t.Fatalf("write creds2: %v", err)
+	}
+	if err := store.Upsert(AccountProfile{
+		Name:            "acct2",
+		Email:           "second@example.com",
+		AuthProvider:    AuthProviderADC,
+		CredentialsFile: creds2,
+		SessionsFile:    store.DefaultSessionsPath("acct2"),
+		RemotePrefix:    "gdrive2:colab-work",
+		MinBalanceCU:    150,
+		Priority:        1,
+		GPUCaps:         map[string]int{"G4": 3, "H100": 0}, // override G4=3, disable default H100 cap
+	}); err != nil {
+		t.Fatalf("Upsert acct2: %v", err)
+	}
+
+	// Add third ADC account WITHOUT credentials file -> skipped by auto, errors on explicit.
+	if err := store.Upsert(AccountProfile{
+		Name:            "acct3",
+		AuthProvider:    AuthProviderADC,
+		CredentialsFile: store.DefaultCredentialsPath("acct3"),
+	}); err != nil {
+		t.Fatalf("Upsert acct3: %v", err)
+	}
+
+	got2, err := store.Get("acct2")
+	if err != nil {
+		t.Fatalf("Get acct2: %v", err)
+	}
+	if capVal, src := got2.EffectiveCap("G4"); capVal != 3 || src != "override" {
+		t.Fatalf("expected acct2 G4 override=3, got %d(%s)", capVal, src)
+	}
+	if capVal, src := got2.EffectiveCap("H100"); capVal != 0 || src != "override" {
+		t.Fatalf("expected acct2 H100 override=0 (uncapped), got %d(%s)", capVal, src)
+	}
+
+	// Dynamic HTTP 412 cap learning persists cleanly and does not overwrite explicit override.
+	changed, err := store.RecordLearnedCap("default", "A100", 1)
+	if err != nil || !changed {
+		t.Fatalf("RecordLearnedCap default A100=1: changed=%v err=%v", changed, err)
+	}
+	def, err := store.Get("default")
+	if err != nil {
+		t.Fatalf("Get default: %v", err)
+	}
+	if capVal, src := def.EffectiveCap("A100"); capVal != 1 || src != "learned" {
+		t.Fatalf("expected learned A100=1(learned), got %d(%s)", capVal, src)
+	}
+	if err := store.ClearLearnedCaps("default"); err != nil {
+		t.Fatalf("ClearLearnedCaps: %v", err)
+	}
+	def2, _ := store.Get("default")
+	if capVal, _ := def2.EffectiveCap("A100"); capVal != 0 {
+		t.Fatalf("expected cleared learned cap, got %d", capVal)
+	}
+
+	// ResolveCandidates: auto includes default + acct2 (ready), skips acct3 (missing creds).
+	autoList, err := store.ResolveCandidates("", "auto")
+	if err != nil {
+		t.Fatalf("ResolveCandidates auto: %v", err)
+	}
+	if len(autoList) != 2 || autoList[0].Name != "default" || autoList[1].Name != "acct2" {
+		t.Fatalf("expected [default, acct2] for auto, got %+v", autoList)
+	}
+
+	// Explicit acct3 without credentials must fail cleanly.
+	if _, err := store.ResolveCandidates("acct3", ""); err == nil {
+		t.Fatalf("expected error resolving acct3 without credentials")
+	}
+
+	// Cannot remove default; removing acct3 succeeds.
+	if err := store.Remove("default"); err == nil {
+		t.Fatalf("expected error removing default account")
+	}
+	if err := store.Remove("acct3"); err != nil {
+		t.Fatalf("Remove acct3: %v", err)
+	}
+}

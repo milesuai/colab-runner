@@ -28,6 +28,8 @@ var errLocalNetworkOffline = errors.New("local network or Colab API unreachable"
 type Watchdog struct {
 	Cfg                     *config.RunConfig
 	Store                   *config.SessionStore
+	AccountStore            *config.AccountStore     // optional multi-account registry for quota learning & resolution
+	CandidateAccounts       []*config.AccountProfile // optional candidate accounts (defaults to AccountStore / "default")
 	Client                  colab.Client
 	Notifier                *notify.Notifier
 	Out                     io.Writer
@@ -43,7 +45,9 @@ type Watchdog struct {
 	RaceDrainTimeout        time.Duration // max time to let in-flight parallel racers finish after a winner is found (default 45s)
 
 	logMu                  sync.Mutex
-	localArchivePath       string // set when seeding without Drive sync
+	activeAccount          *config.AccountProfile
+	seededRemote           string // Drive remote path where code.tar.gz was last uploaded
+	localArchivePath       string // cached local code.tar.gz path (for --no-drive-sync or cross-account remote switch)
 	hasNewCode             bool   // true when a fresh code archive was prepared for the current launch
 	rcloneUploaded         bool   // true once rclone.conf has been uploaded to the current VM
 	reattachedToRunningJob bool   // true when ProvisionAndLaunch/acquireVM reattached to an already-running tmux job
@@ -182,6 +186,72 @@ func (w *Watchdog) colabSession() string {
 	return w.Cfg.EffectiveColabSession()
 }
 
+func (w *Watchdog) resolveCandidateAccounts() []*config.AccountProfile {
+	if len(w.CandidateAccounts) > 0 {
+		return w.CandidateAccounts
+	}
+	if w.AccountStore != nil {
+		if strings.TrimSpace(w.Cfg.Account) != "" && len(w.Cfg.Accounts) == 0 {
+			if p, err := w.AccountStore.Get(w.Cfg.Account); err == nil && p != nil {
+				return []*config.AccountProfile{p}
+			}
+		}
+		if len(w.Cfg.Accounts) > 0 {
+			if list, err := w.AccountStore.ResolveCandidates("", strings.Join(w.Cfg.Accounts, ",")); err == nil && len(list) > 0 {
+				return list
+			}
+		}
+		if p, err := w.AccountStore.Get(w.Cfg.Account); err == nil && p != nil {
+			return []*config.AccountProfile{p}
+		}
+	}
+	name := w.Cfg.EffectiveAccount()
+	return []*config.AccountProfile{{Name: name, AuthProvider: config.AuthProviderOAuth2}}
+}
+
+func (w *Watchdog) clientForAccount(prof *config.AccountProfile) colab.Client {
+	return clientForProfile(w.Client, prof)
+}
+
+func (w *Watchdog) activeClient() colab.Client {
+	if w.activeAccount != nil {
+		return w.clientForAccount(w.activeAccount)
+	}
+	if strings.TrimSpace(w.Cfg.Account) != "" {
+		for _, p := range w.resolveCandidateAccounts() {
+			if p.Name == w.Cfg.Account {
+				return w.clientForAccount(p)
+			}
+		}
+		if w.AccountStore != nil {
+			if p, err := w.AccountStore.Get(w.Cfg.Account); err == nil && p != nil {
+				return w.clientForAccount(p)
+			}
+		}
+	}
+	return w.Client
+}
+
+func (w *Watchdog) setActiveAccount(prof *config.AccountProfile) {
+	w.activeAccount = prof
+	if prof == nil {
+		return
+	}
+	// Preserve empty Account on single-account default runs for 100% backward compatibility.
+	if !prof.IsDefault() || len(w.resolveCandidateAccounts()) > 1 || w.Cfg.Account != "" {
+		w.Cfg.Account = prof.Name
+	}
+	if !w.Cfg.RcloneConfigExplicit && strings.TrimSpace(prof.RcloneConfig) != "" {
+		w.Cfg.RcloneConfig = config.ExpandPath(prof.RcloneConfig)
+	}
+	if !w.Cfg.RemoteExplicit && strings.TrimSpace(prof.RemotePrefix) != "" {
+		w.Cfg.Remote = strings.TrimRight(strings.TrimSpace(prof.RemotePrefix), "/") + "/" + w.Cfg.Session
+	}
+	if w.Store != nil {
+		_ = w.Store.SaveConfig(w.Cfg)
+	}
+}
+
 func (w *Watchdog) setColabSession(sess string) {
 	sess = strings.TrimSpace(sess)
 	if sess == "" || sess == w.Cfg.Session {
@@ -194,19 +264,57 @@ func (w *Watchdog) setColabSession(sess string) {
 	}
 }
 
-// findActiveColabSession checks the effective Colab session name and (if a fallback race name
-// was previously used) also checks the primary session name so reattach/reuse always finds it.
+func (w *Watchdog) ensureCodeSeededForActiveRemote(ctx context.Context) error {
+	if w.Cfg.NoDriveSync || !w.hasNewCode || w.localArchivePath == "" {
+		return nil
+	}
+	if w.Cfg.Remote == w.seededRemote {
+		return nil
+	}
+	if err := w.uploadArchiveToDrive(ctx, w.localArchivePath); err != nil {
+		return err
+	}
+	w.seededRemote = w.Cfg.Remote
+	return nil
+}
+
+// findActiveColabSession checks the active account's effective Colab session name (and
+// fallback primary session name). If not yet bound to a specific account and multiple
+// candidate accounts exist, it checks each candidate account so reattach/reuse always finds it.
 func (w *Watchdog) findActiveColabSession(ctx context.Context) (exists bool, uncertain bool) {
-	cur := w.colabSession()
-	exists, uncertain = w.Client.SessionExists(ctx, cur)
-	if exists || uncertain || cur == w.Cfg.Session {
-		return exists, uncertain
+	checkOn := func(c colab.Client) (bool, bool) {
+		cur := w.colabSession()
+		ex, unc := c.SessionExists(ctx, cur)
+		if ex || unc || cur == w.Cfg.Session {
+			return ex, unc
+		}
+		ex, unc = c.SessionExists(ctx, w.Cfg.Session)
+		if ex {
+			w.setColabSession(w.Cfg.Session)
+		}
+		return ex, unc
 	}
-	exists, uncertain = w.Client.SessionExists(ctx, w.Cfg.Session)
-	if exists {
-		w.setColabSession(w.Cfg.Session)
+
+	if w.activeAccount != nil || strings.TrimSpace(w.Cfg.Account) != "" {
+		return checkOn(w.activeClient())
 	}
-	return exists, uncertain
+
+	accts := w.resolveCandidateAccounts()
+	if len(accts) <= 1 {
+		return checkOn(w.activeClient())
+	}
+	allUncertain := true
+	for _, a := range accts {
+		ex, unc := checkOn(w.clientForAccount(a))
+		if ex {
+			w.setActiveAccount(a)
+			return true, false
+		}
+		if !unc {
+			allUncertain = false
+		}
+	}
+	return false, allUncertain
 }
 
 func (w *Watchdog) notify(title, msg string, level notify.Level) {
@@ -247,9 +355,21 @@ func (w *Watchdog) SeedCodeArchive(ctx context.Context) error {
 	}
 
 	w.hasNewCode = true
+	w.localArchivePath = archivePath
 	if w.Cfg.NoDriveSync {
-		w.localArchivePath = archivePath
 		return nil
+	}
+	// If multiple candidate accounts have distinct per-account Drive remotes/configs and
+	// the user didn't pass an explicit --remote, defer Drive seeding until after acquireVM
+	// picks the winning account (handled by ensureCodeSeededForActiveRemote).
+	if w.activeAccount == nil && !w.Cfg.RemoteExplicit {
+		if accts := w.resolveCandidateAccounts(); len(accts) > 1 {
+			for _, a := range accts {
+				if strings.TrimSpace(a.RemotePrefix) != "" || strings.TrimSpace(a.RcloneConfig) != "" {
+					return nil
+				}
+			}
+		}
 	}
 
 	return w.uploadArchiveToDrive(ctx, archivePath)
@@ -258,11 +378,12 @@ func (w *Watchdog) SeedCodeArchive(ctx context.Context) error {
 func (w *Watchdog) uploadArchiveToDrive(ctx context.Context, archivePath string) error {
 	remoteCode := strings.TrimRight(w.Cfg.Remote, "/") + "/.colab-runner/code.tar.gz"
 	w.logf("uploading code archive -> %s", remoteCode)
-	up := w.Client.RcloneCopyFile(ctx, archivePath, remoteCode, w.Cfg.RcloneConfig)
+	up := w.activeClient().RcloneCopyFile(ctx, archivePath, remoteCode, w.Cfg.RcloneConfig)
 	if !up.OK() {
 		_ = w.Store.SaveLastErrorLog("rclone code archive upload", up.ExitCode, up.Stdout, up.Stderr, up.Err)
 		return fmt.Errorf("rclone code archive upload failed (exit %d): %s", up.ExitCode, summarizeCmdError(up, nil, 500))
 	}
+	w.seededRemote = w.Cfg.Remote
 	w.logf("code archive uploaded (1 file, bypasses Drive small-file QPS)")
 	return nil
 }
@@ -560,7 +681,7 @@ func CheckGPURequirements(gpuName string, vramGB float64, requestedGPU string, m
 	if minVRAMGB > 0 && vramGB+0.2 < minVRAMGB {
 		return fmt.Errorf("live VM has %s (%.1f GiB VRAM), below required --min-vram-gb %.1f", dashEmpty(gpuName), vramGB, minVRAMGB)
 	}
-	if strings.TrimSpace(requestedGPU) != "" {
+	if strings.TrimSpace(requestedGPU) != "" && !strings.EqualFold(strings.TrimSpace(requestedGPU), "auto") {
 		candidates := parseGPUCandidates(requestedGPU)
 		matched := false
 		for _, c := range candidates {
@@ -576,12 +697,12 @@ func CheckGPURequirements(gpuName string, vramGB float64, requestedGPU string, m
 	return nil
 }
 
-func (w *Watchdog) probeGPUForSession(ctx context.Context, colabSess string, saveErrLog bool) (*colab.GPUInfo, string) {
+func (w *Watchdog) probeGPUWithClient(ctx context.Context, c colab.Client, colabSess string, saveErrLog bool) (*colab.GPUInfo, string) {
 	var lastDetail string
 	// Retry nvidia-smi up to 3 times on transient initial kernel websocket errors
 	// so we never throw away a healthy newly-allocated GPU.
 	for try := 1; try <= 3; try++ {
-		res := w.Client.ExecPython(ctx, colabSess, colab.BuildGPUCheckPython(), 30)
+		res := c.ExecPython(ctx, colabSess, colab.BuildGPUCheckPython(), 30)
 		parsed, err := colab.ParseGPUInfo(res.Stdout)
 		if res.OK() && err == nil {
 			return parsed, ""
@@ -601,14 +722,14 @@ func (w *Watchdog) probeGPUForSession(ctx context.Context, colabSess string, sav
 }
 
 func (w *Watchdog) probeGPU(ctx context.Context) (*colab.GPUInfo, string) {
-	return w.probeGPUForSession(ctx, w.colabSession(), true)
+	return w.probeGPUWithClient(ctx, w.activeClient(), w.colabSession(), true)
 }
 
-func (w *Watchdog) verifyAcquiredGPUForSession(ctx context.Context, colabSess, requestedGPU string, saveErrLog bool) (detail string, info *colab.GPUInfo, ok bool) {
+func (w *Watchdog) verifyAcquiredGPUWithClient(ctx context.Context, c colab.Client, colabSess, requestedGPU string, saveErrLog bool) (detail string, info *colab.GPUInfo, ok bool) {
 	if requestedGPU == "" && w.Cfg.MinVRAMGB <= 0 {
 		return "", nil, true
 	}
-	parsed, lastDetail := w.probeGPUForSession(ctx, colabSess, saveErrLog)
+	parsed, lastDetail := w.probeGPUWithClient(ctx, c, colabSess, saveErrLog)
 	if parsed == nil {
 		return lastDetail, nil, false
 	}
@@ -627,7 +748,7 @@ func (w *Watchdog) verifyAcquiredGPUForSession(ctx context.Context, colabSess, r
 }
 
 func (w *Watchdog) verifyAcquiredGPU(ctx context.Context, requestedGPU string) (string, bool) {
-	detail, info, ok := w.verifyAcquiredGPUForSession(ctx, w.colabSession(), requestedGPU, true)
+	detail, info, ok := w.verifyAcquiredGPUWithClient(ctx, w.activeClient(), w.colabSession(), requestedGPU, true)
 	if ok && info != nil {
 		w.gpuName = info.Name
 		w.vramGB = info.VRAMMiB / 1024.0
@@ -693,7 +814,7 @@ func (w *Watchdog) clearNetworkOffline(st *config.SessionState, contextMsg strin
 // is still healthy (and either actively running tmux 'job' or reusable as a warm VM)
 // so we NEVER destroy or double-allocate a live GPU after a network outage or stall.
 func (w *Watchdog) tryReattachExistingVM(ctx context.Context) (reattached bool, warmReusable bool, err error) {
-	pRes := w.Client.ExecPython(ctx, w.colabSession(), colab.BuildProbePython(w.Cfg.Workdir, 15), 30)
+	pRes := w.activeClient().ExecPython(ctx, w.colabSession(), colab.BuildProbePython(w.Cfg.Workdir, 15), 30)
 	probe, parseErr := colab.ParseProbeOutput(pRes.Stdout)
 	if !pRes.OK() || parseErr != nil {
 		if colab.IsLocalNetworkError(pRes, parseErr) {
@@ -719,7 +840,7 @@ func (w *Watchdog) tryReattachExistingVM(ctx context.Context) (reattached bool, 
 }
 
 type raceOutcome struct {
-	cand           gpuCandidate
+	pair           acquirePair
 	colabSess      string
 	res            colab.CmdResult
 	matched        bool
@@ -728,15 +849,21 @@ type raceOutcome struct {
 	gpuInfo        *colab.GPUInfo
 }
 
-// acquireRoundParallel probes multiple GPU candidates concurrently using distinct Colab
-// session names (primary candidate #0 uses w.Cfg.Session directly; fallback candidates use
-// <session>-<gpu>). It picks the highest-priority valid VM that passes --min-vram-gb and
+type quotaHoldEntry struct {
+	until              time.Time
+	totalActiveAtBlock int
+}
+
+// acquireRoundParallel probes multiple (account, GPU) pairs concurrently using isolated
+// per-account Colab clients & session names. It picks the highest-priority valid VM that
+// passes --min-vram-gb (respecting GPU tier preference and account priority/headroom) and
 // guarantees every losing/mismatched/cancelled VM is cleanly stopped so zero GPUs leak.
 func (w *Watchdog) acquireRoundParallel(
 	ctx context.Context,
 	attempt int,
 	maxAttempts int,
-	roundCandidates []gpuCandidate,
+	roundPairs []acquirePair,
+	multiAccount bool,
 ) (winner *raceOutcome, outcomes []raceOutcome) {
 	raceCtx, raceCancel := context.WithCancel(ctx)
 	defer raceCancel()
@@ -750,23 +877,27 @@ func (w *Watchdog) acquireRoundParallel(
 		drainTimeout = 45 * time.Second
 	}
 
-	usedNames := make(map[string]bool, len(roundCandidates))
-	sessions := make([]string, len(roundCandidates))
+	usedByAccount := make(map[string]map[string]bool)
+	sessions := make([]string, len(roundPairs))
 	var namesDesc []string
-	for i, cand := range roundCandidates {
-		sessions[i] = raceSessionName(w.Cfg.Session, cand, usedNames)
-		namesDesc = append(namesDesc, fmt.Sprintf("%s(%s)", cand.Raw, sessions[i]))
+	for i, pair := range roundPairs {
+		sessions[i] = raceSessionNameForPair(w.Cfg.Session, pair, usedByAccount)
+		if multiAccount {
+			namesDesc = append(namesDesc, fmt.Sprintf("%s/%s(%s)", pair.Account.Name, pair.GPU.Raw, sessions[i]))
+		} else {
+			namesDesc = append(namesDesc, fmt.Sprintf("%s(%s)", pair.GPU.Raw, sessions[i]))
+		}
 	}
-	w.logf("racing %d GPU candidate(s) in parallel (attempt %d%s, min_vram=%.1fGiB): %s",
-		len(roundCandidates), attempt, formatMaxAttempts(maxAttempts), w.Cfg.MinVRAMGB, strings.Join(namesDesc, ", "))
+	w.logf("racing %d candidate(s) in parallel (attempt %d%s, min_vram=%.1fGiB): %s",
+		len(roundPairs), attempt, formatMaxAttempts(maxAttempts), w.Cfg.MinVRAMGB, strings.Join(namesDesc, ", "))
 
-	resultsCh := make(chan raceOutcome, len(roundCandidates))
+	resultsCh := make(chan raceOutcome, len(roundPairs))
 	var wg sync.WaitGroup
 
-	stopWithCleanup := func(sess string) {
+	stopWithCleanup := func(acct *config.AccountProfile, sess string) {
 		cleanCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		defer cancel()
-		_ = w.Client.StopSession(cleanCtx, sess)
+		_ = w.clientForAccount(acct).StopSession(cleanCtx, sess)
 	}
 
 	launched := 0
@@ -799,7 +930,7 @@ func (w *Watchdog) acquireRoundParallel(
 		}
 	}
 
-	for i, cand := range roundCandidates {
+	for i, pair := range roundPairs {
 		if i > 0 && stagger > 0 {
 			if !w.sleep(raceCtx, stagger) {
 				break
@@ -812,33 +943,39 @@ func (w *Watchdog) acquireRoundParallel(
 		sess := sessions[i]
 		launched++
 		wg.Add(1)
-		go func(c gpuCandidate, raceSess string) {
+		go func(p acquirePair, raceSess string) {
 			defer wg.Done()
-			w.logf("acquiring VM (parallel attempt %d%s, gpu=%q session=%q min_vram=%.1fGiB tpu=%q high_mem=%v)...",
-				attempt, formatMaxAttempts(maxAttempts), c.Name, raceSess, w.Cfg.MinVRAMGB, w.Cfg.TPU, c.HighMem)
-			res := w.Client.NewSession(raceCtx, raceSess, c.Name, w.Cfg.TPU, c.HighMem)
+			acctClient := w.clientForAccount(p.Account)
+			if multiAccount {
+				w.logf("acquiring VM (parallel attempt %d%s, account=%q gpu=%q session=%q min_vram=%.1fGiB tpu=%q high_mem=%v)...",
+					attempt, formatMaxAttempts(maxAttempts), p.Account.Name, p.GPU.Name, raceSess, w.Cfg.MinVRAMGB, w.Cfg.TPU, p.GPU.HighMem)
+			} else {
+				w.logf("acquiring VM (parallel attempt %d%s, gpu=%q session=%q min_vram=%.1fGiB tpu=%q high_mem=%v)...",
+					attempt, formatMaxAttempts(maxAttempts), p.GPU.Name, raceSess, w.Cfg.MinVRAMGB, w.Cfg.TPU, p.GPU.HighMem)
+			}
+			res := acctClient.NewSession(raceCtx, raceSess, p.GPU.Name, w.Cfg.TPU, p.GPU.HighMem)
 			if res.OK() {
 				if ctx.Err() != nil {
-					stopWithCleanup(raceSess)
-					resultsCh <- raceOutcome{cand: c, colabSess: raceSess, res: colab.CmdResult{ExitCode: -1, Err: ctx.Err()}}
+					stopWithCleanup(p.Account, raceSess)
+					resultsCh <- raceOutcome{pair: p, colabSess: raceSess, res: colab.CmdResult{ExitCode: -1, Err: ctx.Err()}}
 					return
 				}
-				detail, info, ok := w.verifyAcquiredGPUForSession(ctx, raceSess, c.Name, false)
+				detail, info, ok := w.verifyAcquiredGPUWithClient(ctx, acctClient, raceSess, p.GPU.Name, false)
 				if ok {
-					resultsCh <- raceOutcome{cand: c, colabSess: raceSess, res: res, matched: true, gpuInfo: info}
+					resultsCh <- raceOutcome{pair: p, colabSess: raceSess, res: res, matched: true, gpuInfo: info}
 					return
 				}
-				w.logf("rejecting mismatched VM (gpu=%q, session=%q: %s); releasing...", c.Name, raceSess, detail)
-				stopWithCleanup(raceSess)
-				resultsCh <- raceOutcome{cand: c, colabSess: raceSess, res: res, mismatched: true, mismatchDetail: detail, gpuInfo: info}
+				w.logf("rejecting mismatched VM (account=%q, gpu=%q, session=%q: %s); releasing...", p.Account.Name, p.GPU.Name, raceSess, detail)
+				stopWithCleanup(p.Account, raceSess)
+				resultsCh <- raceOutcome{pair: p, colabSess: raceSess, res: res, mismatched: true, mismatchDetail: detail, gpuInfo: info}
 				return
 			}
 			if res.ExitCode == -1 {
 				// Clean up any late-arriving assignment if colab new timed out or was cancelled mid-POST.
-				stopWithCleanup(raceSess)
+				stopWithCleanup(p.Account, raceSess)
 			}
-			resultsCh <- raceOutcome{cand: c, colabSess: raceSess, res: res}
-		}(cand, sess)
+			resultsCh <- raceOutcome{pair: p, colabSess: raceSess, res: res}
+		}(pair, sess)
 	}
 
 	for len(outcomes) < launched {
@@ -864,7 +1001,7 @@ func (w *Watchdog) acquireRoundParallel(
 	// If parent ctx was cancelled while racers were settling, release EVERY matched VM so nothing leaks!
 	if ctx.Err() != nil {
 		for _, m := range matched {
-			stopWithCleanup(m.colabSess)
+			stopWithCleanup(m.pair.Account, m.colabSess)
 		}
 		return nil, outcomes
 	}
@@ -873,10 +1010,10 @@ func (w *Watchdog) acquireRoundParallel(
 		return nil, outcomes
 	}
 
-	// Pick the highest-priority matched GPU (lowest OrigIdx in user's --gpu list) and stop all extras!
+	// Pick the highest-priority matched (account, GPU) pair (lowest Rank) and stop all extras!
 	bestIdx := 0
 	for i := 1; i < len(matched); i++ {
-		if matched[i].cand.OrigIdx < matched[bestIdx].cand.OrigIdx {
+		if matched[i].pair.Rank < matched[bestIdx].pair.Rank {
 			bestIdx = i
 		}
 	}
@@ -885,22 +1022,22 @@ func (w *Watchdog) acquireRoundParallel(
 		if i == bestIdx {
 			continue
 		}
-		w.logf("releasing extra racing VM (gpu=%q, colab_session=%q) in favor of higher-priority %q",
-			m.cand.Name, m.colabSess, best.cand.Name)
-		stopWithCleanup(m.colabSess)
+		w.logf("releasing extra racing VM (account=%q, gpu=%q, colab_session=%q) in favor of higher-priority %s/%s",
+			m.pair.Account.Name, m.pair.GPU.Name, m.colabSess, best.pair.Account.Name, best.pair.GPU.Name)
+		stopWithCleanup(m.pair.Account, m.colabSess)
 	}
 	return &best, outcomes
 }
 
-// acquireVM loops until a Colab VM is allocated and passes GPU/VRAM verification
-// (supporting comma-separated GPU fallback order, optional :high-mem per-GPU modifier,
-// adaptive cooldown for repeatedly mismatched GPUs, optional --acquire-parallel racing,
-// and elapsed-aware inter-round waits).
-// On retry rounds it always re-checks whether the existing session & tmux job are
-// still alive before calling `colab new` so recovering from a local network outage
-// never allocates a second GPU or clobbers a live run.
+// acquireVM loops until a Colab VM is allocated and passes GPU/VRAM verification.
+// Supports multi-account credential profiles, live per-GPU quota tracking (/tun/m/assignments),
+// HTTP 412 quota learning (distinct from HTTP 503 capacity), per-account CU budget floors,
+// cost-aware GPU & account ordering, adaptive VRAM-mismatch cooldown, optional --acquire-parallel
+// racing, and elapsed-aware inter-round waits.
 func (w *Watchdog) acquireVM(ctx context.Context) (gpu string, reattached bool, reusedExisting bool, err error) {
-	candidates := parseGPUCandidateSpecs(w.Cfg.GPU, w.Cfg.HighMem)
+	gpuCandidates := resolveGPUCandidates(w.Cfg.GPU, w.Cfg.GPUOrder, w.Cfg.MinVRAMGB, w.Cfg.HighMem)
+	accounts := w.resolveCandidateAccounts()
+	multiAccount := len(accounts) > 1
 	maxAttempts := w.Cfg.AcquireRetries // 0 means wait indefinitely until ctx cancelled
 	baseWait := w.Cfg.AcquireInterval
 	if baseWait <= 0 {
@@ -909,24 +1046,127 @@ func (w *Watchdog) acquireVM(ctx context.Context) (gpu string, reattached bool, 
 
 	notifiedWaiting := false
 	hintedA100HighMem := false
-	mismatchCount := make(map[int]int)
-	cooldownUntil := make(map[int]int)
+	mismatchCount := make(map[string]int)
+	cooldownUntil := make(map[string]int)
+	quota412Hold := make(map[string]quotaHoldEntry)
+	entitlementBlocked := make(map[string]bool)
 	var lastErr string
 
-	recordMismatch := func(cand gpuCandidate, attempt int, detail string, info *colab.GPUInfo) {
-		if !hintedA100HighMem && !cand.HighMem && strings.EqualFold(cand.Name, "A100") && w.Cfg.MinVRAMGB > 42 &&
+	totalPairsCount := len(gpuCandidates) * len(accounts)
+
+	recordMismatch := func(pair acquirePair, attempt int, detail string, info *colab.GPUInfo) {
+		if !hintedA100HighMem && !pair.GPU.HighMem && strings.EqualFold(pair.GPU.Name, "A100") && w.Cfg.MinVRAMGB > 42 &&
 			(info == nil || info.VRAMMiB/1024.0 < 45.0) {
 			hintedA100HighMem = true
 			w.logf("hint: Colab assigned Standard A100-40GB; pass --gpu ...,A100:high-mem (or --high-mem) to request Colab's High-RAM A100 shape")
 		}
-		if len(candidates) <= 1 {
+		if totalPairsCount <= 1 {
 			return
 		}
-		mismatchCount[cand.OrigIdx]++
-		skipRounds := mismatchCooldownSkipRounds(mismatchCount[cand.OrigIdx])
-		cooldownUntil[cand.OrigIdx] = attempt + skipRounds + 1
-		w.logf("cooling down gpu=%q for %d round(s) after %d VRAM/GPU mismatch(es) (next eligible attempt %d)",
-			cand.Raw, skipRounds, mismatchCount[cand.OrigIdx], cooldownUntil[cand.OrigIdx])
+		mismatchCount[pair.PairKey]++
+		skipRounds := mismatchCooldownSkipRounds(mismatchCount[pair.PairKey])
+		cooldownUntil[pair.PairKey] = attempt + skipRounds + 1
+		if multiAccount {
+			w.logf("cooling down %s/%s for %d round(s) after %d VRAM/GPU mismatch(es) (next eligible attempt %d)",
+				pair.Account.Name, pair.GPU.Raw, skipRounds, mismatchCount[pair.PairKey], cooldownUntil[pair.PairKey])
+		} else {
+			w.logf("cooling down gpu=%q for %d round(s) after %d VRAM/GPU mismatch(es) (next eligible attempt %d)",
+				pair.GPU.Raw, skipRounds, mismatchCount[pair.PairKey], cooldownUntil[pair.PairKey])
+		}
+	}
+
+	classifyNewFailure := func(pair acquirePair, res colab.CmdResult, snap *AccountSnapshot) (isOffline bool, isQuota bool, isCapacity bool, permErr error) {
+		combined := strings.TrimSpace(res.Stdout + "\n" + res.Stderr)
+		summary := summarizeCmdError(res, nil, 500)
+		gpuKey := config.NormalizeGPUKey(pair.GPU.Name)
+
+		if colab.IsLocalNetworkError(res, nil) {
+			_ = w.Store.SaveLastErrorLog(fmt.Sprintf("colab new (account=%q, gpu=%q)", pair.Account.Name, pair.GPU.Name), res.ExitCode, res.Stdout, res.Stderr, res.Err)
+			lastErr = fmt.Sprintf("local network/DNS offline during colab new (account=%q, gpu=%q): %s", pair.Account.Name, pair.GPU.Name, truncate(summary, 240))
+			w.recordStateLastError(lastErr)
+			w.logf("%s — pausing before re-checking existing VM...", lastErr)
+			return true, false, false, nil
+		}
+
+		if colab.IsQuotaRefusedError(res) {
+			// Refresh live assignments on this account to learn exact per-GPU cap (fall back to round snapshot).
+			liveActive := 0
+			totalActive := 0
+			if snap != nil {
+				liveActive = snap.ActiveByGPU[gpuKey]
+				totalActive = len(snap.Assignments)
+				if totalActive == 0 {
+					totalActive = snap.Usage.ActiveAssignments
+				}
+			}
+			if freshRes := w.clientForAccount(pair.Account).SessionsRaw(ctx); freshRes.OK() {
+				assigns := colab.ParseSessionsOutput(freshRes.Stdout)
+				counts := colab.CountAssignmentsByAccelerator(assigns)
+				liveActive = counts[gpuKey]
+				totalActive = len(assigns)
+			}
+
+			var msg string
+			if gpuKey != "" && liveActive > 0 {
+				if pair.Account.LearnedCaps == nil {
+					pair.Account.LearnedCaps = map[string]int{}
+				}
+				pair.Account.LearnedCaps[gpuKey] = liveActive
+				learnedNew := false
+				if w.AccountStore != nil {
+					learnedNew, _ = w.AccountStore.RecordLearnedCap(pair.Account.Name, gpuKey, liveActive)
+				}
+				// If an explicit --cap override is higher (or 0 = uncapped), still pause probes
+				// with quota412Hold so we never hammer HTTP 412 every round.
+				if effCap, _ := pair.Account.EffectiveCap(gpuKey); effCap == 0 || effCap > liveActive {
+					quota412Hold[pair.PairKey] = quotaHoldEntry{
+						until:              w.now().Add(10 * time.Minute),
+						totalActiveAtBlock: totalActive,
+					}
+				}
+				if learnedNew {
+					msg = fmt.Sprintf("%s quota reached on account %q (%d/%d active; learned cap=%d from HTTP 412)", gpuKey, pair.Account.Name, liveActive, liveActive, liveActive)
+				} else {
+					msg = fmt.Sprintf("%s quota reached on account %q (%d/%d active; HTTP 412 allocation refused)", gpuKey, pair.Account.Name, liveActive, liveActive)
+				}
+			} else {
+				// 412 with 0 active of this GPU: hold for slow re-probe (10m or until total active drops).
+				quota412Hold[pair.PairKey] = quotaHoldEntry{
+					until:              w.now().Add(10 * time.Minute),
+					totalActiveAtBlock: totalActive,
+				}
+				msg = fmt.Sprintf("%s allocation refused on account %q (HTTP 412 with 0 %s active, %d total active; pausing probes for 10m or until a session ends)",
+					dashEmpty(gpuKey), pair.Account.Name, dashEmpty(gpuKey), totalActive)
+			}
+			lastErr = msg
+			_ = w.Store.SaveLastErrorLog(fmt.Sprintf("colab new quota refused — %s", msg), res.ExitCode, res.Stdout, res.Stderr, res.Err)
+			w.recordStateLastError(msg)
+			w.logf("quota reached: %s (full output: %s)", msg, w.Store.LastErrorLogPath)
+			return false, true, false, nil
+		}
+
+		if colab.IsAcceleratorEntitlementError(res) {
+			entitlementBlocked[pair.PairKey] = true
+			msg := fmt.Sprintf("account %q is not entitled to %s (HTTP 400): %s", pair.Account.Name, dashEmpty(gpuKey), truncate(summary, 240))
+			lastErr = msg
+			_ = w.Store.SaveLastErrorLog(fmt.Sprintf("colab new entitlement rejected (account=%q, gpu=%q)", pair.Account.Name, pair.GPU.Name), res.ExitCode, res.Stdout, res.Stderr, res.Err)
+			w.recordStateLastError(msg)
+			w.logf("entitlement rejected: %s (skipping %s on %q)", msg, dashEmpty(gpuKey), pair.Account.Name)
+			return false, true, false, nil
+		}
+
+		_ = w.Store.SaveLastErrorLog(fmt.Sprintf("colab new (account=%q, gpu=%q)", pair.Account.Name, pair.GPU.Name), res.ExitCode, res.Stdout, res.Stderr, res.Err)
+		if multiAccount {
+			lastErr = fmt.Sprintf("colab new (account=%q, gpu=%q) failed (exit %d): %s", pair.Account.Name, pair.GPU.Name, res.ExitCode, summary)
+		} else {
+			lastErr = fmt.Sprintf("colab new (gpu=%q) failed (exit %d): %s", pair.GPU.Name, res.ExitCode, summary)
+		}
+		w.recordStateLastError(lastErr)
+		w.logf("acquisition failed: %s (full output: %s)", lastErr, w.Store.LastErrorLogPath)
+		if isPermanentProvisionError(combined) {
+			return false, false, false, fmt.Errorf("permanent provisioning error: %s", lastErr)
+		}
+		return false, false, colab.IsCapacityError(res) || true, nil
 	}
 
 	for attempt := 1; maxAttempts == 0 || attempt <= maxAttempts; attempt++ {
@@ -966,35 +1206,158 @@ func (w *Watchdog) acquireVM(ctx context.Context) (gpu string, reattached bool, 
 			}
 		}
 
-		// Filter out candidates currently in adaptive VRAM-mismatch cooldown (never empty).
-		var roundCandidates []gpuCandidate
-		for _, cand := range candidates {
-			if nextEligible := cooldownUntil[cand.OrigIdx]; nextEligible > attempt {
-				w.logf("skipping cooled-down gpu=%q (mismatches=%d, next eligible attempt %d)",
-					cand.Raw, mismatchCount[cand.OrigIdx], nextEligible)
+		// Refresh live per-account assignments, CU balances, and caps before probing.
+		fleet := InspectAccounts(ctx, w.Client, accounts, w.Cfg.MinBalanceCU)
+		snapByName := make(map[string]*AccountSnapshot, len(fleet.Accounts))
+		allOffline := len(fleet.Accounts) > 0
+		for _, s := range fleet.Accounts {
+			if s == nil {
 				continue
 			}
-			roundCandidates = append(roundCandidates, cand)
+			snapByName[s.Account] = s
+			if !s.Offline {
+				allOffline = false
+			}
 		}
-		if len(roundCandidates) == 0 {
-			minEligible := cooldownUntil[candidates[0].OrigIdx]
-			for _, cand := range candidates[1:] {
-				if e := cooldownUntil[cand.OrigIdx]; e < minEligible {
+		if allOffline {
+			w.logf("all candidate accounts appear locally offline/unreachable; waiting 30s before re-checking...")
+			if !w.sleep(ctx, 30*time.Second) {
+				return "", false, false, ctx.Err()
+			}
+			attempt--
+			continue
+		}
+
+		allPairs := buildAcquirePairs(gpuCandidates, accounts, snapByName)
+		now := w.now()
+
+		var eligiblePairs []acquirePair
+		var mismatchCooled []acquirePair
+		var blockedReasons []string
+		waitableBlocked := 0
+		entitlementBlockedCount := 0
+
+		for _, pair := range allPairs {
+			snap := snapByName[pair.Account.Name]
+			gpuKey := config.NormalizeGPUKey(pair.GPU.Name)
+
+			if snap != nil && snap.Offline {
+				waitableBlocked++
+				blockedReasons = append(blockedReasons, fmt.Sprintf("%s/%s: account offline", pair.Account.Name, dashEmpty(gpuKey)))
+				continue
+			}
+			if snap != nil && snap.BelowBudget {
+				waitableBlocked++
+				reason := fmt.Sprintf("account %q at/below CU budget floor (balance=%.2f <= floor=%.2f)", pair.Account.Name, snap.Usage.Balance, snap.BudgetFloorCU)
+				w.logf("skipping %s/%s: %s", pair.Account.Name, dashEmpty(gpuKey), reason)
+				blockedReasons = append(blockedReasons, reason)
+				continue
+			}
+			if entitlementBlocked[pair.PairKey] {
+				entitlementBlockedCount++
+				blockedReasons = append(blockedReasons, fmt.Sprintf("%s/%s: not entitled (HTTP 400)", pair.Account.Name, dashEmpty(gpuKey)))
+				continue
+			}
+			if gpuKey != "" && snap != nil {
+				capVal, capSrc := pair.Account.EffectiveCap(gpuKey)
+				liveActive := snap.ActiveByGPU[gpuKey]
+				if capVal > 0 && liveActive >= capVal {
+					waitableBlocked++
+					reason := formatQuotaReachedReason(pair.Account.Name, gpuKey, liveActive, capVal, capSrc)
+					w.logf("skipping %s/%s: %s", pair.Account.Name, gpuKey, reason)
+					blockedReasons = append(blockedReasons, reason)
+					continue
+				}
+			}
+			if hold, ok := quota412Hold[pair.PairKey]; ok {
+				curTotal := 0
+				if snap != nil {
+					curTotal = len(snap.Assignments)
+					if curTotal == 0 {
+						curTotal = snap.Usage.ActiveAssignments
+					}
+				}
+				if now.Before(hold.until) && (hold.totalActiveAtBlock == 0 || curTotal >= hold.totalActiveAtBlock) {
+					waitableBlocked++
+					rem := hold.until.Sub(now).Round(time.Second)
+					reason := fmt.Sprintf("%s HTTP 412 hold on account %q (re-probing in %s or when a session ends)", dashEmpty(gpuKey), pair.Account.Name, rem)
+					w.logf("skipping %s/%s: %s", pair.Account.Name, dashEmpty(gpuKey), reason)
+					blockedReasons = append(blockedReasons, reason)
+					continue
+				}
+				delete(quota412Hold, pair.PairKey)
+			}
+			if nextEligible := cooldownUntil[pair.PairKey]; nextEligible > attempt {
+				mismatchCooled = append(mismatchCooled, pair)
+				if multiAccount {
+					w.logf("skipping cooled-down %s/%s (mismatches=%d, next eligible attempt %d)",
+						pair.Account.Name, pair.GPU.Raw, mismatchCount[pair.PairKey], nextEligible)
+				} else {
+					w.logf("skipping cooled-down gpu=%q (mismatches=%d, next eligible attempt %d)",
+						pair.GPU.Raw, mismatchCount[pair.PairKey], nextEligible)
+				}
+				continue
+			}
+			eligiblePairs = append(eligiblePairs, pair)
+		}
+
+		// If every non-blocked pair was only on VRAM-mismatch cooldown, pick the earliest-eligible one(s).
+		if len(eligiblePairs) == 0 && len(mismatchCooled) > 0 {
+			minEligible := cooldownUntil[mismatchCooled[0].PairKey]
+			for _, p := range mismatchCooled[1:] {
+				if e := cooldownUntil[p.PairKey]; e < minEligible {
 					minEligible = e
 				}
 			}
-			for _, cand := range candidates {
-				if cooldownUntil[cand.OrigIdx] == minEligible {
-					roundCandidates = append(roundCandidates, cand)
+			for _, p := range mismatchCooled {
+				if cooldownUntil[p.PairKey] == minEligible {
+					eligiblePairs = append(eligiblePairs, p)
 				}
 			}
+		}
+
+		// All (account, GPU) pairs are blocked by quota / budget floor / entitlement!
+		if len(eligiblePairs) == 0 {
+			summaryReason := strings.Join(blockedReasons, "; ")
+			if summaryReason == "" {
+				summaryReason = "all candidate (account, GPU) pairs are currently unavailable"
+			}
+			lastErr = summaryReason
+			w.recordStateLastError(summaryReason)
+			_ = w.Store.SaveLastErrorLog("acquire quota/budget precheck", 1, "", summaryReason, nil)
+
+			if entitlementBlockedCount > 0 && waitableBlocked == 0 {
+				return "", false, false, fmt.Errorf("permanent provisioning error: %s", summaryReason)
+			}
+			if maxAttempts > 0 && attempt >= maxAttempts {
+				break
+			}
+			if !notifiedWaiting {
+				notifiedWaiting = true
+				w.notify(
+					"Waiting for Colab GPU Quota",
+					fmt.Sprintf("All candidate GPUs blocked (%s). Watching for a slot to open...", truncate(summaryReason, 240)),
+					notify.LevelWarning,
+				)
+			}
+			waitSec := minInt(baseWait, 60)
+			if waitSec <= 0 {
+				waitSec = 30
+			}
+			w.logf("all candidate (account, GPU) pairs blocked: %s — waiting %ds for a slot to free up...", truncate(summaryReason, 320), waitSec)
+			if !w.sleep(ctx, time.Duration(waitSec)*time.Second) {
+				return "", false, false, ctx.Err()
+			}
+			continue
 		}
 
 		roundStart := w.now()
 		sawLocalOffline := false
+		sawQuotaFailure := false
+		sawCapacityFailure := false
 
-		if w.Cfg.AcquireParallel && len(roundCandidates) > 1 {
-			winner, outcomes := w.acquireRoundParallel(ctx, attempt, maxAttempts, roundCandidates)
+		if w.Cfg.AcquireParallel && len(eligiblePairs) > 1 {
+			winner, outcomes := w.acquireRoundParallel(ctx, attempt, maxAttempts, eligiblePairs, multiAccount)
 			if ctx.Err() != nil {
 				return "", false, false, ctx.Err()
 			}
@@ -1003,82 +1366,89 @@ func (w *Watchdog) acquireVM(ctx context.Context) (gpu string, reattached bool, 
 					w.gpuName = winner.gpuInfo.Name
 					w.vramGB = winner.gpuInfo.VRAMMiB / 1024.0
 				}
+				w.setActiveAccount(winner.pair.Account)
 				w.setColabSession(winner.colabSess)
-				if winner.colabSess != w.Cfg.Session {
-					w.logf("VM acquired (gpu=%q, colab_session=%q)", winner.cand.Name, winner.colabSess)
+				if multiAccount || winner.colabSess != w.Cfg.Session {
+					w.logf("VM acquired (account=%q, gpu=%q, colab_session=%q)", winner.pair.Account.Name, winner.pair.GPU.Name, winner.colabSess)
 				} else {
-					w.logf("VM acquired (gpu=%q)", winner.cand.Name)
+					w.logf("VM acquired (gpu=%q)", winner.pair.GPU.Name)
 				}
-				return winner.cand.Name, false, false, nil
+				return winner.pair.GPU.Name, false, false, nil
 			}
 			var permanentErr error
 			for _, out := range outcomes {
 				if out.mismatched {
 					lastErr = out.mismatchDetail
-					recordMismatch(out.cand, attempt, out.mismatchDetail, out.gpuInfo)
+					recordMismatch(out.pair, attempt, out.mismatchDetail, out.gpuInfo)
 					continue
 				}
-				combined := strings.TrimSpace(out.res.Stdout + "\n" + out.res.Stderr)
-				_ = w.Store.SaveLastErrorLog(fmt.Sprintf("colab new (gpu=%q)", out.cand.Name), out.res.ExitCode, out.res.Stdout, out.res.Stderr, out.res.Err)
-				summary := summarizeCmdError(out.res, nil, 500)
-				if colab.IsLocalNetworkError(out.res, nil) {
+				off, quota, capErr, pErr := classifyNewFailure(out.pair, out.res, snapByName[out.pair.Account.Name])
+				if off {
 					sawLocalOffline = true
-					lastErr = fmt.Sprintf("local network/DNS offline during colab new (gpu=%q): %s", out.cand.Name, truncate(summary, 240))
-					w.recordStateLastError(lastErr)
-					w.logf("%s — pausing before re-checking existing VM...", lastErr)
-					continue
 				}
-				lastErr = fmt.Sprintf("colab new (gpu=%q) failed (exit %d): %s", out.cand.Name, out.res.ExitCode, summary)
-				w.recordStateLastError(lastErr)
-				w.logf("acquisition failed: %s (full output: %s)", lastErr, w.Store.LastErrorLogPath)
-				if permanentErr == nil && isPermanentProvisionError(combined) {
-					permanentErr = fmt.Errorf("permanent provisioning error: %s", lastErr)
+				if quota {
+					sawQuotaFailure = true
+				}
+				if capErr {
+					sawCapacityFailure = true
+				}
+				if permanentErr == nil && pErr != nil {
+					permanentErr = pErr
 				}
 			}
 			if permanentErr != nil {
 				return "", false, false, permanentErr
 			}
 		} else {
-			for _, cand := range roundCandidates {
-				w.logf("acquiring VM (attempt %d%s, gpu=%q min_vram=%.1fGiB tpu=%q high_mem=%v)...",
-					attempt, formatMaxAttempts(maxAttempts), cand.Name, w.Cfg.MinVRAMGB, w.Cfg.TPU, cand.HighMem)
-				res := w.Client.NewSession(ctx, w.Cfg.Session, cand.Name, w.Cfg.TPU, cand.HighMem)
+			for _, pair := range eligiblePairs {
+				acctClient := w.clientForAccount(pair.Account)
+				if multiAccount {
+					w.logf("acquiring VM (attempt %d%s, account=%q gpu=%q min_vram=%.1fGiB tpu=%q high_mem=%v)...",
+						attempt, formatMaxAttempts(maxAttempts), pair.Account.Name, pair.GPU.Name, w.Cfg.MinVRAMGB, w.Cfg.TPU, pair.GPU.HighMem)
+				} else {
+					w.logf("acquiring VM (attempt %d%s, gpu=%q min_vram=%.1fGiB tpu=%q high_mem=%v)...",
+						attempt, formatMaxAttempts(maxAttempts), pair.GPU.Name, w.Cfg.MinVRAMGB, w.Cfg.TPU, pair.GPU.HighMem)
+				}
+				res := acctClient.NewSession(ctx, w.Cfg.Session, pair.GPU.Name, w.Cfg.TPU, pair.GPU.HighMem)
 				if res.OK() {
-					detail, info, ok := w.verifyAcquiredGPUForSession(ctx, w.Cfg.Session, cand.Name, true)
+					detail, info, ok := w.verifyAcquiredGPUWithClient(ctx, acctClient, w.Cfg.Session, pair.GPU.Name, true)
 					if ok {
 						if info != nil {
 							w.gpuName = info.Name
 							w.vramGB = info.VRAMMiB / 1024.0
 						}
+						w.setActiveAccount(pair.Account)
 						w.setColabSession(w.Cfg.Session)
-						w.logf("VM acquired (gpu=%q)", cand.Name)
-						return cand.Name, false, false, nil
+						if multiAccount {
+							w.logf("VM acquired (account=%q, gpu=%q)", pair.Account.Name, pair.GPU.Name)
+						} else {
+							w.logf("VM acquired (gpu=%q)", pair.GPU.Name)
+						}
+						return pair.GPU.Name, false, false, nil
 					}
 					lastErr = detail
 					w.logf("rejecting mismatched VM (%s); releasing and retrying...", detail)
-					_ = w.Client.StopSession(ctx, w.Cfg.Session)
-					recordMismatch(cand, attempt, detail, info)
+					_ = acctClient.StopSession(ctx, w.Cfg.Session)
+					recordMismatch(pair, attempt, detail, info)
 					continue
 				}
-				combined := strings.TrimSpace(res.Stdout + "\n" + res.Stderr)
-				_ = w.Store.SaveLastErrorLog(fmt.Sprintf("colab new (gpu=%q)", cand.Name), res.ExitCode, res.Stdout, res.Stderr, res.Err)
-				summary := summarizeCmdError(res, nil, 500)
-				if colab.IsLocalNetworkError(res, nil) {
-					sawLocalOffline = true
-					lastErr = fmt.Sprintf("local network/DNS offline during colab new (gpu=%q): %s", cand.Name, truncate(summary, 240))
-					w.recordStateLastError(lastErr)
-					w.logf("%s — pausing before re-checking existing VM...", lastErr)
-					break
-				}
-				lastErr = fmt.Sprintf("colab new (gpu=%q) failed (exit %d): %s", cand.Name, res.ExitCode, summary)
-				w.recordStateLastError(lastErr)
-				w.logf("acquisition failed: %s (full output: %s)", lastErr, w.Store.LastErrorLogPath)
 				if res.ExitCode == -1 && ctx.Err() == nil {
 					// Clean up any late-arriving assignment if colab new timed out locally.
-					_ = w.Client.StopSession(ctx, w.Cfg.Session)
+					_ = acctClient.StopSession(ctx, w.Cfg.Session)
 				}
-				if isPermanentProvisionError(combined) {
-					return "", false, false, fmt.Errorf("permanent provisioning error: %s", lastErr)
+				off, quota, capErr, pErr := classifyNewFailure(pair, res, snapByName[pair.Account.Name])
+				if pErr != nil {
+					return "", false, false, pErr
+				}
+				if off {
+					sawLocalOffline = true
+					break
+				}
+				if quota {
+					sawQuotaFailure = true
+				}
+				if capErr {
+					sawCapacityFailure = true
 				}
 			}
 		}
@@ -1100,8 +1470,12 @@ func (w *Watchdog) acquireVM(ctx context.Context) (gpu string, reattached bool, 
 
 		if !notifiedWaiting {
 			notifiedWaiting = true
+			title := "Waiting for Colab GPU Capacity"
+			if sawQuotaFailure && !sawCapacityFailure {
+				title = "Waiting for Colab GPU Quota"
+			}
 			w.notify(
-				"Waiting for Colab GPU Capacity",
+				title,
 				fmt.Sprintf("Could not acquire %q yet (%s). Retrying automatically...", w.Cfg.GPU, truncate(lastErr, 240)),
 				notify.LevelWarning,
 			)
@@ -1109,7 +1483,9 @@ func (w *Watchdog) acquireVM(ctx context.Context) (gpu string, reattached bool, 
 
 		roundElapsed := w.now().Sub(roundStart)
 		waitSec := computeAcquireWaitSec(baseWait, attempt, roundElapsed)
-		if roundElapsed >= 5*time.Second {
+		if sawQuotaFailure && !sawCapacityFailure {
+			w.logf("quota reached (%s); waiting %ds before re-checking active assignments...", truncate(lastErr, 200), waitSec)
+		} else if roundElapsed >= 5*time.Second {
 			w.logf("no capacity available yet (round took %s); waiting %ds before retry...", roundElapsed.Round(time.Second), waitSec)
 		} else {
 			w.logf("no capacity available yet; waiting %ds before retry...", waitSec)
@@ -1147,7 +1523,7 @@ func (w *Watchdog) execBootstrapWithRetry(ctx context.Context, code string) (col
 		timeoutSec = config.DefaultBootstrapTimeout
 	}
 	for try := 1; try <= 2; try++ {
-		res := w.Client.ExecPython(ctx, w.colabSession(), code, timeoutSec)
+		res := w.activeClient().ExecPython(ctx, w.colabSession(), code, timeoutSec)
 		if res.OK() && strings.Contains(res.Stdout, "BOOTSTRAP_OK") {
 			return res, nil
 		}
@@ -1157,7 +1533,7 @@ func (w *Watchdog) execBootstrapWithRetry(ctx context.Context, code string) (col
 		if try == 1 && isTransientConnectionError(combined) {
 			w.logf("transient connection drop during bootstrap (%s); checking remote state before retrying...", truncate(summary, 220))
 			// Check whether bootstrap actually finished launching tmux job before the socket dropped.
-			pRes := w.Client.ExecPython(ctx, w.colabSession(), colab.BuildProbePython(w.Cfg.Workdir, 5), 30)
+			pRes := w.activeClient().ExecPython(ctx, w.colabSession(), colab.BuildProbePython(w.Cfg.Workdir, 5), 30)
 			if probe, err := colab.ParseProbeOutput(pRes.Stdout); err == nil && probe.JobAlive && probe.Restored {
 				w.logf("remote tmux job is already running after transient drop; continuing.")
 				return colab.CmdResult{ExitCode: 0, Stdout: "BOOTSTRAP_OK\n"}, nil
@@ -1196,7 +1572,7 @@ func (w *Watchdog) ProvisionAndLaunch(ctx context.Context, forceNew bool) error 
 			forceNew = false
 		} else {
 			w.logf("cleaning up stale session %s before reprovision", w.colabSession())
-			_ = w.Client.StopSession(ctx, w.colabSession())
+			_ = w.activeClient().StopSession(ctx, w.colabSession())
 			exists = false
 			w.gpuName = ""
 			w.vramGB = 0
@@ -1224,7 +1600,7 @@ func (w *Watchdog) ProvisionAndLaunch(ctx context.Context, forceNew bool) error 
 				return fmt.Errorf("%w; refusing to tear down live VM without --reprovision", err)
 			}
 			w.logf("live VM does not meet requirements (%v) and --reprovision set; syncing and replacing VM...", err)
-			_, _ = RunDetachedStopOp(ctx, w.Client, w.colabSession(), colab.StopOpOptions{
+			_, _ = RunDetachedStopOp(ctx, w.activeClient(), w.colabSession(), colab.StopOpOptions{
 				Kind:         "stop",
 				Workdir:      w.Cfg.Workdir,
 				StopJob:      true,
@@ -1232,7 +1608,7 @@ func (w *Watchdog) ProvisionAndLaunch(ctx context.Context, forceNew bool) error 
 				DoSync:       !w.Cfg.NoDriveSync,
 				KillPrevOp:   true,
 			}, 30*time.Minute, w.sleep, nil)
-			_ = w.Client.StopSession(ctx, w.colabSession())
+			_ = w.activeClient().StopSession(ctx, w.colabSession())
 			w.gpuName = ""
 			w.vramGB = 0
 			w.rcloneUploaded = false
@@ -1250,7 +1626,7 @@ func (w *Watchdog) ProvisionAndLaunch(ctx context.Context, forceNew bool) error 
 			warmReuse = true
 			if w.ReplaceExistingOnAttach {
 				w.logf("stopping any active remote tmux job on reused VM before launch...")
-				if _, stopErr := RunDetachedStopOp(ctx, w.Client, w.colabSession(), colab.StopOpOptions{
+				if _, stopErr := RunDetachedStopOp(ctx, w.activeClient(), w.colabSession(), colab.StopOpOptions{
 					Kind:         "stop",
 					Workdir:      w.Cfg.Workdir,
 					StopJob:      true,
@@ -1266,6 +1642,9 @@ func (w *Watchdog) ProvisionAndLaunch(ctx context.Context, forceNew bool) error 
 		}
 	}
 
+	if err := w.ensureCodeSeededForActiveRemote(ctx); err != nil {
+		return err
+	}
 	return w.bootstrapAndStartJob(ctx, warmReuse, true)
 }
 
@@ -1277,7 +1656,7 @@ func (w *Watchdog) bootstrapAndStartJob(ctx context.Context, warmReuse bool, upl
 		}
 		if uploadRclone || !w.rcloneUploaded {
 			w.logf("uploading rclone config...")
-			up := w.Client.Upload(ctx, w.colabSession(), w.Cfg.RcloneConfig, "/content/.colab_runner_rclone.conf")
+			up := w.activeClient().Upload(ctx, w.colabSession(), w.Cfg.RcloneConfig, "/content/.colab_runner_rclone.conf")
 			if !up.OK() {
 				_ = w.Store.SaveLastErrorLog("upload rclone.conf", up.ExitCode, up.Stdout, up.Stderr, up.Err)
 				return fmt.Errorf("upload rclone.conf failed (exit %d): %s (full output: %s)", up.ExitCode, summarizeCmdError(up, nil, 400), w.Store.LastErrorLogPath)
@@ -1289,7 +1668,7 @@ func (w *Watchdog) bootstrapAndStartJob(ctx context.Context, warmReuse bool, upl
 
 	if w.Cfg.NoDriveSync && w.localArchivePath != "" && w.hasNewCode {
 		w.logf("uploading code archive directly to VM...")
-		upCode := w.Client.Upload(ctx, w.colabSession(), w.localArchivePath, "/content/.colab_runner_code.tar.gz")
+		upCode := w.activeClient().Upload(ctx, w.colabSession(), w.localArchivePath, "/content/.colab_runner_code.tar.gz")
 		if !upCode.OK() {
 			return fmt.Errorf("upload code archive failed (exit %d): %s %s", upCode.ExitCode, strings.TrimSpace(upCode.Stdout), strings.TrimSpace(upCode.Stderr))
 		}
@@ -1334,7 +1713,7 @@ func (w *Watchdog) refreshQueueMeta(st *config.SessionState) {
 }
 
 func (w *Watchdog) refreshCURate(ctx context.Context, st *config.SessionState) {
-	u := w.Client.UsageRaw(ctx)
+	u := w.activeClient().UsageRaw(ctx)
 	if rate := colab.ParseUsageRate(u.Stdout); rate != "" {
 		st.CURate = rate
 	}
@@ -1494,7 +1873,7 @@ func (w *Watchdog) launchJobOnWarmVM(ctx context.Context, job *config.JobSpec, s
 	if stopExisting {
 		w.logf("gracefully stopping current remote job (%s) before switching to %s...", st.RunID, jobLabel(job))
 		doSync := !noSyncBeforeStop && !w.Cfg.NoDriveSync
-		if _, err := RunDetachedStopOp(ctx, w.Client, w.colabSession(), colab.StopOpOptions{
+		if _, err := RunDetachedStopOp(ctx, w.activeClient(), w.colabSession(), colab.StopOpOptions{
 			Kind:         "stop",
 			Workdir:      w.Cfg.Workdir,
 			StopJob:      true,
@@ -1612,7 +1991,7 @@ func (w *Watchdog) stepPendingTransition(ctx context.Context, st *config.Session
 	doSync := !tr.NoSync && !w.Cfg.NoDriveSync
 	var res colab.CmdResult
 	if !tr.StopStarted {
-		res = w.Client.ExecPython(ctx, w.colabSession(), colab.BuildStartStopOpPython(colab.StopOpOptions{
+		res = w.activeClient().ExecPython(ctx, w.colabSession(), colab.BuildStartStopOpPython(colab.StopOpOptions{
 			OpID:         tr.OpID,
 			Kind:         "stop",
 			Workdir:      w.Cfg.Workdir,
@@ -1624,7 +2003,7 @@ func (w *Watchdog) stepPendingTransition(ctx context.Context, st *config.Session
 			KillPrevOp:   tr.KillPrevOp,
 		}), 45)
 	} else {
-		res = w.Client.ExecPython(ctx, w.colabSession(), colab.BuildPollStopOpPython(tr.OpID, "stop", w.Cfg.Workdir), 45)
+		res = w.activeClient().ExecPython(ctx, w.colabSession(), colab.BuildPollStopOpPython(tr.OpID, "stop", w.Cfg.Workdir), 45)
 	}
 
 	stopRes, parseErr := colab.ParseStopOpStatus(res.Stdout)
@@ -1647,7 +2026,7 @@ func (w *Watchdog) stepPendingTransition(ctx context.Context, st *config.Session
 			return false, 0, nil
 		}
 
-		exists, uncertain := w.Client.SessionExists(ctx, w.colabSession())
+		exists, uncertain := w.activeClient().SessionExists(ctx, w.colabSession())
 		aliveLimit := maxInt(w.Cfg.FailureThreshold*3, 6)
 		if exists && *consecutiveFailures < aliveLimit {
 			w.logf("VM still listed on Colab backend during %s transition; retrying poll (%d/%d)", tr.Action, *consecutiveFailures, aliveLimit)
@@ -1834,6 +2213,7 @@ func (w *Watchdog) handleVMLostDuringTransition(ctx context.Context, st *config.
 		return true, 1, err
 	}
 
+	st.Account = w.Cfg.Account
 	st.ColabSession = w.Cfg.ColabSession
 	st.GPUName = w.gpuName
 	st.VRAMGB = w.vramGB
@@ -2191,6 +2571,9 @@ func (w *Watchdog) processControlCommands(ctx context.Context, st *config.Sessio
 // Returns (attached, skipInitialWait, err). When AttachOnly is false (i.e. AttachIfRunning),
 // returns (false, false, nil) if no live tmux job is running so startup proceeds normally.
 func (w *Watchdog) attachToLiveVM(ctx context.Context, prevState *config.SessionState, st *config.SessionState) (attached bool, skipInitialWait bool, err error) {
+	if w.Cfg.Account == "" && prevState != nil && prevState.Account != "" {
+		w.Cfg.Account = prevState.Account
+	}
 	if w.Cfg.ColabSession == "" && prevState != nil && prevState.ColabSession != "" {
 		w.Cfg.ColabSession = prevState.ColabSession
 	}
@@ -2211,7 +2594,7 @@ func (w *Watchdog) attachToLiveVM(ctx context.Context, prevState *config.Session
 	var probe *colab.ProbeResult
 	var lastProbeErr error
 	for try := 1; try <= 3; try++ {
-		pRes := w.Client.ExecPython(ctx, w.colabSession(), colab.BuildProbePython(w.Cfg.Workdir, 100), 30)
+		pRes := w.activeClient().ExecPython(ctx, w.colabSession(), colab.BuildProbePython(w.Cfg.Workdir, 100), 30)
 		p, pErr := colab.ParseProbeOutput(pRes.Stdout)
 		if pRes.OK() && pErr == nil {
 			probe = p
@@ -2277,6 +2660,7 @@ func (w *Watchdog) attachToLiveVM(ctx context.Context, prevState *config.Session
 	w.rcloneUploaded = !w.Cfg.NoDriveSync
 	st.JobSeq = w.jobSeq
 	st.RunID = w.Cfg.RunID
+	st.Account = w.Cfg.Account
 	st.ColabSession = w.Cfg.ColabSession
 	st.GPUName = w.gpuName
 	st.VRAMGB = w.vramGB
@@ -2473,6 +2857,7 @@ func (w *Watchdog) Run(ctx context.Context) (int, error) {
 			return 1, err
 		}
 
+		st.Account = w.Cfg.Account
 		st.ColabSession = w.Cfg.ColabSession
 		st.GPUName = w.gpuName
 		st.VRAMGB = w.vramGB
@@ -2621,7 +3006,7 @@ func (w *Watchdog) Run(ctx context.Context) (int, error) {
 		// Probe remote VM (keeps Colab Jupyter kernel alive in BOTH `running` AND `idle` states!).
 		lastProbeTime = w.now()
 		probeCode := colab.BuildProbePython(w.Cfg.Workdir, 100)
-		res := w.Client.ExecPython(ctx, w.colabSession(), probeCode, 45)
+		res := w.activeClient().ExecPython(ctx, w.colabSession(), probeCode, 45)
 		probe, parseErr := colab.ParseProbeOutput(res.Stdout)
 
 		if !res.OK() || parseErr != nil {
@@ -2642,7 +3027,7 @@ func (w *Watchdog) Run(ctx context.Context) (int, error) {
 			}
 
 			// Cross-check backend session list before declaring VM dead (protects scarce GPUs from transient blips).
-			exists, uncertain := w.Client.SessionExists(ctx, w.colabSession())
+			exists, uncertain := w.activeClient().SessionExists(ctx, w.colabSession())
 			aliveLimit := maxInt(w.Cfg.FailureThreshold*3, 6)
 			if exists && consecutiveFailures < aliveLimit {
 				w.logf("VM still listed on Colab backend (likely transient network/kernel stall); retrying before reprovision (%d/%d)", consecutiveFailures, aliveLimit)
@@ -2658,7 +3043,7 @@ func (w *Watchdog) Run(ctx context.Context) (int, error) {
 			// If VM died/was preempted while IDLE with no runnable work, do NOT reprovision a new VM just to sit idle!
 			if st.VMState == "idle" {
 				w.logf("idle VM disconnected/terminated by Colab; exiting cleanly without reprovisioning.")
-				usageRes := w.Client.UsageRaw(ctx)
+				usageRes := w.activeClient().UsageRaw(ctx)
 				summary := compactUsage(usageRes.Stdout)
 				w.logf("final usage | %s", summary)
 				st.Status = "stopped"
@@ -2721,6 +3106,7 @@ func (w *Watchdog) Run(ctx context.Context) (int, error) {
 			w.networkOffline = false
 			st.Status = "running"
 			st.VMState = "running"
+			st.Account = w.Cfg.Account
 			st.ColabSession = w.Cfg.ColabSession
 			st.GPUName = w.gpuName
 			st.VRAMGB = w.vramGB
@@ -2797,7 +3183,7 @@ func (w *Watchdog) Run(ctx context.Context) (int, error) {
 		// Self-heal VM-side sync loop if it ever exited while job is still running.
 		if !w.Cfg.NoDriveSync && probe.JobAlive && !probe.SyncAlive {
 			w.logf("sync tmux session died while job running; restarting sync loop...")
-			_ = w.Client.ExecPython(ctx, w.colabSession(), colab.BuildRestartSyncLoopPython(w.Cfg.Workdir), 30)
+			_ = w.activeClient().ExecPython(ctx, w.colabSession(), colab.BuildRestartSyncLoopPython(w.Cfg.Workdir), 30)
 		}
 
 		// Check whether this specific run finished.
@@ -2966,7 +3352,7 @@ func (w *Watchdog) stopFromIdle(ctx context.Context, st *config.SessionState, ex
 	doSync := !w.Cfg.NoDriveSync
 	lastPhase := ""
 	var lastProg time.Time
-	_, stopErr := RunDetachedStopOp(ctx, w.Client, w.colabSession(), colab.StopOpOptions{
+	_, stopErr := RunDetachedStopOp(ctx, w.activeClient(), w.colabSession(), colab.StopOpOptions{
 		Kind:         "stop",
 		Workdir:      w.Cfg.Workdir,
 		StopJob:      true,
@@ -2989,14 +3375,14 @@ func (w *Watchdog) stopFromIdle(ctx context.Context, st *config.SessionState, ex
 		w.logf("WARN: final idle shutdown sync failed: %v", stopErr)
 	}
 
-	res := w.Client.StopSession(ctx, w.colabSession())
+	res := w.activeClient().StopSession(ctx, w.colabSession())
 	usageMsg := ""
 	if !res.OK() {
 		_ = w.Store.SaveLastErrorLog("colab stop (idle shutdown)", res.ExitCode, res.Stdout, res.Stderr, res.Err)
 		w.logf("WARN: colab stop failed: %s (full output: %s)", summarizeCmdError(res, nil, 300), w.Store.LastErrorLogPath)
 		usageMsg = "WARN: failed to stop VM automatically — check `colab sessions`!"
 	} else {
-		u := w.Client.UsageRaw(ctx)
+		u := w.activeClient().UsageRaw(ctx)
 		summary := compactUsage(u.Stdout)
 		st.CURate = colab.ParseUsageRate(u.Stdout)
 		w.logf("VM stopped after idle | %s", summary)
@@ -3019,13 +3405,13 @@ func (w *Watchdog) finishVM(ctx context.Context, st *config.SessionState) string
 		return "VM kept running (--keep)."
 	}
 	w.logf("stopping VM %s to stop billing...", w.colabSession())
-	res := w.Client.StopSession(ctx, w.colabSession())
+	res := w.activeClient().StopSession(ctx, w.colabSession())
 	if !res.OK() {
 		_ = w.Store.SaveLastErrorLog("colab stop (finish)", res.ExitCode, res.Stdout, res.Stderr, res.Err)
 		w.logf("WARN: colab stop failed: %s (full output: %s)", summarizeCmdError(res, nil, 300), w.Store.LastErrorLogPath)
 		return "WARN: failed to stop VM automatically — check `colab sessions`!"
 	}
-	u := w.Client.UsageRaw(ctx)
+	u := w.activeClient().UsageRaw(ctx)
 	summary := compactUsage(u.Stdout)
 	if st != nil {
 		st.CURate = colab.ParseUsageRate(u.Stdout)

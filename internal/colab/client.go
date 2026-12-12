@@ -31,6 +31,7 @@ type Client interface {
 	NewSession(ctx context.Context, session, gpu, tpu string, highMem bool) CmdResult
 	StopSession(ctx context.Context, session string) CmdResult
 	StatusRaw(ctx context.Context, session string) CmdResult
+	SessionsRaw(ctx context.Context) CmdResult
 	UsageRaw(ctx context.Context) CmdResult
 	SessionExists(ctx context.Context, session string) (exists bool, uncertain bool)
 	Upload(ctx context.Context, session, localPath, remotePath string) CmdResult
@@ -50,6 +51,19 @@ type ExecClient struct {
 	StateRoot      string        // per-session lock directory root (default ~/.local/state/colab-runner; empty disables locking)
 	LockSession    string        // optional logical session dir name for exec.lock (defaults to the target colab session)
 	LockWait       time.Duration // max time to wait for per-session exec.lock before returning ErrExecLockBusy
+	Account        AccountConfig // optional Colab account credential & sessions.json isolation
+}
+
+// WithAccount returns a shallow copy of ExecClient bound to the given Colab account profile.
+func (c *ExecClient) WithAccount(acct AccountConfig) *ExecClient {
+	cp := *c
+	cp.Account = acct
+	return &cp
+}
+
+// ForAccount implements AccountClientFactory.
+func (c *ExecClient) ForAccount(acct AccountConfig) Client {
+	return c.WithAccount(acct)
 }
 
 func NewExecClient() *ExecClient {
@@ -167,12 +181,43 @@ func (c *ExecClient) env() []string {
 	return env
 }
 
-func (c *ExecClient) run(ctx context.Context, timeout time.Duration, stdin string, name string, args ...string) CmdResult {
+func (c *ExecClient) envForColab() []string {
+	base := c.env()
+	if strings.EqualFold(c.Account.AuthProvider, config.AuthProviderADC) && strings.TrimSpace(c.Account.CredentialsFile) != "" {
+		filtered := make([]string, 0, len(base)+1)
+		for _, kv := range base {
+			if strings.HasPrefix(kv, "GOOGLE_APPLICATION_CREDENTIALS=") {
+				continue
+			}
+			filtered = append(filtered, kv)
+		}
+		filtered = append(filtered, "GOOGLE_APPLICATION_CREDENTIALS="+config.ExpandPath(c.Account.CredentialsFile))
+		return filtered
+	}
+	return base
+}
+
+func (c *ExecClient) colabArgs(subArgs ...string) []string {
+	var prefix []string
+	if strings.EqualFold(c.Account.AuthProvider, config.AuthProviderADC) && strings.TrimSpace(c.Account.CredentialsFile) != "" {
+		prefix = append(prefix, "--auth", "adc")
+	}
+	if sf := config.ExpandPath(strings.TrimSpace(c.Account.SessionsFile)); sf != "" {
+		_ = os.MkdirAll(filepath.Dir(sf), 0o700)
+		prefix = append(prefix, "--config", sf)
+	}
+	if len(prefix) == 0 {
+		return subArgs
+	}
+	return append(prefix, subArgs...)
+}
+
+func (c *ExecClient) runWithEnv(ctx context.Context, timeout time.Duration, env []string, stdin string, name string, args ...string) CmdResult {
 	rctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
 	cmd := exec.CommandContext(rctx, name, args...)
-	cmd.Env = c.env()
+	cmd.Env = env
 	if stdin != "" {
 		cmd.Stdin = strings.NewReader(stdin)
 	}
@@ -200,6 +245,14 @@ func (c *ExecClient) run(ctx context.Context, timeout time.Duration, stdin strin
 	return res
 }
 
+func (c *ExecClient) run(ctx context.Context, timeout time.Duration, stdin string, name string, args ...string) CmdResult {
+	return c.runWithEnv(ctx, timeout, c.env(), stdin, name, args...)
+}
+
+func (c *ExecClient) runColab(ctx context.Context, timeout time.Duration, stdin string, subArgs ...string) CmdResult {
+	return c.runWithEnv(ctx, timeout, c.envForColab(), stdin, "colab", c.colabArgs(subArgs...)...)
+}
+
 func (c *ExecClient) NewSession(ctx context.Context, session, gpu, tpu string, highMem bool) CmdResult {
 	args := []string{"new", "-s", session}
 	if gpu != "" {
@@ -211,19 +264,27 @@ func (c *ExecClient) NewSession(ctx context.Context, session, gpu, tpu string, h
 	if highMem {
 		args = append(args, "--high-mem")
 	}
-	return c.run(ctx, 2*time.Minute, "", "colab", args...)
+	return c.runColab(ctx, 2*time.Minute, "", args...)
 }
 
 func (c *ExecClient) StopSession(ctx context.Context, session string) CmdResult {
-	return c.run(ctx, 60*time.Second, "", "colab", "stop", "-s", session)
+	return c.runColab(ctx, 60*time.Second, "", "stop", "-s", session)
 }
 
 func (c *ExecClient) StatusRaw(ctx context.Context, session string) CmdResult {
-	return c.run(ctx, 30*time.Second, "", "colab", "status", "-s", session)
+	return c.runColab(ctx, 30*time.Second, "", "status", "-s", session)
+}
+
+func (c *ExecClient) SessionsRaw(ctx context.Context) CmdResult {
+	return c.runColab(ctx, 30*time.Second, "", "sessions")
 }
 
 func (c *ExecClient) UsageRaw(ctx context.Context) CmdResult {
-	return c.run(ctx, 30*time.Second, "", "colab", "usage")
+	return c.runColab(ctx, 30*time.Second, "", "usage")
+}
+
+func (c *ExecClient) WhoamiRaw(ctx context.Context) CmdResult {
+	return c.runColab(ctx, 30*time.Second, "", "whoami")
 }
 
 func (c *ExecClient) SessionExists(ctx context.Context, session string) (bool, bool) {
@@ -244,7 +305,7 @@ func (c *ExecClient) SessionExists(ctx context.Context, session string) (bool, b
 }
 
 func (c *ExecClient) Upload(ctx context.Context, session, localPath, remotePath string) CmdResult {
-	return c.run(ctx, 2*time.Minute, "", "colab", "upload", "-s", session, localPath, remotePath)
+	return c.runColab(ctx, 2*time.Minute, "", "upload", "-s", session, localPath, remotePath)
 }
 
 func (c *ExecClient) ExecPython(ctx context.Context, session, code string, kernelTimeoutSec int) CmdResult {
@@ -268,7 +329,7 @@ func (c *ExecClient) ExecPython(ctx context.Context, session, code string, kerne
 	if kernelTimeoutSec == 0 {
 		procTimeout = 30 * time.Minute
 	}
-	return c.run(ctx, procTimeout, code, "colab", "exec", "-s", session, "--timeout", fmt.Sprintf("%d", kernelTimeoutSec))
+	return c.runColab(ctx, procTimeout, code, "exec", "-s", session, "--timeout", fmt.Sprintf("%d", kernelTimeoutSec))
 }
 
 func (c *ExecClient) SSHInteractive(session, sshKey, remoteCmd string) error {
@@ -276,8 +337,8 @@ func (c *ExecClient) SSHInteractive(session, sshKey, remoteCmd string) error {
 	if remoteCmd != "" {
 		args = append(args, "--", "bash", "-lc", remoteCmd)
 	}
-	cmd := exec.Command("colab", args...)
-	cmd.Env = c.env()
+	cmd := exec.Command("colab", c.colabArgs(args...)...)
+	cmd.Env = c.envForColab()
 	cmd.Stdin = os.Stdin
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr

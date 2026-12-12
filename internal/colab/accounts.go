@@ -1,0 +1,307 @@
+package colab
+
+import (
+	"bufio"
+	"context"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+
+	"github.com/milesuai/colab-runner/internal/config"
+)
+
+// AccountConfig binds an ExecClient to a specific Colab credential profile and sessions.json.
+// When empty (or AuthProvider="oauth2" with empty SessionsFile), ExecClient runs bare `colab`
+// using the default OS keyring and ~/.config/colab-cli/sessions.json (100% backward compatible).
+type AccountConfig struct {
+	Name            string
+	AuthProvider    string // "" / "oauth2" or "adc"
+	CredentialsFile string // GOOGLE_APPLICATION_CREDENTIALS path when AuthProvider == "adc"
+	SessionsFile    string // colab --config <path> when non-empty
+}
+
+// AccountConfigFromProfile converts a config.AccountProfile into a colab.AccountConfig.
+func AccountConfigFromProfile(p *config.AccountProfile) AccountConfig {
+	if p == nil || p.IsDefault() && p.EffectiveAuthProvider() == config.AuthProviderOAuth2 && p.SessionsFile == "" {
+		name := config.DefaultAccountName
+		if p != nil && p.Name != "" {
+			name = p.Name
+		}
+		return AccountConfig{
+			Name:         name,
+			AuthProvider: config.AuthProviderOAuth2,
+		}
+	}
+	return AccountConfig{
+		Name:            p.Name,
+		AuthProvider:    p.EffectiveAuthProvider(),
+		CredentialsFile: config.ExpandPath(p.CredentialsFile),
+		SessionsFile:    config.ExpandPath(p.SessionsFile),
+	}
+}
+
+// AccountClientFactory is an optional interface implemented by ExecClient (and multi-account test doubles)
+// to derive an account-scoped Client without breaking single-account Client mocks.
+type AccountClientFactory interface {
+	ForAccount(acct AccountConfig) Client
+}
+
+// ActiveAssignment represents one live VM line from `colab sessions` (GET /tun/m/assignments).
+type ActiveAssignment struct {
+	Name        string `json:"name"`
+	Endpoint    string `json:"endpoint"`
+	Accelerator string `json:"accelerator"` // uppercase: G4, A100, H100, L4, T4, CPU, V5E1, V6E1
+	Shape       string `json:"shape"`       // Standard or High-RAM
+	Variant     string `json:"variant"`     // GPU, TPU, DEFAULT
+}
+
+// UsageInfo holds parsed fields from `colab usage` (GET /tun/m/ccu-info).
+type UsageInfo struct {
+	Balance           float64 `json:"balance"`
+	HasBalance        bool    `json:"has_balance"`
+	UsageRateHourly   float64 `json:"usage_rate_hourly"`
+	HasUsageRate      bool    `json:"has_usage_rate"`
+	ActiveAssignments int     `json:"active_assignments"`
+	HasActiveCount    bool    `json:"has_active_count"`
+}
+
+var (
+	sessionLineRe = regexp.MustCompile(`^\[([^\]]+)\]\s+(\S+)\s+\|\s+Hardware:\s*([^|]+)\|\s*Shape:\s*([^|]+)\|\s*Variant:\s*(\S+)`)
+	balanceRe     = regexp.MustCompile(`(?i)Current balance:\s*([0-9]+(?:\.[0-9]+)?)`)
+	usageRateRe   = regexp.MustCompile(`(?i)Usage rate:\s*([0-9]+(?:\.[0-9]+)?)/hr`)
+	activeCountRe = regexp.MustCompile(`(?i)Active assignments:\s*([0-9]+)`)
+	whoamiEmailRe = regexp.MustCompile(`(?i)^(?:Email|Logged in as):\s*(\S+)`)
+)
+
+// ParseSessionsOutput parses `colab sessions` stdout into structured ActiveAssignment records.
+func ParseSessionsOutput(raw string) []ActiveAssignment {
+	var out []ActiveAssignment
+	for _, line := range strings.Split(raw, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || !strings.HasPrefix(line, "[") {
+			continue
+		}
+		if strings.HasPrefix(line, "[colab]") {
+			continue
+		}
+		m := sessionLineRe.FindStringSubmatch(line)
+		if len(m) != 6 {
+			continue
+		}
+		out = append(out, ActiveAssignment{
+			Name:        strings.TrimSpace(m[1]),
+			Endpoint:    strings.TrimSpace(m[2]),
+			Accelerator: strings.ToUpper(strings.TrimSpace(m[3])),
+			Shape:       strings.TrimSpace(m[4]),
+			Variant:     strings.ToUpper(strings.TrimSpace(m[5])),
+		})
+	}
+	return out
+}
+
+// CountAssignmentsByAccelerator aggregates live assignments by normalized uppercase accelerator name.
+func CountAssignmentsByAccelerator(assignments []ActiveAssignment) map[string]int {
+	counts := make(map[string]int)
+	for _, a := range assignments {
+		acc := config.NormalizeGPUKey(a.Accelerator)
+		if acc != "" {
+			counts[acc]++
+		}
+	}
+	return counts
+}
+
+// ParseUsageInfo parses balance, hourly CU burn rate, and active assignments count from `colab usage`.
+func ParseUsageInfo(raw string) UsageInfo {
+	var u UsageInfo
+	if m := balanceRe.FindStringSubmatch(raw); len(m) == 2 {
+		if v, err := strconv.ParseFloat(m[1], 64); err == nil {
+			u.Balance = v
+			u.HasBalance = true
+		}
+	}
+	if m := usageRateRe.FindStringSubmatch(raw); len(m) == 2 {
+		if v, err := strconv.ParseFloat(m[1], 64); err == nil {
+			u.UsageRateHourly = v
+			u.HasUsageRate = true
+		}
+	}
+	if m := activeCountRe.FindStringSubmatch(raw); len(m) == 2 {
+		if v, err := strconv.Atoi(m[1]); err == nil {
+			u.ActiveAssignments = v
+			u.HasActiveCount = true
+		}
+	}
+	return u
+}
+
+// ParseWhoamiEmail extracts the authenticated email address from `colab whoami` output.
+func ParseWhoamiEmail(raw string) string {
+	for _, line := range strings.Split(raw, "\n") {
+		line = strings.TrimSpace(line)
+		if m := whoamiEmailRe.FindStringSubmatch(line); len(m) == 2 {
+			email := strings.TrimSpace(m[1])
+			if strings.Contains(email, "@") {
+				return email
+			}
+		}
+	}
+	return ""
+}
+
+// IsQuotaRefusedError reports whether `colab new` failed due to HTTP 412 (per-GPU/account quota refused).
+func IsQuotaRefusedError(res CmdResult) bool {
+	lower := strings.ToLower(res.Stdout + "\n" + res.Stderr)
+	for _, marker := range []string{
+		"allocation refused",
+		"precondition failed",
+		"toomanyassignmentserror",
+		"http 412",
+		"status 412",
+		"412 precondition",
+	} {
+		if strings.Contains(lower, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+// IsAcceleratorEntitlementError reports whether `colab new` returned HTTP 400 because the account
+// lacks quota/entitlement for the requested accelerator.
+func IsAcceleratorEntitlementError(res CmdResult) bool {
+	lower := strings.ToLower(res.Stdout + "\n" + res.Stderr)
+	for _, marker := range []string{
+		"backend rejected accelerator",
+		"not have quota or entitlement",
+	} {
+		if strings.Contains(lower, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+// IsCapacityError reports whether `colab new` failed due to backend capacity / transient 5xx / read timeout.
+func IsCapacityError(res CmdResult) bool {
+	lower := strings.ToLower(res.Stdout + "\n" + res.Stderr)
+	for _, marker := range []string{
+		"service unavailable",
+		"503",
+		"502",
+		"504",
+		"read timed out",
+		"readtimeout",
+	} {
+		if strings.Contains(lower, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+// resolveColabPython discovers the Python interpreter backing the installed `colab` CLI
+// (by reading the shebang of `which colab`), falling back to python3 on PATH.
+func resolveColabPython() (string, error) {
+	colabPath, err := exec.LookPath("colab")
+	if err == nil {
+		if f, oErr := os.Open(colabPath); oErr == nil {
+			defer f.Close()
+			r := bufio.NewReader(f)
+			line, _ := r.ReadString('\n')
+			line = strings.TrimSpace(line)
+			if strings.HasPrefix(line, "#!") {
+				shebang := strings.TrimSpace(strings.TrimPrefix(line, "#!"))
+				fields := strings.Fields(shebang)
+				if len(fields) > 0 {
+					py := fields[0]
+					if filepath.Base(py) == "env" && len(fields) > 1 {
+						if resolved, lErr := exec.LookPath(fields[1]); lErr == nil {
+							return resolved, nil
+						}
+					} else if _, statErr := os.Stat(py); statErr == nil {
+						return py, nil
+					}
+				}
+			}
+		}
+	}
+	if py3, pErr := exec.LookPath("python3"); pErr == nil {
+		return py3, nil
+	}
+	return "", fmt.Errorf("could not locate Python interpreter for google-colab-cli (is `colab` installed on PATH?)")
+}
+
+// LoginAccountADC runs `colab_cli`'s official remote OAuth2 browser copy-paste flow in a subprocess
+// and writes an isolated `authorized_user` credentials JSON atomically (0600) to credsPath.
+// Never echoes tokens or refresh tokens to stdout/stderr or logs.
+func LoginAccountADC(ctx context.Context, credsPath string, in io.Reader, out, errOut io.Writer) error {
+	credsPath = config.ExpandPath(strings.TrimSpace(credsPath))
+	if credsPath == "" {
+		return fmt.Errorf("credentials path is required")
+	}
+	py, err := resolveColabPython()
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(credsPath), 0o700); err != nil {
+		return fmt.Errorf("create credentials dir: %w", err)
+	}
+
+	const pyScript = `
+import json, os, sys
+from importlib import resources
+from colab_cli.auth import _run_remote_flow
+
+out_path = sys.argv[1]
+oauth_cfg_path = os.path.expanduser("~/.colab-cli-oauth-config.json")
+client_config = None
+if os.path.exists(oauth_cfg_path):
+    with open(oauth_cfg_path, "r") as f:
+        client_config = json.load(f)
+else:
+    ref = resources.files("colab_cli").joinpath("oauth_config.json")
+    if ref.is_file():
+        client_config = json.loads(ref.read_text())
+
+if not client_config:
+    sys.stderr.write("error: colab_cli oauth_config.json not found\n")
+    sys.exit(1)
+
+creds = _run_remote_flow(client_config)
+data = json.loads(creds.to_json())
+data["type"] = "authorized_user"
+
+os.makedirs(os.path.dirname(out_path), exist_ok=True)
+tmp_path = out_path + ".tmp"
+fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+try:
+    with os.fdopen(fd, "w") as f:
+        json.dump(data, f, indent=2)
+        f.flush()
+        os.fsync(f.fileno())
+    os.chmod(tmp_path, 0o600)
+    os.replace(tmp_path, out_path)
+    os.chmod(out_path, 0o600)
+except Exception:
+    try:
+        os.unlink(tmp_path)
+    except OSError:
+        pass
+    raise
+`
+
+	cmd := exec.CommandContext(ctx, py, "-c", pyScript, credsPath)
+	cmd.Stdin = in
+	cmd.Stdout = out
+	cmd.Stderr = errOut
+	if err := cmd.Run(); err != nil {
+		return fmt.Errorf("oauth login failed: %w", err)
+	}
+	return nil
+}

@@ -23,7 +23,7 @@ import (
 )
 
 var (
-	version = "0.3.4"
+	version = "0.4.0"
 	commit  = ""
 	date    = ""
 )
@@ -74,6 +74,10 @@ func main() {
 		err = cmdStop(args)
 	case "status":
 		err = cmdStatus(args)
+	case "limits", "quotas":
+		err = cmdLimits(args)
+	case "account", "accounts":
+		err = cmdAccount(args)
 	case "logs":
 		err = cmdLogs(args)
 	case "ssh":
@@ -130,7 +134,9 @@ Commands:
   queue        Manage sequential follow-up jobs on a live VM: queue <add|ls|rm|clear|resume>
   hold         Set, extend, or release (--release) the warm-idle hold timeout on a live VM
   stop         Full teardown: stop job, clear queue, flush final Drive sync, terminate VM, verify 0.00/hr billing
-  status       Show watchdog/VM state, GPU/VRAM, /content disk free, CU rate, idle TTL, queue & remote health (--cached)
+  status       Show watchdog/VM state, account, GPU/VRAM, /content disk free, CU rate, idle TTL, queue & remote health (--cached)
+  limits       Show per-account CU balance, burn rate, live assignments by GPU, caps, and acquirable GPUs (--json)
+  account      Manage multiple Colab accounts/profiles: account <login|add|ls|set|rm>
   logs         Show remote per-job logs (--job <id>, --list-jobs, --cached), watchdog log (--watchdog), or last CLI error (--last-error)
   ssh          Open interactive SSH to the VM using dedicated ~/.ssh/colab_ed25519 (optional --attach)
   sync         Trigger an immediate non-blocking locked Drive sync on the running VM
@@ -427,14 +433,18 @@ func cmdStart(args []string) error {
 	localDir := fs.String("local-dir", "", "Pack a local directory into 1 tar.gz (respecting .gitignore) and unpack into remote workdir")
 	gitRepo := fs.String("git-repo", "", "Export a local git repo via `git archive` at --git-ref (default HEAD) and upload as 1 tar.gz")
 	gitRef := fs.String("git-ref", "", "Git commit/branch/tag for `git archive` (defaults to HEAD when --git-repo is set; defaults --git-repo to '.')")
-	gpu := fs.String("gpu", "", "GPU accelerator or comma-separated fallback list (e.g. T4 or G4,H100,A100:high-mem)")
+	gpu := fs.String("gpu", "", "GPU accelerator, 'auto' (cost order: G4,A100:high-mem,H100), or comma-separated fallback list (e.g. G4,A100:high-mem,H100)")
+	gpuOrder := fs.String("gpu-order", "explicit", "GPU ordering: 'explicit' (keep --gpu list order) or 'cost' (prefer G4 -> A100 -> H100 -> L4 -> T4)")
 	tpu := fs.String("tpu", "", "TPU accelerator (v5e1, v6e1)")
 	highMem := fs.Bool("high-mem", false, "Request high-RAM machine shape")
-	minVRAM := fs.Float64("min-vram-gb", 0, "Reject & retry VM if assigned GPU has less than this many GiB VRAM (e.g. 70 to require 80GB A100)")
+	minVRAM := fs.Float64("min-vram-gb", 0, "Reject & retry VM if assigned GPU has less than this many GiB VRAM (e.g. 75 to reject 40GB A100)")
+	accountFlag := fs.String("account", "", "Pin session to a specific Colab account profile (default: auto across enabled accounts, or $COLAB_RUNNER_ACCOUNT)")
+	accountsFlag := fs.String("accounts", "", "Comma-separated Colab account profiles to try, or 'auto' for all enabled accounts (or $COLAB_RUNNER_ACCOUNTS)")
+	minBalanceCU := fs.Float64("min-balance-cu", 0, "Minimum CU balance floor per account (skip acquiring when account balance <= floor)")
 	reprovision := fs.Bool("reprovision", false, "Allow tearing down and reprovisioning an existing live VM if it fails --gpu / --min-vram-gb")
 	acquireRetries := fs.Int("acquire-retries", 20, "Max VM/GPU acquisition retry rounds when capacity is unavailable (0 = retry indefinitely)")
 	acquireInterval := fs.Int("acquire-interval", 30, "Base wait seconds between GPU acquisition retries (elapsed-aware; fast failures back off up to 120s)")
-	acquireParallel := fs.Bool("acquire-parallel", false, "Race fallback --gpu candidates concurrently (e.g. G4,H100,A100), keeping the highest-priority match and stopping extras")
+	acquireParallel := fs.Bool("acquire-parallel", false, "Race eligible (account, GPU) candidates concurrently, keeping the highest-priority match and stopping extras")
 	bootstrapTimeout := fs.Int("bootstrap-timeout", config.DefaultBootstrapTimeout, "Max seconds for remote bootstrap/setup exec before timing out")
 	heartbeatSec := fs.Int("heartbeat-interval", 300, "Kernel heartbeat interval in seconds (keeps Colab alive 12-24h)")
 	syncSec := fs.Int("sync-interval", 300, "Periodic Drive sync interval in seconds")
@@ -485,6 +495,27 @@ func cmdStart(args []string) error {
 	}
 	if *replaceFlag && *attachIfRunning {
 		return fmt.Errorf("use either --replace OR --attach-if-running, not both")
+	}
+	acctSingle := strings.TrimSpace(*accountFlag)
+	acctMulti := strings.TrimSpace(*accountsFlag)
+	if acctSingle == "" && acctMulti == "" {
+		acctSingle = strings.TrimSpace(os.Getenv("COLAB_RUNNER_ACCOUNT"))
+		acctMulti = strings.TrimSpace(os.Getenv("COLAB_RUNNER_ACCOUNTS"))
+	}
+	if acctSingle != "" && acctMulti != "" {
+		return fmt.Errorf("use either --account OR --accounts, not both")
+	}
+	if *gpuOrder != "" && !strings.EqualFold(*gpuOrder, "explicit") && !strings.EqualFold(*gpuOrder, "cost") {
+		return fmt.Errorf("invalid --gpu-order %q (expected 'explicit' or 'cost')", *gpuOrder)
+	}
+
+	acctStore, err := loadAccountStore()
+	if err != nil {
+		return err
+	}
+	candidateAccounts, err := acctStore.ResolveCandidates(acctSingle, acctMulti)
+	if err != nil {
+		return err
 	}
 
 	idleRaw := *idleTimeoutStr
@@ -683,44 +714,73 @@ func cmdStart(args []string) error {
 		return nil
 	}
 
+	var candidateAcctNames []string
+	for _, a := range candidateAccounts {
+		candidateAcctNames = append(candidateAcctNames, a.Name)
+	}
+	pinnedAccount := ""
+	if acctSingle != "" {
+		pinnedAccount = acctSingle
+	} else if len(candidateAccounts) == 1 && !candidateAccounts[0].IsDefault() {
+		pinnedAccount = candidateAccounts[0].Name
+	}
+	remoteExplicit := flagWasSet(fs, "remote")
+	rcloneExplicit := flagWasSet(fs, "rclone-config")
+	resolvedRemote := *remote
+	resolvedRclone := *rcloneConf
+	if len(candidateAccounts) == 1 {
+		if !remoteExplicit && strings.TrimSpace(candidateAccounts[0].RemotePrefix) != "" {
+			resolvedRemote = strings.TrimRight(strings.TrimSpace(candidateAccounts[0].RemotePrefix), "/") + "/" + *session
+		}
+		if !rcloneExplicit && strings.TrimSpace(candidateAccounts[0].RcloneConfig) != "" {
+			resolvedRclone = config.ExpandPath(candidateAccounts[0].RcloneConfig)
+		}
+	}
+
 	cfg := &config.RunConfig{
-		Session:             *session,
-		Cmd:                 *cmdStr,
-		JobName:             *jobName,
-		Remote:              *remote,
-		Workdir:             *workdir,
-		Setup:               *setup,
-		RerunSetup:          *rerunSetup,
-		LocalDir:            *localDir,
-		GitRepo:             *gitRepo,
-		GitRef:              *gitRef,
-		GPU:                 *gpu,
-		TPU:                 *tpu,
-		HighMem:             *highMem,
-		MinVRAMGB:           *minVRAM,
-		Reprovision:         *reprovision,
-		AcquireRetries:      *acquireRetries,
-		AcquireInterval:     *acquireInterval,
-		AcquireParallel:     *acquireParallel,
-		BootstrapTimeoutSec: *bootstrapTimeout,
-		HeartbeatInterval:   *heartbeatSec,
-		SyncInterval:        *syncSec,
-		PollInterval:        *pollSec,
-		FailureThreshold:    *failThresh,
-		MaxRestarts:         *maxRestarts,
-		RetryNonZero:        *retryNonZero,
-		ContinueOnError:     *continueOnError,
-		KeepOnExit:          *keep,
-		IdleTimeoutSec:      idleSec,
-		AllowLongIdle:       *allowLongIdle,
-		NoDriveSync:         *noDrive,
-		SSHKey:              *sshKey,
-		RcloneConfig:        *rcloneConf,
-		Excludes:            excludes,
-		MacOSNotify:         !*noMacOSNotify,
-		SlackWebhook:        *slackWebhook,
-		Webhook:             *webhook,
-		RunID:               *runID,
+		Session:              *session,
+		Account:              pinnedAccount,
+		Accounts:             candidateAcctNames,
+		Cmd:                  *cmdStr,
+		JobName:              *jobName,
+		Remote:               resolvedRemote,
+		RemoteExplicit:       remoteExplicit,
+		Workdir:              *workdir,
+		Setup:                *setup,
+		RerunSetup:           *rerunSetup,
+		LocalDir:             *localDir,
+		GitRepo:              *gitRepo,
+		GitRef:               *gitRef,
+		GPU:                  *gpu,
+		GPUOrder:             *gpuOrder,
+		TPU:                  *tpu,
+		HighMem:              *highMem,
+		MinVRAMGB:            *minVRAM,
+		MinBalanceCU:         *minBalanceCU,
+		Reprovision:          *reprovision,
+		AcquireRetries:       *acquireRetries,
+		AcquireInterval:      *acquireInterval,
+		AcquireParallel:      *acquireParallel,
+		BootstrapTimeoutSec:  *bootstrapTimeout,
+		HeartbeatInterval:    *heartbeatSec,
+		SyncInterval:         *syncSec,
+		PollInterval:         *pollSec,
+		FailureThreshold:     *failThresh,
+		MaxRestarts:          *maxRestarts,
+		RetryNonZero:         *retryNonZero,
+		ContinueOnError:      *continueOnError,
+		KeepOnExit:           *keep,
+		IdleTimeoutSec:       idleSec,
+		AllowLongIdle:        *allowLongIdle,
+		NoDriveSync:          *noDrive,
+		SSHKey:               *sshKey,
+		RcloneConfig:         resolvedRclone,
+		RcloneConfigExplicit: rcloneExplicit,
+		Excludes:             excludes,
+		MacOSNotify:          !*noMacOSNotify,
+		SlackWebhook:         *slackWebhook,
+		Webhook:              *webhook,
+		RunID:                *runID,
 	}
 	cfg.Normalize()
 
@@ -748,6 +808,8 @@ func cmdStart(args []string) error {
 	client := colab.NewExecClient()
 	client.LockSession = cfg.Session
 	wd := watchdog.New(cfg, store, client, notifier, out)
+	wd.AccountStore = acctStore
+	wd.CandidateAccounts = candidateAccounts
 	wd.ReplaceExistingOnAttach = *replaceFlag
 	wd.ReplaceNoSyncOnAttach = *noSync || *skipFinalSync
 	wd.ReplaceForceOnAttach = *forceFlag || *killNowFlag
@@ -798,6 +860,7 @@ func cmdAttach(args []string) error {
 	maxRestarts := fs.Int("max-restarts", 10, "Override max automatic VM restarts")
 	gpu := fs.String("gpu", "", "Optional GPU requirement check against live VM (never tears down)")
 	minVRAM := fs.Float64("min-vram-gb", 0, "Optional minimum VRAM check against live VM (never tears down)")
+	accountFlag := fs.String("account", "", "Override Colab account profile (omitted: inherits saved session account)")
 	workdir := fs.String("workdir", config.DefaultWorkdir, "Remote working directory (used if no saved config.json exists)")
 	remote := fs.String("remote", "", "rclone remote (used if no saved config.json exists)")
 	noDrive := fs.Bool("no-drive-sync", false, "Override Drive sync disabled flag")
@@ -911,10 +974,21 @@ func cmdAttach(args []string) error {
 	if flagWasSet(fs, "slack-webhook") {
 		cfg.SlackWebhook = *slackWebhook
 	}
+	if flagWasSet(fs, "account") {
+		cfg.Account = strings.TrimSpace(*accountFlag)
+	}
 	if flagWasSet(fs, "webhook") {
 		cfg.Webhook = *webhook
 	}
 	cfg.Normalize()
+
+	acctStore, acctProf, err := resolveSessionAccountProfile(store, cfg.Account)
+	if err != nil {
+		return err
+	}
+	if acctProf != nil && !acctProf.IsDefault() {
+		cfg.Account = acctProf.Name
+	}
 
 	logFile, err := os.OpenFile(store.LogPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
 	var out io.Writer = os.Stdout
@@ -930,9 +1004,12 @@ func cmdAttach(args []string) error {
 	}
 
 	notifier := notify.New(cfg.Session, cfg.MacOSNotify, cfg.SlackWebhook, cfg.Webhook)
-	client := colab.NewExecClient()
-	client.LockSession = cfg.Session
+	client := newAccountExecClient(cfg.Session, acctProf)
 	wd := watchdog.New(cfg, store, client, notifier, out)
+	wd.AccountStore = acctStore
+	if acctProf != nil {
+		wd.CandidateAccounts = []*config.AccountProfile{acctProf}
+	}
 	wd.AttachOnly = true
 
 	if runtime.GOOS == "darwin" && !*noPreventSleep {
@@ -1605,9 +1682,12 @@ func cmdStop(args []string) error {
 		wh = os.Getenv("COLAB_WEBHOOK_URL")
 	}
 
+	_, acctProf, acctErr := resolveSessionAccountProfile(store, "")
+	if acctErr != nil {
+		return acctErr
+	}
 	notifier := notify.New(*session, macos, slack, wh)
-	client := colab.NewExecClient()
-	client.LockSession = *session
+	client := newAccountExecClient(*session, acctProf)
 	return watchdog.GracefulStopWithOptions(context.Background(), *session, store, client, notifier, watchdog.StopOptions{
 		DoSync:   doSync,
 		Force:    *forceFlag || *killNowFlag,
@@ -1650,9 +1730,25 @@ func cmdStatus(args []string) error {
 	q, _ := store.LoadQueue()
 	pid, alive := store.IsWatchdogAlive()
 
+	acctStore, acctProf, acctErr := resolveSessionAccountProfile(store, "")
 	colabSess := resolveColabSession(cfg, st, *session)
 	fmt.Printf("=== Local Watchdog [%s] ===\n", *session)
 	fmt.Printf("Watchdog PID : %d (alive=%v)\n", pid, alive)
+	if acctProf != nil {
+		showAcct := !acctProf.IsDefault()
+		if !showAcct && acctStore != nil {
+			if list, err := acctStore.List(); err == nil && len(list) > 1 {
+				showAcct = true
+			}
+		}
+		if showAcct {
+			if acctProf.Email != "" {
+				fmt.Printf("Account      : %s (%s)\n", acctProf.Name, acctProf.Email)
+			} else {
+				fmt.Printf("Account      : %s\n", acctProf.Name)
+			}
+		}
+	}
 	if colabSess != *session {
 		fmt.Printf("Colab Session: %s\n", colabSess)
 	}
@@ -1783,8 +1879,10 @@ func cmdStatus(args []string) error {
 		return nil
 	}
 
-	client := colab.NewExecClient()
-	client.LockSession = *session
+	if acctErr != nil {
+		return acctErr
+	}
+	client := newAccountExecClient(*session, acctProf)
 	client.LockWait = 10 * time.Second
 	ctx := context.Background()
 
@@ -1879,8 +1977,11 @@ func cmdLogs(args []string) error {
 			workdir = cfg.Workdir
 		}
 		colabSess := resolveColabSession(cfg, st, *session)
-		client := colab.NewExecClient()
-		client.LockSession = *session
+		_, acctProf, acctErr := resolveSessionAccountProfile(store, "")
+		if acctErr != nil {
+			return acctErr
+		}
+		client := newAccountExecClient(*session, acctProf)
 		client.LockWait = 15 * time.Second
 		ctx := context.Background()
 		if exists, _ := client.SessionExists(ctx, colabSess); exists {
@@ -1967,8 +2068,11 @@ func cmdLogs(args []string) error {
 		workdir = cfg.Workdir
 	}
 	colabSess := resolveColabSession(cfg, st, *session)
-	client := colab.NewExecClient()
-	client.LockSession = *session
+	_, acctProf, acctErr := resolveSessionAccountProfile(store, "")
+	if acctErr != nil {
+		return acctErr
+	}
+	client := newAccountExecClient(*session, acctProf)
 	client.LockWait = 15 * time.Second
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
@@ -2042,6 +2146,7 @@ func cmdSSH(args []string) error {
 
 	keyPath := *sshKey
 	colabSess := *session
+	var acctProf *config.AccountProfile
 	if store, err := config.NewSessionStore(*session, ""); err == nil {
 		cfg, _ := store.LoadConfig()
 		st, _ := store.LoadState()
@@ -2049,6 +2154,11 @@ func cmdSSH(args []string) error {
 		if keyPath == "" && cfg != nil && cfg.SSHKey != "" {
 			keyPath = cfg.SSHKey
 		}
+		_, prof, acctErr := resolveSessionAccountProfile(store, "")
+		if acctErr != nil {
+			return acctErr
+		}
+		acctProf = prof
 	}
 	if keyPath == "" {
 		keyPath = config.DefaultSSHKey()
@@ -2062,7 +2172,7 @@ func cmdSSH(args []string) error {
 	if *attach {
 		remoteCmd = "tmux attach -t job"
 	}
-	client := colab.NewExecClient()
+	client := newAccountExecClient(*session, acctProf)
 	return client.SSHInteractive(colabSess, keyPath, remoteCmd)
 }
 
@@ -2083,6 +2193,7 @@ func cmdSync(args []string) error {
 	}
 	workdir := config.DefaultWorkdir
 	colabSess := *session
+	var acctProf *config.AccountProfile
 	if store, err := config.NewSessionStore(*session, ""); err == nil {
 		cfg, _ := store.LoadConfig()
 		st, _ := store.LoadState()
@@ -2090,9 +2201,13 @@ func cmdSync(args []string) error {
 		if cfg != nil && cfg.Workdir != "" {
 			workdir = cfg.Workdir
 		}
+		_, prof, acctErr := resolveSessionAccountProfile(store, "")
+		if acctErr != nil {
+			return acctErr
+		}
+		acctProf = prof
 	}
-	client := colab.NewExecClient()
-	client.LockSession = *session
+	client := newAccountExecClient(*session, acctProf)
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
@@ -2133,12 +2248,20 @@ func resolveRemoteForSession(session, remoteFlag, rcloneConfFlag string) (string
 	remote := remoteFlag
 	rcloneConf := rcloneConfFlag
 	if store, err := config.NewSessionStore(session, ""); err == nil {
-		if cfg, err := store.LoadConfig(); err == nil {
+		if cfg, err := store.LoadConfig(); err == nil && cfg != nil {
 			if remote == "" {
 				remote = cfg.Remote
 			}
 			if rcloneConf == "" {
 				rcloneConf = cfg.RcloneConfig
+			}
+		}
+		if _, prof, err := resolveSessionAccountProfile(store, ""); err == nil && prof != nil {
+			if remote == "" && strings.TrimSpace(prof.RemotePrefix) != "" {
+				remote = strings.TrimRight(strings.TrimSpace(prof.RemotePrefix), "/") + "/" + session
+			}
+			if rcloneConf == "" && strings.TrimSpace(prof.RcloneConfig) != "" {
+				rcloneConf = prof.RcloneConfig
 			}
 		}
 	}

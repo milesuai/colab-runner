@@ -41,6 +41,25 @@ type fakeClient struct {
 	existsQueue       []struct{ exists, uncertain bool }
 	execHandlers      []func(code string) colab.CmdResult
 	execIdx           int
+	sessionsFn        func(ctx context.Context) colab.CmdResult
+	usageFn           func(ctx context.Context) colab.CmdResult
+	sessionsOutput    string
+	usageOutput       string
+	rcloneSeedRemotes []string
+	rcloneCopyDests   []string
+	rcloneCopyConfs   []string
+	accountClients    map[string]*fakeClient
+}
+
+func (f *fakeClient) ForAccount(acct colab.AccountConfig) colab.Client {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.accountClients != nil {
+		if c, ok := f.accountClients[acct.Name]; ok && c != nil {
+			return c
+		}
+	}
+	return f
 }
 
 func (f *fakeClient) NewSession(ctx context.Context, session, gpu, tpu string, highMem bool) colab.CmdResult {
@@ -74,7 +93,28 @@ func (f *fakeClient) StatusRaw(_ context.Context, _ string) colab.CmdResult {
 	return colab.CmdResult{ExitCode: 0}
 }
 
-func (f *fakeClient) UsageRaw(_ context.Context) colab.CmdResult {
+func (f *fakeClient) SessionsRaw(ctx context.Context) colab.CmdResult {
+	f.mu.Lock()
+	fn := f.sessionsFn
+	out := f.sessionsOutput
+	f.mu.Unlock()
+	if fn != nil {
+		return fn(ctx)
+	}
+	return colab.CmdResult{ExitCode: 0, Stdout: out}
+}
+
+func (f *fakeClient) UsageRaw(ctx context.Context) colab.CmdResult {
+	f.mu.Lock()
+	fn := f.usageFn
+	out := f.usageOutput
+	f.mu.Unlock()
+	if fn != nil {
+		return fn(ctx)
+	}
+	if out != "" {
+		return colab.CmdResult{ExitCode: 0, Stdout: out}
+	}
 	return colab.CmdResult{ExitCode: 0, Stdout: "Current balance: 2500.00 compute units\nUsage rate: 0.00/hr\nActive assignments: 0\n"}
 }
 
@@ -150,11 +190,18 @@ func (f *fakeClient) ExecPython(_ context.Context, session, code string, _ int) 
 
 func (f *fakeClient) SSHInteractive(_, _, _ string) error { return nil }
 
-func (f *fakeClient) RcloneSeedLocal(_ context.Context, _, _, _ string, _ []string) colab.CmdResult {
+func (f *fakeClient) RcloneSeedLocal(_ context.Context, _, _, remote string, _ []string) colab.CmdResult {
+	f.mu.Lock()
+	f.rcloneSeedRemotes = append(f.rcloneSeedRemotes, remote)
+	f.mu.Unlock()
 	return colab.CmdResult{ExitCode: 0}
 }
 
-func (f *fakeClient) RcloneCopyFile(_ context.Context, _, _, _ string) colab.CmdResult {
+func (f *fakeClient) RcloneCopyFile(_ context.Context, _, dst, rcloneConf string) colab.CmdResult {
+	f.mu.Lock()
+	f.rcloneCopyDests = append(f.rcloneCopyDests, dst)
+	f.rcloneCopyConfs = append(f.rcloneCopyConfs, rcloneConf)
+	f.mu.Unlock()
 	return colab.CmdResult{ExitCode: 0}
 }
 
@@ -2047,5 +2094,427 @@ func TestAcquireVMParallelCancelReleasesAnyAcquiredVM(t *testing.T) {
 	}
 	if !foundStop {
 		t.Fatalf("expected acquired VM 'testjob' to be released on mid-race cancel; stopped=%v", client.stoppedSessions)
+	}
+}
+
+func makeTestAccountStore(t *testing.T, extraProfiles ...config.AccountProfile) (*config.AccountStore, []*config.AccountProfile) {
+	t.Helper()
+	acctStore, err := config.NewAccountStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewAccountStore: %v", err)
+	}
+	for _, p := range extraProfiles {
+		if p.EffectiveAuthProvider() == config.AuthProviderADC {
+			if p.CredentialsFile == "" {
+				p.CredentialsFile = acctStore.DefaultCredentialsPath(p.Name)
+			}
+			if p.SessionsFile == "" {
+				p.SessionsFile = acctStore.DefaultSessionsPath(p.Name)
+			}
+			_ = os.MkdirAll(filepath.Dir(p.CredentialsFile), 0o700)
+			_ = os.WriteFile(p.CredentialsFile, []byte(`{"type":"authorized_user"}`), 0o600)
+		}
+		if err := acctStore.Upsert(p); err != nil {
+			t.Fatalf("Upsert %s: %v", p.Name, err)
+		}
+	}
+	cands, err := acctStore.ResolveCandidates("", "auto")
+	if err != nil {
+		t.Fatalf("ResolveCandidates: %v", err)
+	}
+	return acctStore, cands
+}
+
+func TestAcquireVMSkipsAtQuotaAccountAndUsesSecondAccount(t *testing.T) {
+	// Account "default" already has 2/2 G4 running; "acct2" has 0/2 G4.
+	// Expect: zero `colab new` calls on default, immediate G4 acquisition on acct2,
+	// and all bootstrap/probe/auto-stop calls routed to acct2's client + state.Account="acct2".
+	defClient := &fakeClient{
+		sessionsOutput: "[v42] gpu-g4-s-1 | Hardware: G4 | Shape: Standard | Variant: GPU\n" +
+			"[v5-art] gpu-g4-s-2 | Hardware: G4 | Shape: Standard | Variant: GPU\n",
+		usageOutput: "Current balance: 1500.00 compute units\nUsage rate: 24.70/hr\nActive assignments: 2\n",
+	}
+	acct2Client := &fakeClient{
+		sessionsOutput: "",
+		usageOutput:    "Current balance: 2000.00 compute units\nUsage rate: 0.00/hr\nActive assignments: 0\n",
+		newSessionFn: func(_ context.Context, session, gpu, _ string, _ bool) colab.CmdResult {
+			return colab.CmdResult{ExitCode: 0, Stdout: "Session READY."}
+		},
+		gpuCheckFn: func(session string) colab.CmdResult {
+			return colab.CmdResult{ExitCode: 0, Stdout: `COLAB_RUNNER_GPU={"has_gpu":true,"name":"NVIDIA RTX PRO 6000 Blackwell Server Edition","vram_mib":97887}` + "\n"}
+		},
+		execHandlers: []func(string) colab.CmdResult{
+			func(string) colab.CmdResult {
+				return probeOK(colab.ProbeResult{Heartbeat: true, JobAlive: false, Restored: true, StatusRun: "run-001", ExitCode: intPtr(0)})
+			},
+		},
+	}
+	rootClient := &fakeClient{
+		accountClients: map[string]*fakeClient{
+			"default": defClient,
+			"acct2":   acct2Client,
+		},
+	}
+
+	acctStore, cands := makeTestAccountStore(t, config.AccountProfile{
+		Name:         "acct2",
+		Email:        "acct2@example.com",
+		AuthProvider: config.AuthProviderADC,
+	})
+
+	wd, _, logBuf := makeTestWatchdog(t, rootClient, func(c *config.RunConfig) {
+		c.GPU = "G4"
+		c.MinVRAMGB = 75
+		c.Accounts = []string{"default", "acct2"}
+	})
+	wd.AccountStore = acctStore
+	wd.CandidateAccounts = cands
+
+	rc, err := wd.Run(context.Background())
+	if err != nil || rc != 0 {
+		t.Fatalf("expected clean G4 run on acct2, got rc=%d err=%v\nlog:\n%s", rc, err, logBuf.String())
+	}
+	if defClient.newCalls != 0 {
+		t.Fatalf("expected 0 colab new calls on at-quota default account, got %d", defClient.newCalls)
+	}
+	if acct2Client.newCalls != 1 {
+		t.Fatalf("expected 1 colab new call on acct2, got %d", acct2Client.newCalls)
+	}
+	if wd.Cfg.Account != "acct2" {
+		t.Fatalf("expected persisted cfg.Account=acct2, got %q", wd.Cfg.Account)
+	}
+	st, _ := wd.Store.LoadState()
+	if st == nil || st.Account != "acct2" {
+		t.Fatalf("expected state.Account=acct2, got %+v", st)
+	}
+	if len(acct2Client.bootstrapSessions) != 1 || len(acct2Client.stoppedSessions) != 1 {
+		t.Fatalf("expected bootstrap & stop routed to acct2Client, got boot=%v stop=%v", acct2Client.bootstrapSessions, acct2Client.stoppedSessions)
+	}
+	if !strings.Contains(logBuf.String(), `G4 quota reached on account "default" (2/2 active, default cap)`) {
+		t.Fatalf("expected clear quota skip log for default/G4, got:\n%s", logBuf.String())
+	}
+}
+
+func TestAcquireVMLearnsCapFromHTTP412AndReportsQuotaReason(t *testing.T) {
+	// Default account has 1 active A100 (no default cap for A100).
+	// Round 1: `colab new --gpu A100` returns HTTP 412 Allocation refused -> learns A100=1 in accounts.json.
+	// Round 2: A100 is still active (1/1) -> skipped WITHOUT calling colab new, logs real quota reason.
+	// Round 3: Active A100 finishes (0/1) -> colab new succeeds immediately!
+	var mu sync.Mutex
+	sessionsCalls := 0
+	a100Active := true
+
+	client := &fakeClient{
+		existsQueue: []struct{ exists, uncertain bool }{{false, false}, {false, false}, {false, false}, {false, false}},
+		sessionsFn: func(_ context.Context) colab.CmdResult {
+			mu.Lock()
+			defer mu.Unlock()
+			sessionsCalls++
+			// Calls 1 (round 1 inspect), 2 (round 1 412 re-check), 3 (round 2 inspect): A100 still active.
+			// Call 4+ (round 3 inspect): A100 ended!
+			if sessionsCalls >= 4 {
+				a100Active = false
+			}
+			if a100Active {
+				return colab.CmdResult{
+					ExitCode: 0,
+					Stdout:   "[other-a100] gpu-a100-hm-1 | Hardware: A100 | Shape: High-RAM | Variant: GPU\n",
+				}
+			}
+			return colab.CmdResult{ExitCode: 0, Stdout: ""}
+		},
+		newSessionFn: func(_ context.Context, session, gpu, _ string, _ bool) colab.CmdResult {
+			mu.Lock()
+			stillActive := a100Active
+			mu.Unlock()
+			if stillActive {
+				return colab.CmdResult{
+					ExitCode: 1,
+					Stderr:   "[colab] Allocation refused (precondition failed). Check your compute unit balance or active sessions with `colab usage`.",
+				}
+			}
+			return colab.CmdResult{ExitCode: 0, Stdout: "Session READY."}
+		},
+		gpuCheckFn: func(session string) colab.CmdResult {
+			return colab.CmdResult{ExitCode: 0, Stdout: `COLAB_RUNNER_GPU={"has_gpu":true,"name":"NVIDIA A100-SXM4-80GB","vram_mib":81920}` + "\n"}
+		},
+		execHandlers: []func(string) colab.CmdResult{
+			func(string) colab.CmdResult {
+				return probeOK(colab.ProbeResult{Heartbeat: true, JobAlive: false, Restored: true, StatusRun: "run-001", ExitCode: intPtr(0)})
+			},
+		},
+	}
+
+	acctStore, cands := makeTestAccountStore(t)
+	wd, _, logBuf := makeTestWatchdog(t, client, func(c *config.RunConfig) {
+		c.GPU = "A100:high-mem"
+		c.MinVRAMGB = 75
+		c.AcquireRetries = 5
+	})
+	wd.AccountStore = acctStore
+	wd.CandidateAccounts = cands
+
+	rc, err := wd.Run(context.Background())
+	if err != nil || rc != 0 {
+		t.Fatalf("expected acquisition once A100 slot freed, got rc=%d err=%v\nlog:\n%s", rc, err, logBuf.String())
+	}
+	// Exactly 2 colab new calls: round 1 (412 -> learned cap=1) and round 3 (0/1 -> success); round 2 was skipped!
+	if client.newCalls != 2 {
+		t.Fatalf("expected 2 colab new calls (round 2 skipped by learned cap), got %d\nlog:\n%s", client.newCalls, logBuf.String())
+	}
+	defProf, err := acctStore.Get("default")
+	if err != nil {
+		t.Fatalf("Get default: %v", err)
+	}
+	if capVal, src := defProf.EffectiveCap("A100"); capVal != 1 || src != "learned" {
+		t.Fatalf("expected persisted learned cap A100=1(learned), got %d(%s)", capVal, src)
+	}
+	logs := logBuf.String()
+	if !strings.Contains(logs, "learned cap=1 from HTTP 412") {
+		t.Fatalf("expected learned cap log, got:\n%s", logs)
+	}
+	if !strings.Contains(logs, `A100 quota reached on account "default" (1/1 active, learned cap)`) {
+		t.Fatalf("expected round 2 learned-cap skip log, got:\n%s", logs)
+	}
+	if strings.Contains(logs, "no capacity available yet") {
+		t.Fatalf("412 quota refusal must NOT be misreported as 'no capacity available yet':\n%s", logs)
+	}
+}
+
+func TestAcquireVMRespectsBudgetFloorAndCostAwareOrdering(t *testing.T) {
+	// default has balance 80 CU <= floor 100 CU -> skipped!
+	// acct2 has balance 1500 CU -> races G4, A100:high-mem, H100 under --gpu auto --acquire-parallel.
+	// Both H100 and G4 return READY -> cost-aware ordering picks G4 over H100 and stops the H100 VM on acct2!
+	defClient := &fakeClient{
+		usageOutput: "Current balance: 80.00 compute units\nUsage rate: 0.00/hr\nActive assignments: 0\n",
+	}
+	acct2Client := &fakeClient{
+		usageOutput: "Current balance: 1500.00 compute units\nUsage rate: 0.00/hr\nActive assignments: 0\n",
+		newSessionFn: func(_ context.Context, session, gpu, _ string, highMem bool) colab.CmdResult {
+			switch gpu {
+			case "G4":
+				time.Sleep(15 * time.Millisecond)
+				return colab.CmdResult{ExitCode: 0, Stdout: "Session READY."}
+			case "H100":
+				return colab.CmdResult{ExitCode: 0, Stdout: "Session READY."}
+			default:
+				if gpu == "A100" && !highMem {
+					return colab.CmdResult{ExitCode: 1, Stderr: "expected high-mem for auto A100"}
+				}
+				return colab.CmdResult{ExitCode: 1, Stderr: "503 Service Unavailable"}
+			}
+		},
+		gpuCheckFn: func(session string) colab.CmdResult {
+			if strings.Contains(session, "h100") {
+				return colab.CmdResult{ExitCode: 0, Stdout: `COLAB_RUNNER_GPU={"has_gpu":true,"name":"NVIDIA H100 80GB HBM3","vram_mib":81559}` + "\n"}
+			}
+			return colab.CmdResult{ExitCode: 0, Stdout: `COLAB_RUNNER_GPU={"has_gpu":true,"name":"NVIDIA RTX PRO 6000 Blackwell Server Edition","vram_mib":97887}` + "\n"}
+		},
+		execHandlers: []func(string) colab.CmdResult{
+			func(string) colab.CmdResult {
+				return probeOK(colab.ProbeResult{Heartbeat: true, JobAlive: false, Restored: true, StatusRun: "run-001", ExitCode: intPtr(0)})
+			},
+		},
+	}
+	rootClient := &fakeClient{
+		accountClients: map[string]*fakeClient{
+			"default": defClient,
+			"acct2":   acct2Client,
+		},
+	}
+
+	acctStore, cands := makeTestAccountStore(t, config.AccountProfile{
+		Name:         "acct2",
+		AuthProvider: config.AuthProviderADC,
+	})
+
+	wd, _, logBuf := makeTestWatchdog(t, rootClient, func(c *config.RunConfig) {
+		c.GPU = "auto"
+		c.MinVRAMGB = 75
+		c.MinBalanceCU = 100
+		c.AcquireParallel = true
+		c.Accounts = []string{"default", "acct2"}
+	})
+	wd.AccountStore = acctStore
+	wd.CandidateAccounts = cands
+	wd.RaceStagger = 0
+	wd.RaceDrainTimeout = 2 * time.Second
+
+	rc, err := wd.Run(context.Background())
+	if err != nil || rc != 0 {
+		t.Fatalf("expected cost-aware G4 win on acct2, got rc=%d err=%v\nlog:\n%s", rc, err, logBuf.String())
+	}
+	if defClient.newCalls != 0 {
+		t.Fatalf("expected 0 colab new calls on below-floor default account, got %d", defClient.newCalls)
+	}
+	if wd.Cfg.Account != "acct2" {
+		t.Fatalf("expected acct2, got %q", wd.Cfg.Account)
+	}
+	// Verify H100 extra winner was stopped cleanly on acct2Client!
+	stoppedH100 := false
+	for _, s := range acct2Client.stoppedSessions {
+		if s == "testjob-h100" {
+			stoppedH100 = true
+		}
+	}
+	if !stoppedH100 {
+		t.Fatalf("expected losing H100 VM (testjob-h100) to be released in favor of cost-preferred G4; stopped=%v", acct2Client.stoppedSessions)
+	}
+	if !strings.Contains(logBuf.String(), "budget floor") {
+		t.Fatalf("expected budget floor skip log, got:\n%s", logBuf.String())
+	}
+}
+
+func TestAcquireVMAllBlockedByQuotaLogsRealReason(t *testing.T) {
+	client := &fakeClient{
+		existsQueue: []struct{ exists, uncertain bool }{{false, false}},
+		sessionsOutput: "[v1] gpu-g4-s-1 | Hardware: G4 | Shape: Standard | Variant: GPU\n" +
+			"[v2] gpu-g4-s-2 | Hardware: G4 | Shape: Standard | Variant: GPU\n",
+		usageOutput: "Current balance: 1200.00 compute units\nUsage rate: 24.70/hr\nActive assignments: 2\n",
+	}
+	acctStore, cands := makeTestAccountStore(t)
+	wd, _, logBuf := makeTestWatchdog(t, client, func(c *config.RunConfig) {
+		c.GPU = "G4"
+		c.AcquireRetries = 1
+	})
+	wd.AccountStore = acctStore
+	wd.CandidateAccounts = cands
+
+	_, err := wd.Run(context.Background())
+	if err == nil {
+		t.Fatalf("expected acquire error when all pairs at quota")
+	}
+	if client.newCalls != 0 {
+		t.Fatalf("expected 0 colab new calls when already at 2/2 G4 quota, got %d", client.newCalls)
+	}
+	want := `G4 quota reached on account "default" (2/2 active, default cap)`
+	if !strings.Contains(err.Error(), want) {
+		t.Fatalf("expected error to contain %q, got: %v", want, err)
+	}
+	lastErrBytes, readErr := os.ReadFile(wd.Store.LastErrorLogPath)
+	if readErr != nil || !strings.Contains(string(lastErrBytes), want) {
+		t.Fatalf("expected last_error.log to contain %q, got err=%v content=%q", want, readErr, string(lastErrBytes))
+	}
+	st, _ := wd.Store.LoadState()
+	if st == nil || !strings.Contains(st.LastError, want) {
+		t.Fatalf("expected state.LastError to contain %q, got %+v", want, st)
+	}
+	_ = logBuf
+}
+
+func TestInspectAccountsFleetReport(t *testing.T) {
+	defClient := &fakeClient{
+		sessionsOutput: "[v42] gpu-g4-s-1 | Hardware: G4 | Shape: Standard | Variant: GPU\n" +
+			"[v5-art] gpu-g4-s-2 | Hardware: G4 | Shape: Standard | Variant: GPU\n" +
+			"[v5-bake] gpu-a100-hm-1 | Hardware: A100 | Shape: High-RAM | Variant: GPU\n",
+		usageOutput: "Current balance: 1600.00 compute units\nUsage rate: 37.80/hr\nActive assignments: 3\n",
+	}
+	acct2Client := &fakeClient{
+		sessionsOutput: "",
+		usageOutput:    "Current balance: 900.00 compute units\nUsage rate: 0.00/hr\nActive assignments: 0\n",
+	}
+	rootClient := &fakeClient{
+		accountClients: map[string]*fakeClient{
+			"default": defClient,
+			"acct2":   acct2Client,
+		},
+	}
+	_, cands := makeTestAccountStore(t, config.AccountProfile{
+		Name:         "acct2",
+		Email:        "second@example.com",
+		AuthProvider: config.AuthProviderADC,
+	})
+
+	rep := InspectAccounts(context.Background(), rootClient, cands, 0)
+	if len(rep.Accounts) != 2 {
+		t.Fatalf("expected 2 accounts in report, got %d", len(rep.Accounts))
+	}
+	if rep.TotalBalanceCU != 2500.00 || rep.TotalUsageRateHr != 37.80 || rep.TotalActiveVMs != 3 {
+		t.Fatalf("unexpected fleet totals: %+v", rep)
+	}
+	// default is at 2/2 G4 quota; acct2 has 0/2 G4 -> BestNextGPU should be G4 on acct2!
+	if rep.BestNextGPU != "G4" || rep.BestNextAccount != "acct2" {
+		t.Fatalf("expected BestNextGPU=G4 on acct2, got %s on %s", rep.BestNextGPU, rep.BestNextAccount)
+	}
+	// Verify default marks G4 unavailable and A100/H100/L4/T4 available.
+	var defG4 GPUQuotaStatus
+	for _, g := range rep.Accounts[0].GPUs {
+		if g.GPU == "G4" {
+			defG4 = g
+		}
+	}
+	if defG4.Available || defG4.Active != 2 || defG4.Cap != 2 {
+		t.Fatalf("expected default G4 unavailable (2/2), got %+v", defG4)
+	}
+}
+
+func TestAcquireVMUsesWinningAccountRemotePrefixAndRcloneConfig(t *testing.T) {
+	// default is at 2/2 G4 quota; acct2 has its own Drive remote prefix & rclone.conf.
+	// Expect code archive seeding to defer until acct2 wins, then upload to gdrive2:colab-work/testjob.
+	localDir := t.TempDir()
+	_ = os.WriteFile(filepath.Join(localDir, "train.py"), []byte("print('hi')\n"), 0o644)
+	rclone2 := filepath.Join(t.TempDir(), "rclone2.conf")
+	_ = os.WriteFile(rclone2, []byte("[gdrive2]\ntype = drive\n"), 0o600)
+
+	defClient := &fakeClient{
+		sessionsOutput: "[v1] gpu-g4-s-1 | Hardware: G4 | Shape: Standard | Variant: GPU\n" +
+			"[v2] gpu-g4-s-2 | Hardware: G4 | Shape: Standard | Variant: GPU\n",
+		usageOutput: "Current balance: 1500.00 compute units\nUsage rate: 24.70/hr\nActive assignments: 2\n",
+	}
+	acct2Client := &fakeClient{
+		usageOutput: "Current balance: 1200.00 compute units\nUsage rate: 0.00/hr\nActive assignments: 0\n",
+		newSessionFn: func(_ context.Context, _, _, _ string, _ bool) colab.CmdResult {
+			return colab.CmdResult{ExitCode: 0, Stdout: "Session READY."}
+		},
+		gpuCheckFn: func(_ string) colab.CmdResult {
+			return colab.CmdResult{ExitCode: 0, Stdout: `COLAB_RUNNER_GPU={"has_gpu":true,"name":"NVIDIA RTX PRO 6000 Blackwell Server Edition","vram_mib":97887}` + "\n"}
+		},
+		execHandlers: []func(string) colab.CmdResult{
+			func(string) colab.CmdResult {
+				return probeOK(colab.ProbeResult{Heartbeat: true, JobAlive: false, Restored: true, StatusRun: "run-001", ExitCode: intPtr(0)})
+			},
+		},
+	}
+	rootClient := &fakeClient{
+		accountClients: map[string]*fakeClient{
+			"default": defClient,
+			"acct2":   acct2Client,
+		},
+	}
+
+	acctStore, cands := makeTestAccountStore(t, config.AccountProfile{
+		Name:         "acct2",
+		AuthProvider: config.AuthProviderADC,
+		RemotePrefix: "gdrive2:colab-work",
+		RcloneConfig: rclone2,
+	})
+
+	wd, _, logBuf := makeTestWatchdog(t, rootClient, func(c *config.RunConfig) {
+		c.GPU = "G4"
+		c.NoDriveSync = false
+		c.LocalDir = localDir
+		c.Accounts = []string{"default", "acct2"}
+	})
+	wd.AccountStore = acctStore
+	wd.CandidateAccounts = cands
+
+	rc, err := wd.Run(context.Background())
+	if err != nil || rc != 0 {
+		t.Fatalf("expected clean run with acct2 remote, got rc=%d err=%v\nlog:\n%s", rc, err, logBuf.String())
+	}
+	if wd.Cfg.Remote != "gdrive2:colab-work/testjob" {
+		t.Fatalf("expected cfg.Remote=gdrive2:colab-work/testjob, got %q", wd.Cfg.Remote)
+	}
+	if wd.Cfg.RcloneConfig != rclone2 {
+		t.Fatalf("expected cfg.RcloneConfig=%q, got %q", rclone2, wd.Cfg.RcloneConfig)
+	}
+	if len(defClient.rcloneCopyDests) != 0 {
+		t.Fatalf("expected zero uploads to default remote, got %v", defClient.rcloneCopyDests)
+	}
+	if len(acct2Client.rcloneCopyDests) != 1 || acct2Client.rcloneCopyDests[0] != "gdrive2:colab-work/testjob/.colab-runner/code.tar.gz" {
+		t.Fatalf("expected upload to acct2 Drive remote, got %v", acct2Client.rcloneCopyDests)
+	}
+	if len(acct2Client.rcloneCopyConfs) != 1 || acct2Client.rcloneCopyConfs[0] != rclone2 {
+		t.Fatalf("expected upload using rclone2.conf, got %v", acct2Client.rcloneCopyConfs)
 	}
 }

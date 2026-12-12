@@ -23,7 +23,7 @@ import (
 )
 
 var (
-	version = "0.4.3"
+	version = "0.4.4"
 	commit  = ""
 	date    = ""
 )
@@ -310,6 +310,20 @@ var (
 	errControlWaitDetached = errors.New("detached while waiting for watchdog ack")
 )
 
+func parseBootstrapStallTimeout(raw string, explicit bool) (sec int, disabled bool, err error) {
+	dur, err := config.ParseDurationFlag(raw)
+	if err != nil {
+		return 0, false, fmt.Errorf("--bootstrap-stall-timeout: %w", err)
+	}
+	if dur == 0 {
+		return 0, explicit, nil
+	}
+	if dur < 60*time.Second {
+		return 0, false, fmt.Errorf("--bootstrap-stall-timeout must be 0 (disabled) or at least 60s (got %s)", dur)
+	}
+	return int((dur + time.Second - 1) / time.Second), false, nil
+}
+
 func formatAge(rfc3339 string) string {
 	t, err := time.Parse(time.RFC3339, rfc3339)
 	if err != nil {
@@ -521,7 +535,8 @@ func cmdStart(args []string) error {
 	acquireInterval := fs.Int("acquire-interval", 30, "Base wait seconds between GPU acquisition retries (elapsed-aware; fast failures back off up to 120s)")
 	acquireParallel := fs.Bool("acquire-parallel", false, "Race eligible (account, GPU) candidates concurrently, keeping the highest-priority match and stopping extras")
 	noAccountLock := fs.Bool("no-account-lock", false, "Disable cross-session per-account assign serialization lock")
-	bootstrapTimeout := fs.Int("bootstrap-timeout", config.DefaultBootstrapTimeout, "Max seconds for remote bootstrap/setup exec before timing out")
+	bootstrapTimeout := fs.Int("bootstrap-timeout", config.DefaultBootstrapTimeout, "Max overall seconds for remote detached bootstrap/setup before timing out")
+	bootstrapStallTimeoutStr := fs.String("bootstrap-stall-timeout", "5m", "Max time with no bootstrap phase/log progress before killing & retrying on the same VM (e.g. 5m, 300s; 0 = disable)")
 	heartbeatSec := fs.Int("heartbeat-interval", 300, "Kernel heartbeat interval in seconds (keeps Colab alive 12-24h)")
 	syncSec := fs.Int("sync-interval", 300, "Periodic Drive sync interval in seconds")
 	pollSec := fs.Int("poll-interval", 30, "Health probe polling interval in seconds")
@@ -602,6 +617,10 @@ func cmdStart(args []string) error {
 		idleRaw = os.Getenv("COLAB_IDLE_TIMEOUT")
 	}
 	idleSec, err := config.ParseIdleTimeout(idleRaw, *allowLongIdle)
+	if err != nil {
+		return err
+	}
+	bootstrapStallSec, bootstrapStallDisabled, err := parseBootstrapStallTimeout(*bootstrapStallTimeoutStr, flagWasSet(fs, "bootstrap-stall-timeout"))
 	if err != nil {
 		return err
 	}
@@ -868,51 +887,53 @@ func cmdStart(args []string) error {
 	}
 
 	cfg := &config.RunConfig{
-		Session:              *session,
-		ColabSession:         prevColabSession,
-		Account:              pinnedAccount,
-		Accounts:             candidateAcctNames,
-		Cmd:                  *cmdStr,
-		JobName:              *jobName,
-		Remote:               resolvedRemote,
-		RemoteExplicit:       remoteExplicit,
-		Workdir:              *workdir,
-		Setup:                *setup,
-		RerunSetup:           *rerunSetup,
-		LocalDir:             *localDir,
-		GitRepo:              *gitRepo,
-		GitRef:               *gitRef,
-		GPU:                  *gpu,
-		GPUOrder:             *gpuOrder,
-		TPU:                  *tpu,
-		HighMem:              *highMem,
-		MinVRAMGB:            *minVRAM,
-		MinBalanceCU:         *minBalanceCU,
-		Reprovision:          *reprovision,
-		AcquireRetries:       *acquireRetries,
-		AcquireInterval:      *acquireInterval,
-		AcquireParallel:      *acquireParallel,
-		NoAccountLock:        *noAccountLock,
-		BootstrapTimeoutSec:  *bootstrapTimeout,
-		HeartbeatInterval:    *heartbeatSec,
-		SyncInterval:         *syncSec,
-		PollInterval:         *pollSec,
-		FailureThreshold:     *failThresh,
-		MaxRestarts:          *maxRestarts,
-		RetryNonZero:         *retryNonZero,
-		ContinueOnError:      *continueOnError,
-		KeepOnExit:           *keep,
-		IdleTimeoutSec:       idleSec,
-		AllowLongIdle:        *allowLongIdle,
-		NoDriveSync:          *noDrive,
-		SSHKey:               *sshKey,
-		RcloneConfig:         resolvedRclone,
-		RcloneConfigExplicit: rcloneExplicit,
-		Excludes:             excludes,
-		MacOSNotify:          !*noMacOSNotify,
-		SlackWebhook:         *slackWebhook,
-		Webhook:              *webhook,
-		RunID:                *runID,
+		Session:                       *session,
+		ColabSession:                  prevColabSession,
+		Account:                       pinnedAccount,
+		Accounts:                      candidateAcctNames,
+		Cmd:                           *cmdStr,
+		JobName:                       *jobName,
+		Remote:                        resolvedRemote,
+		RemoteExplicit:                remoteExplicit,
+		Workdir:                       *workdir,
+		Setup:                         *setup,
+		RerunSetup:                    *rerunSetup,
+		LocalDir:                      *localDir,
+		GitRepo:                       *gitRepo,
+		GitRef:                        *gitRef,
+		GPU:                           *gpu,
+		GPUOrder:                      *gpuOrder,
+		TPU:                           *tpu,
+		HighMem:                       *highMem,
+		MinVRAMGB:                     *minVRAM,
+		MinBalanceCU:                  *minBalanceCU,
+		Reprovision:                   *reprovision,
+		AcquireRetries:                *acquireRetries,
+		AcquireInterval:               *acquireInterval,
+		AcquireParallel:               *acquireParallel,
+		NoAccountLock:                 *noAccountLock,
+		BootstrapTimeoutSec:           *bootstrapTimeout,
+		BootstrapStallTimeoutSec:      bootstrapStallSec,
+		BootstrapStallTimeoutDisabled: bootstrapStallDisabled,
+		HeartbeatInterval:             *heartbeatSec,
+		SyncInterval:                  *syncSec,
+		PollInterval:                  *pollSec,
+		FailureThreshold:              *failThresh,
+		MaxRestarts:                   *maxRestarts,
+		RetryNonZero:                  *retryNonZero,
+		ContinueOnError:               *continueOnError,
+		KeepOnExit:                    *keep,
+		IdleTimeoutSec:                idleSec,
+		AllowLongIdle:                 *allowLongIdle,
+		NoDriveSync:                   *noDrive,
+		SSHKey:                        *sshKey,
+		RcloneConfig:                  resolvedRclone,
+		RcloneConfigExplicit:          rcloneExplicit,
+		Excludes:                      excludes,
+		MacOSNotify:                   !*noMacOSNotify,
+		SlackWebhook:                  *slackWebhook,
+		Webhook:                       *webhook,
+		RunID:                         *runID,
 	}
 	cfg.Normalize()
 
@@ -2173,6 +2194,13 @@ func cmdStatus(args []string) error {
 			vmState = st.Status
 		}
 		fmt.Printf("VM State     : %s | status=%s (restarts=%d, run_id=%s)\n", vmState, st.Status, st.Restarts, st.RunID)
+		if (st.Status == "bootstrapping" || st.VMState == "bootstrapping") && st.BootstrapPhase != "" {
+			detail := ""
+			if st.BootstrapDetail != "" {
+				detail = " | " + truncateLocal(st.BootstrapDetail, 100)
+			}
+			fmt.Printf("Bootstrap    : phase=%s%s\n", st.BootstrapPhase, detail)
+		}
 		if st.PendingTransition != nil {
 			tr := st.PendingTransition
 			target := ""
@@ -2249,7 +2277,7 @@ func cmdStatus(args []string) error {
 		}
 	}
 	if fi, statErr := os.Stat(store.LastErrorLogPath); statErr == nil && fi.Size() > 0 {
-		if st == nil || st.LastError != "" || st.Status == "failed" || st.Status == "starting" || st.Status == "network_offline" {
+		if st == nil || st.LastError != "" || st.Status == "failed" || st.Status == "starting" || st.Status == "bootstrapping" || st.Status == "network_offline" {
 			age := time.Since(fi.ModTime()).Round(time.Second)
 			if age < 0 {
 				age = 0

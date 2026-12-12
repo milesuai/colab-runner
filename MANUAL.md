@@ -188,7 +188,8 @@ Provision (or attach to) a Colab VM, upload code, restore workdir from Drive, ru
 | `--acquire-interval` | `30` | Base wait seconds between acquisition retries (elapsed-aware: short 10–15 s breather after slow 30 s+ server-paced rounds; backs off up to `120 s` on fast rejections) |
 | `--acquire-parallel` | `false` | Race eligible `(account, GPU)` candidates concurrently (staggered 2 s, isolated session names per account), keeping the highest-priority valid VM and immediately releasing extras |
 | `--no-account-lock` | `false` | Disable cross-session per-account assign serialization lock (`~/.local/state/colab-runner/_account_locks/<account>.assign.lock`) |
-| `--bootstrap-timeout` | `600` | Max seconds for remote bootstrap/setup `colab exec` before timing out (retried once on transient socket drops) |
+| `--bootstrap-timeout` | `600` | Max overall seconds for detached remote bootstrap/setup before timing out |
+| `--bootstrap-stall-timeout` | `5m` | Max time with no bootstrap phase, log, or process-group CPU/IO progress before killing the stalled worker and retrying cleanly on the same VM (min `60s`, or `0` to disable) |
 | `--heartbeat-interval` | `300` | Max seconds between Jupyter kernel heartbeats |
 | `--sync-interval` | `300` | Seconds between VM-side periodic `rclone sync` runs |
 | `--poll-interval` | `30` | Seconds between health probes (effective heartbeat tick is `min(poll, heartbeat)`) |

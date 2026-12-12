@@ -40,16 +40,17 @@ type Watchdog struct {
 	Out                     io.Writer
 	SleepFn                 func(context.Context, time.Duration) bool // overridable for fast unit tests
 	NowFn                   func() time.Time                          // overridable for deterministic idle TTL tests
-	ReplaceExistingOnAttach bool          // if attaching to an already-running VM without a watchdog, stop its tmux job first
-	ReplaceNoSyncOnAttach   bool          // skip Drive sync when stopping existing job on attach
-	ReplaceForceOnAttach    bool          // force-kill existing job on attach without waiting for SIGTERM
-	AttachOnly              bool          // attach to an already-running Colab VM without seeding, provisioning, or restarting tmux job
-	AttachIfRunning         bool          // if starting without a local watchdog while remote tmux job is already running, attach seamlessly
-	StopPollInterval        time.Duration // poll interval while a detached remote stop/sync op is running (default 3s)
-	RaceStagger             time.Duration // stagger delay between parallel GPU racers (default 2s; 0 when SleepFn is overridden)
-	RaceDrainTimeout        time.Duration // max time to let in-flight parallel racers finish after a winner is found (default 45s)
-	AccountLockRoot         string                           // optional override for per-account assign lock dir (defaults to parent of Store.Dir)
-	OnBeforeExit            func(rc int, err error)          // optional callback invoked BEFORE ClearPID & watchdog.lock release (eliminates exit-ordering races)
+	ReplaceExistingOnAttach bool                                      // if attaching to an already-running VM without a watchdog, stop its tmux job first
+	ReplaceNoSyncOnAttach   bool                                      // skip Drive sync when stopping existing job on attach
+	ReplaceForceOnAttach    bool                                      // force-kill existing job on attach without waiting for SIGTERM
+	AttachOnly              bool                                      // attach to an already-running Colab VM without seeding, provisioning, or restarting tmux job
+	AttachIfRunning         bool                                      // if starting without a local watchdog while remote tmux job is already running, attach seamlessly
+	StopPollInterval        time.Duration                             // poll interval while a detached remote stop/sync op is running (default 3s)
+	BootstrapPollInterval   time.Duration                             // poll interval while a detached remote bootstrap op is running (default 10s)
+	RaceStagger             time.Duration                             // stagger delay between parallel GPU racers (default 2s; 0 when SleepFn is overridden)
+	RaceDrainTimeout        time.Duration                             // max time to let in-flight parallel racers finish after a winner is found (default 45s)
+	AccountLockRoot         string                                    // optional override for per-account assign lock dir (defaults to parent of Store.Dir)
+	OnBeforeExit            func(rc int, err error)                   // optional callback invoked BEFORE ClearPID & watchdog.lock release (eliminates exit-ordering races)
 
 	logMu                  sync.Mutex
 	activeAccount          *config.AccountProfile
@@ -67,6 +68,8 @@ type Watchdog struct {
 	lowDiskNotified        bool              // throttles low-disk warning to once per job
 	gpuName                string
 	vramGB                 float64
+	lastKnownRestored      *bool // latest observed remote .colab-runner/restored.ok state on current VM
+	lastKnownSetupDone     *bool // latest observed remote /tmp/colab_runner_setup.sha256 state on current VM
 	jobSeq                 int
 	idleSince              time.Time
 	idleExpiresAt          time.Time
@@ -622,10 +625,6 @@ func isPermanentProvisionError(combined string) bool {
 	return false
 }
 
-func isTransientConnectionError(combined string) bool {
-	return colab.IsTransientExecError(colab.CmdResult{Stderr: combined}, nil)
-}
-
 // RunDetachedStopOp launches a non-blocking detached stop/sync worker on the remote VM and polls
 // it with short kernel-friendly RPCs until completion, error, or timeout.
 func RunDetachedStopOp(
@@ -666,7 +665,7 @@ func RunDetachedStopOp(
 			break
 		}
 		startErr = fmt.Errorf("start remote %s op (exit %d): %s", opts.Kind, res.ExitCode, summarizeCmdError(res, parseErr, 300))
-		if try < 3 && colab.IsTransientExecError(res, parseErr) {
+		if try < 3 && (colab.IsTransientExecError(res, parseErr) || colab.IsExecTimeoutError(res, parseErr)) {
 			if !doSleep(ctx, 2*time.Second) {
 				return nil, ctx.Err()
 			}
@@ -785,12 +784,38 @@ func CheckGPURequirements(gpuName string, vramGB float64, requestedGPU string, m
 	return nil
 }
 
+func (w *Watchdog) clearVMMarkers() {
+	w.lastKnownRestored = nil
+	w.lastKnownSetupDone = nil
+}
+
+func (w *Watchdog) setVMMarkers(restored, setupDone bool) {
+	r, s := restored, setupDone
+	w.lastKnownRestored = &r
+	w.lastKnownSetupDone = &s
+}
+
+func (w *Watchdog) recordVMMarkersFromGPUInfo(info *colab.GPUInfo) {
+	if info == nil {
+		return
+	}
+	if info.Restored != nil {
+		v := *info.Restored
+		w.lastKnownRestored = &v
+	}
+	if info.SetupDone != nil {
+		v := *info.SetupDone
+		w.lastKnownSetupDone = &v
+	}
+}
+
 func (w *Watchdog) probeGPUWithClient(ctx context.Context, c colab.Client, colabSess string, saveErrLog bool) (*colab.GPUInfo, string) {
 	var lastDetail string
 	// Retry nvidia-smi up to 3 times on transient initial kernel websocket errors
 	// so we never throw away a healthy newly-allocated GPU.
+	gpuCheckCode := colab.BuildGPUCheckPythonWithWorkdir(w.Cfg.Workdir)
 	for try := 1; try <= 3; try++ {
-		res := c.ExecPython(ctx, colabSess, colab.BuildGPUCheckPython(), 30)
+		res := c.ExecPython(ctx, colabSess, gpuCheckCode, 30)
 		parsed, err := colab.ParseGPUInfo(res.Stdout)
 		if res.OK() && err == nil {
 			return parsed, ""
@@ -853,6 +878,7 @@ func (w *Watchdog) verifyLiveVMRequirements(ctx context.Context, requestedGPU st
 		if info == nil {
 			return fmt.Errorf("failed to inspect live VM GPU: %s", detail)
 		}
+		w.recordVMMarkersFromGPUInfo(info)
 		if info.HasGPU {
 			w.gpuName = info.Name
 			w.vramGB = info.VRAMMiB / 1024.0
@@ -919,6 +945,7 @@ func (w *Watchdog) tryReattachExistingVM(ctx context.Context) (reattached bool, 
 			w.vramGB = info.VRAMMiB / 1024.0
 		}
 	}
+	w.setVMMarkers(probe.Restored, probe.SetupDone)
 	w.rcloneUploaded = !w.Cfg.NoDriveSync
 	if probe.JobAlive {
 		w.reattachedToRunningJob = true
@@ -1893,35 +1920,529 @@ func formatMaxAttempts(max int) string {
 	return fmt.Sprintf("/%d", max)
 }
 
-func (w *Watchdog) execBootstrapWithRetry(ctx context.Context, code string) (colab.CmdResult, error) {
-	timeoutSec := w.Cfg.BootstrapTimeoutSec
-	if timeoutSec <= 0 {
-		timeoutSec = config.DefaultBootstrapTimeout
+func formatBytesShort(n int64) string {
+	if n <= 0 {
+		return "0B"
 	}
-	for try := 1; try <= 2; try++ {
-		res := w.activeClient().ExecPython(ctx, w.colabSession(), code, timeoutSec)
-		if res.OK() && strings.Contains(res.Stdout, "BOOTSTRAP_OK") {
-			return res, nil
-		}
-		combined := strings.TrimSpace(res.Stdout + "\n" + res.Stderr)
-		_ = w.Store.SaveLastErrorLog(fmt.Sprintf("bootstrap (try %d/2)", try), res.ExitCode, res.Stdout, res.Stderr, res.Err)
-		summary := summarizeCmdError(res, nil, 500)
-		if try == 1 && isTransientConnectionError(combined) {
-			w.logf("transient connection drop during bootstrap (%s); checking remote state before retrying...", truncate(summary, 220))
-			// Check whether bootstrap actually finished launching tmux job before the socket dropped.
-			pRes := w.activeClient().ExecPython(ctx, w.colabSession(), colab.BuildProbePython(w.Cfg.Workdir, 5), 30)
-			if probe, err := colab.ParseProbeOutput(pRes.Stdout); err == nil && probe.JobAlive && probe.Restored {
-				w.logf("remote tmux job is already running after transient drop; continuing.")
-				return colab.CmdResult{ExitCode: 0, Stdout: "BOOTSTRAP_OK\n"}, nil
-			}
-			if !w.sleep(ctx, 5*time.Second) {
-				return res, ctx.Err()
-			}
-			continue
-		}
-		return res, fmt.Errorf("bootstrap failed (exit %d): %s (full output: %s)", res.ExitCode, summary, w.Store.LastErrorLogPath)
+	const (
+		kib = 1024
+		mib = 1024 * kib
+	)
+	if n >= mib {
+		return fmt.Sprintf("%.1fMiB", float64(n)/float64(mib))
 	}
-	return colab.CmdResult{ExitCode: 1}, fmt.Errorf("bootstrap failed after retries")
+	if n >= kib {
+		return fmt.Sprintf("%.1fKiB", float64(n)/float64(kib))
+	}
+	return fmt.Sprintf("%dB", n)
+}
+
+func isRetryableBootstrapWorkerError(st *colab.BootstrapOpStatus) bool {
+	if st == nil {
+		return false
+	}
+	lower := strings.ToLower(st.Error + " " + st.Detail)
+	if strings.Contains(lower, "tmux session 'job' is already running") ||
+		strings.Contains(lower, "rclone config missing") {
+		return false
+	}
+	for _, marker := range []string{
+		"exited unexpectedly",
+		"failed to initialize",
+		"operation state missing or superseded",
+		"curl:",
+		"could not resolve host",
+		"connection timed out",
+		"operation timed out",
+		"temporary failure",
+		"tls handshake",
+		"unexpected eof",
+		"connection reset",
+	} {
+		if strings.Contains(lower, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+func (w *Watchdog) recordBootstrapProgress(phase, detail string, diskTotal, diskUsed, diskFree float64) {
+	if w.Store == nil {
+		return
+	}
+	st, err := w.Store.LoadState()
+	if err != nil || st == nil {
+		return
+	}
+	st.Status = "bootstrapping"
+	st.VMState = "bootstrapping"
+	st.Account = w.Cfg.Account
+	st.ColabSession = w.Cfg.ColabSession
+	if w.gpuName != "" {
+		st.GPUName = w.gpuName
+		st.VRAMGB = w.vramGB
+	}
+	st.BootstrapPhase = phase
+	st.BootstrapDetail = truncate(detail, 240)
+	st.LastHeartbeatAt = w.now().Format(time.RFC3339)
+	if diskTotal > 0 {
+		st.DiskTotalGB = diskTotal
+		st.DiskUsedGB = diskUsed
+		st.DiskFreeGB = diskFree
+	}
+	_ = w.Store.SaveState(st)
+}
+
+// isZeroRateRcloneStatsLine reports whether a log tail line is an rclone periodic --stats line
+// showing zero transfer rate (0 B/s). Hung rclone transfers still print a 0 B/s stats line every
+// 10s, so log_bytes/mtime growth from these lines alone must NOT reset the bootstrap stall timer.
+func isZeroRateRcloneStatsLine(tail string) bool {
+	lower := strings.ToLower(strings.TrimSpace(tail))
+	if !strings.Contains(lower, "transferred:") {
+		return false
+	}
+	return strings.Contains(lower, ", 0 b/s") || strings.Contains(lower, " 0 b/s") || strings.Contains(lower, "0 / 0,")
+}
+
+// extractRcloneTransferredPrefix returns the normalized "transferred: X / Y" portion of an
+// rclone --stats-one-line string (ignoring elapsed seconds / ETA so identical transferred bytes
+// across ticks don't look like forward progress).
+func extractRcloneTransferredPrefix(tail string) string {
+	lower := strings.ToLower(tail)
+	idx := strings.Index(lower, "transferred:")
+	if idx < 0 {
+		return ""
+	}
+	rest := strings.TrimSpace(lower[idx:])
+	if comma := strings.IndexByte(rest, ','); comma >= 0 {
+		rest = strings.TrimSpace(rest[:comma])
+	}
+	return rest
+}
+
+func bootstrapProgressAdvanced(prev, cur *colab.BootstrapOpStatus) bool {
+	if prev == nil || cur == nil {
+		return true
+	}
+	if cur.Phase != prev.Phase {
+		return true
+	}
+	// Process-group CPU/IO activity (Linux /proc): catches quiet but active work such as
+	// `uv pip install -q`, wheel compilation, apt-get -qq, or tar extraction.
+	isRclonePhase := cur.Phase == "drive_restore" || cur.Phase == "unpack_code"
+	if isRclonePhase {
+		// In rclone phases, ignore tiny 50-byte log writes from 0 B/s stats lines; require
+		// meaningful I/O (>=64 KiB) or actual transferred-byte advancement.
+		if cur.ProcIOBytes >= prev.ProcIOBytes+65536 {
+			return true
+		}
+		if isZeroRateRcloneStatsLine(cur.LogTail) {
+			prevXfer := extractRcloneTransferredPrefix(prev.LogTail)
+			curXfer := extractRcloneTransferredPrefix(cur.LogTail)
+			return prevXfer != "" && curXfer != "" && curXfer != prevXfer
+		}
+	} else {
+		if cur.ProcCPUTicks >= prev.ProcCPUTicks+5 || cur.ProcIOBytes >= prev.ProcIOBytes+4096 {
+			return true
+		}
+	}
+	return cur.LogBytes > prev.LogBytes ||
+		cur.LogMtimeNS > prev.LogMtimeNS ||
+		(cur.LogTail != "" && cur.LogTail != prev.LogTail)
+}
+
+func (w *Watchdog) runDetachedBootstrapWithRecovery(ctx context.Context, opts colab.BootstrapOptions) error {
+	overallSec := w.Cfg.BootstrapTimeoutSec
+	if overallSec <= 0 {
+		overallSec = config.DefaultBootstrapTimeout
+	}
+	overallTimeout := time.Duration(overallSec) * time.Second
+	overallDeadline := w.now().Add(overallTimeout)
+
+	var stallTimeout time.Duration
+	if !w.Cfg.BootstrapStallTimeoutDisabled {
+		stallSec := w.Cfg.BootstrapStallTimeoutSec
+		if stallSec <= 0 {
+			stallSec = config.DefaultBootstrapStallTimeout
+		}
+		stallTimeout = time.Duration(stallSec) * time.Second
+	}
+
+	pollInterval := w.BootstrapPollInterval
+	if pollInterval <= 0 {
+		pollInterval = 10 * time.Second
+	}
+
+	client := w.activeClient()
+	session := w.colabSession()
+	const maxAttempts = 3
+
+	tryRestartKernel := func(kctx context.Context, reason string) {
+		kr, ok := client.(colab.KernelRestarter)
+		if !ok {
+			return
+		}
+		w.logf("Jupyter kernel unresponsive %s on live VM %q; restarting kernel (detached/tmux processes untouched)...", reason, session)
+		kRes := kr.RestartKernel(kctx, session)
+		if !kRes.OK() {
+			w.logf("WARN: colab restart-kernel failed (exit %d): %s", kRes.ExitCode, truncate(summarizeCmdError(kRes, nil, 180), 180))
+		}
+	}
+
+	// killRemoteBootstrap terminates a stalled/timed-out remote bootstrap worker cleanly and
+	// inspects its post-kill state: if the worker actually finished launching this run's tmux
+	// job right as the kill fired (H1 race), returns alreadyLaunched=true so we succeed instead
+	// of stranding a live job without a watchdog!
+	killRemoteBootstrap := func(kctx context.Context, opID string) (alreadyLaunched bool) {
+		kRes := client.ExecPython(kctx, session, colab.BuildKillBootstrapOpPython(opID, w.Cfg.Workdir), 30)
+		kr, parseErr := colab.ParseBootstrapKillResult(kRes.Stdout)
+		if kRes.OK() && parseErr == nil {
+			sameOp := kr.OpID == "" || kr.OpID == opID
+			sameRun := kr.LaunchedRunID != "" && kr.LaunchedRunID == w.Cfg.RunID
+			if (sameOp && kr.Phase == "done") || (kr.JobAlive && kr.Restored && sameRun) {
+				w.setVMMarkers(kr.Restored, kr.SetupDone)
+				w.logf("remote detached bootstrap finished launching job (run_id=%s) right as kill/timeout fired — treating as success!", w.Cfg.RunID)
+				return true
+			}
+			return false
+		}
+		if kctx.Err() == nil && (colab.IsTransientExecError(kRes, parseErr) || colab.IsExecTimeoutError(kRes, parseErr)) {
+			tryRestartKernel(kctx, "while stopping stalled bootstrap worker")
+		}
+		return false
+	}
+
+	bestEffortCleanup := func(opID string) (alreadyLaunched bool) {
+		cleanCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+		defer cancel()
+		return killRemoteBootstrap(cleanCtx, opID)
+	}
+
+	var lastErr error
+	for attempt := 1; attempt <= maxAttempts; attempt++ {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if !w.now().Before(overallDeadline) {
+			if lastErr != nil {
+				return fmt.Errorf("bootstrap timed out after %s: %w", overallTimeout, lastErr)
+			}
+			return fmt.Errorf("bootstrap timed out after %s", overallTimeout)
+		}
+
+		opID := config.NewRunID()
+		attemptOpts := opts
+		attemptOpts.OpID = opID
+		attemptOpts.KillPrevOp = attempt > 1
+		startScript := colab.BuildStartBootstrapOpPython(w.Cfg, attemptOpts)
+
+		var status *colab.BootstrapOpStatus
+		var startErr error
+		lastStartOffline := false
+		sawAmbiguousStart := false
+		for try := 1; try <= 3; try++ {
+			res := client.ExecPython(ctx, session, startScript, 45)
+			st, parseErr := colab.ParseBootstrapOpStatus(res.Stdout)
+			if res.OK() && parseErr == nil {
+				status = st
+				startErr = nil
+				lastStartOffline = false
+				break
+			}
+			_ = w.Store.SaveLastErrorLog(
+				fmt.Sprintf("bootstrap start (attempt %d/%d, try %d/3)", attempt, maxAttempts, try),
+				res.ExitCode, res.Stdout, res.Stderr, firstNonNilErr(res.Err, parseErr),
+			)
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			lastStartOffline = colab.IsLocalNetworkError(res, parseErr)
+			retryableStart := colab.IsTransientExecError(res, parseErr) || colab.IsExecTimeoutError(res, parseErr)
+			if retryableStart && !lastStartOffline {
+				sawAmbiguousStart = true
+			}
+			errDetail := summarizeCmdError(res, parseErr, 400)
+			startErr = fmt.Errorf("bootstrap start failed (exit %d): %s (full output: %s)", res.ExitCode, errDetail, w.Store.LastErrorLogPath)
+			if try < 3 && retryableStart {
+				w.logf("transient error starting detached bootstrap (attempt %d/%d, try %d/3): %s; retrying...",
+					attempt, maxAttempts, try, truncate(errDetail, 180))
+				if try == 2 && !lastStartOffline {
+					exists, uncertain := client.SessionExists(ctx, session)
+					if !exists && !uncertain {
+						return fmt.Errorf("Colab VM session %q is no longer active during bootstrap start: %w", session, startErr)
+					}
+					if exists {
+						tryRestartKernel(ctx, "during bootstrap start")
+						if !w.sleep(ctx, 3*time.Second) {
+							return ctx.Err()
+						}
+						continue
+					}
+				}
+				if !w.sleep(ctx, 2*time.Second) {
+					return ctx.Err()
+				}
+				continue
+			}
+			break
+		}
+		if status == nil {
+			if lastStartOffline {
+				return fmt.Errorf("%v: %w", startErr, errLocalNetworkOffline)
+			}
+			if sawAmbiguousStart {
+				if bestEffortCleanup(opID) {
+					return nil
+				}
+			}
+			return startErr
+		}
+
+		// M1: If the VM already had a live bootstrap worker for this exact run_id, adopt its opID cleanly.
+		if status.OpID != "" && status.OpID != opID {
+			if status.RunID != "" && status.RunID == w.Cfg.RunID {
+				w.logf("adopted already-running detached bootstrap op %s (phase=%s, run_id=%s) on VM %q",
+					status.OpID, status.Phase, status.RunID, session)
+				opID = status.OpID
+			} else {
+				return fmt.Errorf("remote bootstrap returned unexpected op_id %q (want %q)", status.OpID, opID)
+			}
+		}
+		pollScript := colab.BuildPollBootstrapOpPython(opID, w.Cfg.Workdir)
+
+		attemptStart := w.now()
+		lastProgressSnap := *status
+		lastProgressAt := attemptStart
+		lastLoggedPhase := ""
+		lastLogPrintAt := time.Time{}
+		lastOfflineLogAt := time.Time{}
+		lastLockBusyLogAt := time.Time{}
+		pollFailStartedAt := time.Time{}
+		lastPollOK := true
+		consecutivePollFailures := 0
+		kernelRestartedOnPoll := false
+		sawOfflinePoll := false
+
+		reportProgress := func(st *colab.BootstrapOpStatus) {
+			detail := st.Detail
+			if st.LogTail != "" {
+				detail = st.LogTail
+			}
+			w.recordBootstrapProgress(st.Phase, detail, st.DiskTotalGB, st.DiskUsedGB, st.DiskFreeGB)
+			now := w.now()
+			if st.Phase != lastLoggedPhase || now.Sub(lastLogPrintAt) >= 30*time.Second {
+				lastLoggedPhase = st.Phase
+				lastLogPrintAt = now
+				elapsed := now.Sub(attemptStart).Round(time.Second)
+				if elapsed < 0 {
+					elapsed = 0
+				}
+				w.logf("[bootstrap] phase=%s elapsed=%s log=%s | %s",
+					st.Phase, elapsed, formatBytesShort(st.LogBytes), dashEmpty(truncate(detail, 140)))
+			}
+		}
+
+		reportProgress(status)
+
+		retrySameVM := false
+		for {
+			if status.Phase == "done" {
+				w.setVMMarkers(status.Restored, status.SetupDone)
+				elapsed := w.now().Sub(attemptStart).Round(time.Second)
+				if elapsed < 0 {
+					elapsed = 0
+				}
+				w.logf("[bootstrap] complete (warm_reuse=%v, restored=%v, setup_ran=%v, elapsed=%s)",
+					status.WarmReuse, status.Restored, status.SetupRan, elapsed)
+				if status.LogExcerpt != "" {
+					for _, line := range strings.Split(strings.TrimSpace(status.LogExcerpt), "\n") {
+						trimmed := strings.TrimSpace(line)
+						if strings.HasPrefix(trimmed, "[bootstrap]") {
+							w.logf("remote: %s", trimmed)
+						}
+					}
+				} else if status.LogTail != "" {
+					w.logf("remote: %s", status.LogTail)
+				}
+				return nil
+			}
+			if status.Phase == "error" || status.Phase == "killed" {
+				// H1 defense-in-depth: if job is already running for this exact run_id, succeed!
+				if status.JobAlive && status.Restored && status.LaunchedRunID != "" && status.LaunchedRunID == w.Cfg.RunID {
+					w.setVMMarkers(status.Restored, status.SetupDone)
+					w.logf("[bootstrap] tmux job is already live for run_id=%s; continuing cleanly.", w.Cfg.RunID)
+					return nil
+				}
+				errMsg := status.Error
+				if errMsg == "" {
+					errMsg = fmt.Sprintf("remote bootstrap failed (phase=%s, rc=%d)", status.Phase, status.ExitCode)
+				}
+				_ = w.Store.SaveLastErrorLog(
+					fmt.Sprintf("bootstrap worker (attempt %d/%d)", attempt, maxAttempts),
+					status.ExitCode, status.LogExcerpt, errMsg, nil,
+				)
+				lastErr = fmt.Errorf("bootstrap failed (exit %d): %s (full output: %s)", status.ExitCode, truncate(errMsg, 400), w.Store.LastErrorLogPath)
+				if attempt < maxAttempts && isRetryableBootstrapWorkerError(status) {
+					w.logf("WARN: detached bootstrap worker failed transiently (%s); retrying cleanly on same VM (attempt %d/%d)...",
+						truncate(errMsg, 180), attempt+1, maxAttempts)
+					retrySameVM = true
+					break
+				}
+				return lastErr
+			}
+
+			now := w.now()
+			if !now.Before(overallDeadline) {
+				if sawOfflinePoll {
+					return fmt.Errorf("local network offline while polling bootstrap (last phase=%s): %w", status.Phase, errLocalNetworkOffline)
+				}
+				w.logf("WARN: bootstrap reached overall timeout (%s) in phase=%q (log=%s); terminating remote bootstrap worker...",
+					overallTimeout, status.Phase, formatBytesShort(status.LogBytes))
+				if bestEffortCleanup(opID) {
+					return nil
+				}
+				_ = w.Store.SaveLastErrorLog(
+					fmt.Sprintf("bootstrap timeout (attempt %d/%d)", attempt, maxAttempts),
+					-1, status.LogExcerpt, fmt.Sprintf("timed out after %s in phase=%s tail=%q", overallTimeout, status.Phase, status.LogTail), context.DeadlineExceeded,
+				)
+				return fmt.Errorf("bootstrap timed out after %s (last phase=%s, log=%s, last_line=%q; full output: %s)",
+					overallTimeout, status.Phase, formatBytesShort(status.LogBytes), truncate(status.LogTail, 140), w.Store.LastErrorLogPath)
+			}
+
+			// M2: Only evaluate stall detection after a successful poll (never while kernel polls are failing).
+			if stallTimeout > 0 && lastPollOK && now.Sub(lastProgressAt) >= stallTimeout {
+				stalledFor := now.Sub(lastProgressAt).Round(time.Second)
+				w.logf("WARN: bootstrap stalled in phase=%q for %s with no progress (log=%s, last_line=%q) — killing stalled worker (attempt %d/%d)...",
+					status.Phase, stalledFor, formatBytesShort(status.LogBytes), truncate(status.LogTail, 140), attempt, maxAttempts)
+				if killRemoteBootstrap(ctx, opID) {
+					return nil
+				}
+				_ = w.Store.SaveLastErrorLog(
+					fmt.Sprintf("bootstrap stall (attempt %d/%d)", attempt, maxAttempts),
+					-1, status.LogExcerpt, fmt.Sprintf("stalled in phase=%s for %s (log=%d bytes, last_line=%q)", status.Phase, stalledFor, status.LogBytes, status.LogTail), nil,
+				)
+				lastErr = fmt.Errorf("bootstrap stalled in phase=%q for %s with no progress (log=%s, last_line=%q; full output: %s)",
+					status.Phase, stalledFor, formatBytesShort(status.LogBytes), truncate(status.LogTail, 140), w.Store.LastErrorLogPath)
+				if attempt < maxAttempts {
+					w.logf("retrying bootstrap cleanly on same VM %q (attempt %d/%d)...", session, attempt+1, maxAttempts)
+					retrySameVM = true
+					break
+				}
+				return lastErr
+			}
+
+			if !w.sleep(ctx, pollInterval) {
+				return ctx.Err()
+			}
+
+			res := client.ExecPython(ctx, session, pollScript, 30)
+			st, parseErr := colab.ParseBootstrapOpStatus(res.Stdout)
+			if !res.OK() || parseErr != nil {
+				_ = w.Store.SaveLastErrorLog(
+					fmt.Sprintf("bootstrap poll (attempt %d/%d)", attempt, maxAttempts),
+					res.ExitCode, res.Stdout, res.Stderr, firstNonNilErr(res.Err, parseErr),
+				)
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
+				errDetail := summarizeCmdError(res, parseErr, 300)
+				// L5: Local exec.lock contention from another colab-runner CLI call must NEVER
+				// count toward remote failure limits or trigger a Jupyter kernel restart.
+				if errors.Is(res.Err, colab.ErrExecLockBusy) {
+					lastPollOK = false
+					if pollFailStartedAt.IsZero() {
+						pollFailStartedAt = w.now()
+					}
+					if lastLockBusyLogAt.IsZero() || w.now().Sub(lastLockBusyLogAt) >= 30*time.Second {
+						lastLockBusyLogAt = w.now()
+						w.logf("local exec.lock busy while polling detached bootstrap; retrying shortly...")
+					}
+					continue
+				}
+				if colab.IsLocalNetworkError(res, parseErr) {
+					sawOfflinePoll = true
+					lastPollOK = false
+					if pollFailStartedAt.IsZero() {
+						pollFailStartedAt = w.now()
+					}
+					if lastOfflineLogAt.IsZero() || w.now().Sub(lastOfflineLogAt) >= 5*time.Minute {
+						lastOfflineLogAt = w.now()
+						w.logf("local network/DNS offline while polling detached bootstrap (%s); waiting for connectivity (VM left intact)...", truncate(errDetail, 160))
+					}
+					continue
+				}
+				sawOfflinePoll = false
+				lastPollOK = false
+				if pollFailStartedAt.IsZero() {
+					pollFailStartedAt = w.now()
+				}
+				consecutivePollFailures++
+				w.logf("bootstrap poll failed (%d/8): %s", consecutivePollFailures, truncate(errDetail, 180))
+				if consecutivePollFailures >= 3 {
+					exists, uncertain := client.SessionExists(ctx, session)
+					if !exists && !uncertain {
+						return fmt.Errorf("Colab VM session %q is no longer active during bootstrap (last phase=%s): %s",
+							session, status.Phase, errDetail)
+					}
+					if uncertain {
+						sawOfflinePoll = true
+						consecutivePollFailures = 0
+						continue
+					}
+					if exists && consecutivePollFailures == 4 && !kernelRestartedOnPoll {
+						kernelRestartedOnPoll = true
+						tryRestartKernel(ctx, "while polling detached bootstrap")
+					}
+				}
+				if consecutivePollFailures >= 8 {
+					if bestEffortCleanup(opID) {
+						return nil
+					}
+					return fmt.Errorf("lost contact polling detached bootstrap after %d consecutive failures (last phase=%s): %s",
+						consecutivePollFailures, status.Phase, errDetail)
+				}
+				continue
+			}
+
+			// Verify returned op_id matches the op we are polling.
+			if st.OpID != "" && st.OpID != opID {
+				st.Phase = "error"
+				st.Error = fmt.Sprintf("remote bootstrap operation state missing or superseded (got %s, want %s)", st.OpID, opID)
+				st.ExitCode = 1
+			}
+
+			// M2: Exclude downtime spent on failed/offline/lock-busy polls from the stall clock.
+			nowPoll := w.now()
+			if !pollFailStartedAt.IsZero() {
+				if downtime := nowPoll.Sub(pollFailStartedAt); downtime > 0 {
+					lastProgressAt = lastProgressAt.Add(downtime)
+				}
+				pollFailStartedAt = time.Time{}
+			}
+			lastPollOK = true
+			sawOfflinePoll = false
+			consecutivePollFailures = 0
+
+			if bootstrapProgressAdvanced(&lastProgressSnap, st) {
+				lastProgressSnap = *st
+				lastProgressAt = nowPoll
+			}
+			status = st
+			reportProgress(status)
+		}
+
+		if !retrySameVM {
+			break
+		}
+		if !w.sleep(ctx, 2*time.Second) {
+			return ctx.Err()
+		}
+	}
+
+	if lastErr != nil {
+		return lastErr
+	}
+	return fmt.Errorf("bootstrap failed after %d attempts", maxAttempts)
 }
 
 // ProvisionAndLaunch creates a fresh VM (or reuses an active VM safely),
@@ -1953,6 +2474,7 @@ func (w *Watchdog) ProvisionAndLaunch(ctx context.Context, forceNew bool) error 
 			w.gpuName = ""
 			w.vramGB = 0
 			w.rcloneUploaded = false
+			w.clearVMMarkers()
 		}
 	}
 
@@ -1962,6 +2484,7 @@ func (w *Watchdog) ProvisionAndLaunch(ctx context.Context, forceNew bool) error 
 		acquiredFresh := false
 		if !exists {
 			w.rcloneUploaded = false
+			w.clearVMMarkers()
 			_, reatt, reusedExisting, err := w.acquireVM(ctx)
 			if err != nil {
 				return err
@@ -1993,6 +2516,7 @@ func (w *Watchdog) ProvisionAndLaunch(ctx context.Context, forceNew bool) error 
 				w.gpuName = ""
 				w.vramGB = 0
 				w.rcloneUploaded = false
+				w.clearVMMarkers()
 				_, reatt, reusedExisting, acqErr := w.acquireVM(ctx)
 				if acqErr != nil {
 					return acqErr
@@ -2035,6 +2559,10 @@ func (w *Watchdog) ProvisionAndLaunch(ctx context.Context, forceNew bool) error 
 		if errors.Is(bootErr, context.Canceled) || ctx.Err() != nil {
 			return bootErr
 		}
+		// M3: Never classify a local offline / DNS outage as VM preemption or call StopSession on a live VM!
+		if errors.Is(bootErr, errLocalNetworkOffline) {
+			return bootErr
+		}
 		// If a freshly acquired VM disappeared during upload/bootstrap before the job even started,
 		// treat it as a Colab capacity signal (longer backoff + single-racer streak) rather than
 		// failing fatally before the workload ever ran.
@@ -2070,6 +2598,7 @@ func (w *Watchdog) ProvisionAndLaunch(ctx context.Context, forceNew bool) error 
 				w.gpuName = ""
 				w.vramGB = 0
 				w.rcloneUploaded = false
+				w.clearVMMarkers()
 				w.vmAcquiredAt = time.Time{}
 				continue
 			}
@@ -2092,7 +2621,7 @@ func (w *Watchdog) markSleptPreemptCooldown(accountName, cooldownUntil string) {
 // was caused by Colab reclaiming the VM before the job even started (as opposed to a user
 // --setup failure or local config error). Never classifies a definitively live VM as vanished.
 func (w *Watchdog) vmVanishedBeforeJobStart(ctx context.Context, bootErr error) (vanished bool, uncertain bool) {
-	if bootErr == nil {
+	if bootErr == nil || errors.Is(bootErr, errLocalNetworkOffline) {
 		return false, false
 	}
 	lower := strings.ToLower(bootErr.Error())
@@ -2104,8 +2633,7 @@ func (w *Watchdog) vmVanishedBeforeJobStart(ctx context.Context, bootErr error) 
 		return !exists, false
 	}
 	// Only fall back to error-text heuristic when SessionExists itself was uncertain.
-	if (strings.Contains(lower, "session") && strings.Contains(lower, "not found")) ||
-		strings.Contains(lower, "404 not found") {
+	if colab.IsDefinitiveSessionLost(bootErr.Error()) || strings.Contains(lower, "404 not found") {
 		return true, true
 	}
 	return false, true
@@ -2142,29 +2670,36 @@ func (w *Watchdog) bootstrapAndStartJob(ctx context.Context, warmReuse bool, upl
 	}
 	jobLogFile := config.FormatJobLogName(w.jobSeq)
 
-	if warmReuse {
-		w.logf("launching job %s on warm VM (new_code=%v, rerun_setup=%v, log=%s)...", w.Cfg.RunID, w.hasNewCode, w.Cfg.RerunSetup, jobLogFile)
+	effectiveWarm := warmReuse
+	effectiveRerunSetup := w.Cfg.RerunSetup
+	if effectiveWarm {
+		if w.lastKnownRestored != nil && !*w.lastKnownRestored {
+			w.logf("adopted VM is missing restore marker (.colab-runner/restored.ok); running full bootstrap & Drive restore")
+			effectiveWarm = false
+		}
+		if w.Cfg.Setup != "" && !effectiveRerunSetup && w.lastKnownSetupDone != nil && !*w.lastKnownSetupDone {
+			w.logf("adopted VM is missing setup marker (/tmp/colab_runner_setup.sha256); forcing rerun_setup=true")
+			effectiveRerunSetup = true
+		}
+	}
+
+	if effectiveWarm {
+		setupMode := fmt.Sprintf("%v", effectiveRerunSetup)
+		if w.Cfg.Setup != "" && !effectiveRerunSetup && w.lastKnownSetupDone == nil {
+			setupMode = "auto"
+		}
+		w.logf("launching job %s on warm VM (new_code=%v, rerun_setup=%s, log=%s)...", w.Cfg.RunID, w.hasNewCode, setupMode, jobLogFile)
 	} else {
 		w.logf("bootstrapping VM, restoring workdir (%s), and launching tmux job (log=%s)...", w.Cfg.Remote, jobLogFile)
 	}
 
-	code := colab.BuildBootstrapPythonWithOptions(w.Cfg, colab.BootstrapOptions{
+	return w.runDetachedBootstrapWithRecovery(ctx, colab.BootstrapOptions{
 		RcloneConfUploaded: rcloneUploaded,
-		WarmReuse:          warmReuse,
+		WarmReuse:          effectiveWarm,
 		HasNewCode:         w.hasNewCode,
-		RerunSetup:         w.Cfg.RerunSetup,
+		RerunSetup:         effectiveRerunSetup,
 		JobLogFile:         jobLogFile,
 	})
-	res, err := w.execBootstrapWithRetry(ctx, code)
-	if err != nil {
-		return err
-	}
-	for _, line := range strings.Split(strings.TrimSpace(colab.StripColabBanner(res.Stdout)), "\n") {
-		if line != "" && line != "BOOTSTRAP_OK" {
-			w.logf("remote: %s", line)
-		}
-	}
-	return nil
 }
 
 func (w *Watchdog) refreshQueueMeta(st *config.SessionState) {
@@ -2207,6 +2742,8 @@ func (w *Watchdog) startNewJobRecord(st *config.SessionState, jobID, jobName str
 	st.RunID = w.Cfg.RunID
 	st.Status = "running"
 	st.VMState = "running"
+	st.BootstrapPhase = ""
+	st.BootstrapDetail = ""
 	st.IdleSince = ""
 	st.IdleExpiresAt = ""
 	st.LastError = ""
@@ -2232,6 +2769,8 @@ func (w *Watchdog) enterIdle(ctx context.Context, st *config.SessionState, reaso
 	w.idleExpiresAt = now.Add(time.Duration(ttl) * time.Second)
 	st.Status = "idle"
 	st.VMState = "idle"
+	st.BootstrapPhase = ""
+	st.BootstrapDetail = ""
 	st.IdleTimeoutSec = ttl
 	st.IdleSince = now.UTC().Format(time.RFC3339)
 	st.IdleExpiresAt = w.idleExpiresAt.UTC().Format(time.RFC3339)
@@ -2354,6 +2893,10 @@ func (w *Watchdog) launchJobOnWarmVM(ctx context.Context, job *config.JobSpec, s
 	}
 
 	if err := w.bootstrapAndStartJob(ctx, true, false); err != nil {
+		st.BootstrapPhase = ""
+		st.BootstrapDetail = ""
+		st.LastError = err.Error()
+		_ = w.Store.SaveState(st)
 		return err
 	}
 
@@ -3138,6 +3681,7 @@ func (w *Watchdog) attachToLiveVM(ctx context.Context, prevState *config.Session
 	_ = w.Store.SaveConfig(w.Cfg)
 
 	now := w.now()
+	w.setVMMarkers(probe.Restored, probe.SetupDone)
 	w.rcloneUploaded = !w.Cfg.NoDriveSync
 	st.JobSeq = w.jobSeq
 	st.RunID = w.Cfg.RunID

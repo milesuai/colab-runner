@@ -164,3 +164,22 @@ func TestStripLaunchdAndDetachFlagsAndScrubEnv(t *testing.T) {
 		}
 	}
 }
+
+func TestParseBootstrapStallTimeoutValidation(t *testing.T) {
+	if sec, dis, err := parseBootstrapStallTimeout("5m", true); err != nil || dis || sec != 300 {
+		t.Fatalf("5m -> (%d, %v, %v), want (300, false, nil)", sec, dis, err)
+	}
+	if sec, dis, err := parseBootstrapStallTimeout("0", true); err != nil || !dis || sec != 0 {
+		t.Fatalf("0 (explicit) -> (%d, %v, %v), want (0, true, nil)", sec, dis, err)
+	}
+	if sec, dis, err := parseBootstrapStallTimeout("60s", true); err != nil || dis || sec != 60 {
+		t.Fatalf("60s -> (%d, %v, %v), want (60, false, nil)", sec, dis, err)
+	}
+	// L2: Sub-second (500ms) and dangerously tiny (<60s) values must error instead of silently disabling or killing everything!
+	if _, _, err := parseBootstrapStallTimeout("500ms", true); err == nil {
+		t.Fatalf("expected error for 500ms (must not silently truncate to 0)")
+	}
+	if _, _, err := parseBootstrapStallTimeout("10s", true); err == nil {
+		t.Fatalf("expected error for 10s (< 60s minimum)")
+	}
+}

@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 
@@ -41,6 +42,13 @@ type Client interface {
 	RcloneCopyFile(ctx context.Context, localFile, remoteFile, rcloneConfig string) CmdResult
 	RclonePull(ctx context.Context, remote, destDir, rcloneConfig string, includeMeta bool) error
 	RcloneList(ctx context.Context, remote, rcloneConfig string) CmdResult
+}
+
+// KernelRestarter is optionally implemented by Clients that can restart a wedged
+// Colab Jupyter kernel (`colab restart-kernel -s <session>`) without stopping the VM
+// or disturbing detached/tmux background processes.
+type KernelRestarter interface {
+	RestartKernel(ctx context.Context, session string) CmdResult
 }
 
 // ExecClient invokes the real `colab` and `rclone` binaries on PATH.
@@ -125,14 +133,57 @@ func IsLocalNetworkError(res CmdResult, extraErr error) bool {
 	return false
 }
 
+var reColabSessionNotFound = regexp.MustCompile(`session\s+['"][^'"]+['"]\s+not found`)
+
+// IsDefinitiveSessionLost reports whether `colab` CLI output explicitly states the session
+// no longer exists (without falsely matching Python tracebacks like requests/sessions.py
+// or unrelated "marker not found" parse errors).
+func IsDefinitiveSessionLost(combined string) bool {
+	lower := strings.ToLower(combined)
+	return strings.Contains(lower, "appears to be lost") ||
+		strings.Contains(lower, "no active session") ||
+		reColabSessionNotFound.MatchString(lower)
+}
+
+// IsExecTimeoutError reports whether a `colab exec` call hit its local process/kernel
+// deadline (distinct from parent context cancellation). Used by detached op launchers
+// to recover quickly from upstream `colab exec` prelude hangs without making interactive
+// `status`/`logs` probes retry for minutes.
+func IsExecTimeoutError(res CmdResult, extraErr error) bool {
+	if errors.Is(res.Err, context.Canceled) || errors.Is(extraErr, context.Canceled) {
+		return false
+	}
+	if errors.Is(res.Err, context.DeadlineExceeded) || errors.Is(extraErr, context.DeadlineExceeded) {
+		return true
+	}
+	var parts []string
+	if res.Stderr != "" {
+		parts = append(parts, res.Stderr)
+	}
+	if res.Err != nil {
+		parts = append(parts, res.Err.Error())
+	}
+	if extraErr != nil {
+		parts = append(parts, extraErr.Error())
+	}
+	lower := strings.ToLower(strings.Join(parts, " "))
+	return strings.Contains(lower, "command timed out") || strings.Contains(lower, "context deadline exceeded")
+}
+
 // IsTransientExecError reports whether a `colab exec` failure looks like a transient
 // websocket drop, kernel contention, or read timeout that is safe to retry for read-only/idempotent calls.
 func IsTransientExecError(res CmdResult, extraErr error) bool {
 	if errors.Is(res.Err, ErrExecLockBusy) || errors.Is(extraErr, ErrExecLockBusy) {
 		return false
 	}
+	if errors.Is(res.Err, context.Canceled) || errors.Is(extraErr, context.Canceled) {
+		return false
+	}
 	if IsLocalNetworkError(res, extraErr) {
 		return true
+	}
+	if !res.OK() && IsDefinitiveSessionLost(res.Stdout+" "+res.Stderr) {
+		return false
 	}
 	var parts []string
 	if res.Stdout != "" {
@@ -144,8 +195,13 @@ func IsTransientExecError(res CmdResult, extraErr error) bool {
 	if res.Err != nil {
 		parts = append(parts, res.Err.Error())
 	}
+	// Missing-marker parse errors from non-zero `colab exec` exits are just a symptom of empty stdout,
+	// not evidence of a transient drop; only inspect extraErr marker errors when the command exited 0.
 	if extraErr != nil {
-		parts = append(parts, extraErr.Error())
+		eStr := extraErr.Error()
+		if res.OK() || !strings.Contains(strings.ToLower(eStr), "marker not found") {
+			parts = append(parts, eStr)
+		}
 	}
 	lower := strings.ToLower(strings.Join(parts, " "))
 	for _, marker := range []string{
@@ -158,6 +214,7 @@ func IsTransientExecError(res CmdResult, extraErr error) bool {
 		"websocket",
 		"probe marker not found",
 		"stop status marker not found",
+		"bootstrap status marker not found",
 		"log list marker not found",
 		"gpu info marker not found",
 	} {
@@ -297,8 +354,7 @@ func (c *ExecClient) SessionExists(ctx context.Context, session string) (bool, b
 	if IsLocalNetworkError(res, nil) {
 		return false, true
 	}
-	lower := strings.ToLower(combined)
-	if res.OK() || strings.Contains(lower, "no active session") || strings.Contains(lower, "not found") {
+	if res.OK() || IsDefinitiveSessionLost(combined) {
 		return false, false
 	}
 	return false, true
@@ -330,6 +386,26 @@ func (c *ExecClient) ExecPython(ctx context.Context, session, code string, kerne
 		procTimeout = 30 * time.Minute
 	}
 	return c.runColab(ctx, procTimeout, code, "exec", "-s", session, "--timeout", fmt.Sprintf("%d", kernelTimeoutSec))
+}
+
+func (c *ExecClient) RestartKernel(ctx context.Context, session string) CmdResult {
+	lockSess := c.LockSession
+	if lockSess == "" {
+		lockSess = session
+	}
+	if c.StateRoot != "" && lockSess != "" {
+		lockPath := filepath.Join(c.StateRoot, lockSess, "exec.lock")
+		wait := c.LockWait
+		if wait <= 0 {
+			wait = 45 * time.Second
+		}
+		release, err := AcquireSessionExecLock(ctx, lockPath, wait)
+		if err != nil {
+			return CmdResult{ExitCode: -1, Stderr: err.Error(), Err: err}
+		}
+		defer release()
+	}
+	return c.runColab(ctx, 45*time.Second, "", "restart-kernel", "-s", session)
 }
 
 func (c *ExecClient) SSHInteractive(session, sshKey, remoteCmd string) error {

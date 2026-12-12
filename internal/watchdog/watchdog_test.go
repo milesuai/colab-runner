@@ -20,35 +20,42 @@ import (
 )
 
 type fakeClient struct {
-	mu                sync.Mutex
-	newCalls          int
-	newGPUs           []string
-	newHighMems       []bool
-	newResults        []colab.CmdResult
-	newSessionFn      func(ctx context.Context, session, gpu, tpu string, highMem bool) colab.CmdResult
-	gpuCheckFn        func(session string) colab.CmdResult
-	stopCalls         int
-	stoppedSessions   []string
-	stopJobOnlyCalls  int
-	startStopScripts  []string
-	pollStopCalls     int
-	stopOpHandlers    []func(code string) colab.CmdResult
-	stopOpIdx         int
-	bootstrapScripts  []string
-	bootstrapSessions []string
-	probeSessions     []string
-	uploadCalls       int
-	existsQueue       []struct{ exists, uncertain bool }
-	execHandlers      []func(code string) colab.CmdResult
-	execIdx           int
-	sessionsFn        func(ctx context.Context) colab.CmdResult
-	usageFn           func(ctx context.Context) colab.CmdResult
-	sessionsOutput    string
-	usageOutput       string
-	rcloneSeedRemotes []string
-	rcloneCopyDests   []string
-	rcloneCopyConfs   []string
-	accountClients    map[string]*fakeClient
+	mu                  sync.Mutex
+	newCalls            int
+	newGPUs             []string
+	newHighMems         []bool
+	newResults          []colab.CmdResult
+	newSessionFn        func(ctx context.Context, session, gpu, tpu string, highMem bool) colab.CmdResult
+	gpuCheckFn          func(session string) colab.CmdResult
+	stopCalls           int
+	stoppedSessions     []string
+	stopJobOnlyCalls    int
+	startStopScripts    []string
+	pollStopCalls       int
+	stopOpHandlers      []func(code string) colab.CmdResult
+	stopOpIdx           int
+	bootstrapScripts    []string
+	bootstrapSessions   []string
+	bootstrapOpHandlers []func(code string) colab.CmdResult
+	bootstrapOpIdx      int
+	pollBootstrapCalls  int
+	killBootstrapCalls  int
+	killBootstrapFn     func(code string) colab.CmdResult
+	restartKernelCalls  int
+	restartKernelFn     func(session string) colab.CmdResult
+	probeSessions       []string
+	uploadCalls         int
+	existsQueue         []struct{ exists, uncertain bool }
+	execHandlers        []func(code string) colab.CmdResult
+	execIdx             int
+	sessionsFn          func(ctx context.Context) colab.CmdResult
+	usageFn             func(ctx context.Context) colab.CmdResult
+	sessionsOutput      string
+	usageOutput         string
+	rcloneSeedRemotes   []string
+	rcloneCopyDests     []string
+	rcloneCopyConfs     []string
+	accountClients      map[string]*fakeClient
 }
 
 func (f *fakeClient) ForAccount(acct colab.AccountConfig) colab.Client {
@@ -144,6 +151,35 @@ func (f *fakeClient) ExecPython(_ context.Context, session, code string, _ int) 
 		f.bootstrapSessions = append(f.bootstrapSessions, session)
 		return colab.CmdResult{ExitCode: 0, Stdout: "[bootstrap] started tmux session 'job'.\nBOOTSTRAP_OK\n"}
 	}
+	if strings.Contains(code, "COLAB_RUNNER_BOOTSTRAP_KILL=") {
+		f.killBootstrapCalls++
+		if f.killBootstrapFn != nil {
+			return f.killBootstrapFn(code)
+		}
+		return colab.CmdResult{ExitCode: 0, Stdout: `COLAB_RUNNER_BOOTSTRAP_KILL={"killed":true,"pid":4242,"pgid":4242,"phase":"killed"}` + "\n"}
+	}
+	if strings.Contains(code, "COLAB_RUNNER_BOOTSTRAP=") {
+		isStart := strings.Contains(code, "worker_b64")
+		if isStart {
+			f.bootstrapScripts = append(f.bootstrapScripts, code)
+			f.bootstrapSessions = append(f.bootstrapSessions, session)
+		} else {
+			f.pollBootstrapCalls++
+		}
+		if f.bootstrapOpIdx < len(f.bootstrapOpHandlers) {
+			h := f.bootstrapOpHandlers[f.bootstrapOpIdx]
+			f.bootstrapOpIdx++
+			return h(code)
+		}
+		return bootstrapOpOK(colab.BootstrapOpStatus{
+			Phase:     "done",
+			JobAlive:  true,
+			SyncAlive: true,
+			Restored:  true,
+			SetupDone: true,
+			LogTail:   "[bootstrap] started tmux session 'job'.",
+		})
+	}
 	if strings.Contains(code, "JOB_STOP_OK") {
 		f.stopJobOnlyCalls++
 		return colab.CmdResult{ExitCode: 0, Stdout: "JOB_STOP_OK\n"}
@@ -188,6 +224,17 @@ func (f *fakeClient) ExecPython(_ context.Context, session, code string, _ int) 
 	return colab.CmdResult{ExitCode: 1, Stderr: "unexpected exec"}
 }
 
+func (f *fakeClient) RestartKernel(_ context.Context, session string) colab.CmdResult {
+	f.mu.Lock()
+	f.restartKernelCalls++
+	fn := f.restartKernelFn
+	f.mu.Unlock()
+	if fn != nil {
+		return fn(session)
+	}
+	return colab.CmdResult{ExitCode: 0, Stdout: "Kernel restarted."}
+}
+
 func (f *fakeClient) SSHInteractive(_, _, _ string) error { return nil }
 
 func (f *fakeClient) RcloneSeedLocal(_ context.Context, _, _, remote string, _ []string) colab.CmdResult {
@@ -221,6 +268,11 @@ func probeOK(p colab.ProbeResult) colab.CmdResult {
 func stopOpOK(s colab.StopOpStatus) colab.CmdResult {
 	b, _ := json.Marshal(s)
 	return colab.CmdResult{ExitCode: 0, Stdout: "COLAB_RUNNER_STOP=" + string(b) + "\n"}
+}
+
+func bootstrapOpOK(s colab.BootstrapOpStatus) colab.CmdResult {
+	b, _ := json.Marshal(s)
+	return colab.CmdResult{ExitCode: 0, Stdout: "COLAB_RUNNER_BOOTSTRAP=" + string(b) + "\n"}
 }
 
 func intPtr(v int) *int { return &v }
@@ -3040,7 +3092,7 @@ func TestEarlyVMLossDuringBootstrapRetriesAsCapacitySignalAndEnforcesSingleRacer
 				now = now.Add(45 * time.Second)
 				return colab.CmdResult{ExitCode: 1, Stderr: "[colab] Session 'testjob' not found."}
 			}
-			return colab.CmdResult{ExitCode: 0, Stdout: "[bootstrap] started tmux session 'job'.\nBOOTSTRAP_OK\n"}
+			return bootstrapOpOK(colab.BootstrapOpStatus{Phase: "done", JobAlive: true, SyncAlive: true, Restored: true, SetupDone: true, LogTail: "[bootstrap] started tmux session 'job'."})
 		},
 	}
 
@@ -3094,7 +3146,7 @@ type bootstrapFailOnceClient struct {
 }
 
 func (b *bootstrapFailOnceClient) ExecPython(ctx context.Context, session, code string, timeoutSec int) colab.CmdResult {
-	if strings.Contains(code, "BOOTSTRAP_OK") {
+	if strings.Contains(code, "BOOTSTRAP_OK") || (strings.Contains(code, "COLAB_RUNNER_BOOTSTRAP=") && strings.Contains(code, "worker_b64")) {
 		return b.failBoot()
 	}
 	return b.fakeClient.ExecPython(ctx, session, code, timeoutSec)
@@ -3347,5 +3399,704 @@ func TestAttachIfRunningFreshNewRunOnIdleVMExecutesNewCmd(t *testing.T) {
 	}
 	if len(client.bootstrapScripts) != 1 {
 		t.Fatalf("expected new_job.py to be bootstrapped on warm VM (1 bootstrap), got %d\nlog:\n%s", len(client.bootstrapScripts), logBuf.String())
+	}
+}
+
+func TestDetachedBootstrapStreamsProgressAndHeartbeats(t *testing.T) {
+	now := time.Date(2026, 12, 12, 1, 0, 0, 0, time.UTC)
+	var observedStates []config.SessionState
+	var wdRef *Watchdog
+
+	client := &fakeClient{
+		existsQueue: []struct{ exists, uncertain bool }{{false, false}},
+		bootstrapOpHandlers: []func(string) colab.CmdResult{
+			// Start returns immediately in starting phase
+			func(string) colab.CmdResult {
+				return bootstrapOpOK(colab.BootstrapOpStatus{
+					RunID: "run-001", PID: 101, Phase: "starting", Detail: "preparing workdir",
+					LogBytes: 32, DiskTotalGB: 235.7, DiskUsedGB: 60.0, DiskFreeGB: 175.7,
+				})
+			},
+			// Poll 1: rclone_install
+			func(string) colab.CmdResult {
+				if st, err := wdRef.Store.LoadState(); err == nil && st != nil {
+					observedStates = append(observedStates, *st)
+				}
+				return bootstrapOpOK(colab.BootstrapOpStatus{
+					RunID: "run-001", PID: 101, Phase: "rclone_install", Detail: "installing static rclone",
+					LogBytes: 128, LogTail: "[bootstrap] installing static rclone...",
+					DiskTotalGB: 235.7, DiskUsedGB: 60.1, DiskFreeGB: 175.6,
+				})
+			},
+			// Poll 2: drive_restore streaming rclone stats
+			func(string) colab.CmdResult {
+				return bootstrapOpOK(colab.BootstrapOpStatus{
+					RunID: "run-001", PID: 101, Phase: "drive_restore",
+					LogBytes: 4096, LogTail: "Transferred: 4.2 GiB / 10.0 GiB, 42%, 120 MiB/s",
+					DiskTotalGB: 235.7, DiskUsedGB: 64.3, DiskFreeGB: 171.4,
+				})
+			},
+			// Poll 3: setup
+			func(string) colab.CmdResult {
+				return bootstrapOpOK(colab.BootstrapOpStatus{
+					RunID: "run-001", PID: 101, Phase: "setup", Detail: "running --setup command",
+					LogBytes: 8192, LogTail: "[bootstrap] running --setup command...",
+					DiskTotalGB: 235.7, DiskUsedGB: 68.0, DiskFreeGB: 167.7,
+				})
+			},
+			// Poll 4: done
+			func(string) colab.CmdResult {
+				if st, err := wdRef.Store.LoadState(); err == nil && st != nil {
+					observedStates = append(observedStates, *st)
+				}
+				return bootstrapOpOK(colab.BootstrapOpStatus{
+					RunID: "run-001", PID: 101, Phase: "done", JobAlive: true, SyncAlive: true,
+					Restored: true, SetupDone: true, SetupRan: true,
+					LogBytes: 9000, LogTail: "[bootstrap] started tmux session 'job'.",
+					LogExcerpt:  "[bootstrap] running --setup command...\n[bootstrap] started tmux session 'job'.",
+					DiskTotalGB: 235.7, DiskUsedGB: 68.0, DiskFreeGB: 167.7,
+				})
+			},
+		},
+		execHandlers: []func(string) colab.CmdResult{
+			func(string) colab.CmdResult {
+				return probeOK(colab.ProbeResult{Heartbeat: true, JobAlive: false, Restored: true, SetupDone: true, StatusRun: "run-001", ExitCode: intPtr(0)})
+			},
+		},
+	}
+
+	wd, _, logBuf := makeTestWatchdog(t, client, func(c *config.RunConfig) {
+		c.Setup = "uv pip install -q torch"
+	})
+	wdRef = wd
+	wd.NowFn = func() time.Time { return now }
+	wd.SleepFn = func(_ context.Context, d time.Duration) bool {
+		now = now.Add(d)
+		return true
+	}
+
+	rc, err := wd.Run(context.Background())
+	if err != nil || rc != 0 {
+		t.Fatalf("expected clean multi-phase detached bootstrap, got rc=%d err=%v\nlog:\n%s", rc, err, logBuf.String())
+	}
+	if client.newCalls != 1 || client.pollBootstrapCalls != 4 {
+		t.Fatalf("expected 1 VM and 4 bootstrap polls, got new=%d polls=%d", client.newCalls, client.pollBootstrapCalls)
+	}
+	if len(observedStates) < 2 {
+		t.Fatalf("expected observed mid-bootstrap states, got %d", len(observedStates))
+	}
+	if observedStates[0].Status != "bootstrapping" || observedStates[0].BootstrapPhase != "starting" || observedStates[0].LastHeartbeatAt == "" {
+		t.Fatalf("expected bootstrapping state with live heartbeat, got: %+v", observedStates[0])
+	}
+	if observedStates[1].BootstrapPhase != "setup" || observedStates[1].DiskFreeGB != 167.7 {
+		t.Fatalf("expected setup phase & disk metrics in state.json during bootstrap, got: %+v", observedStates[1])
+	}
+	finalState, _ := wd.Store.LoadState()
+	if finalState.BootstrapPhase != "" || finalState.BootstrapDetail != "" {
+		t.Fatalf("expected BootstrapPhase/Detail cleared after completion, got: %+v", finalState)
+	}
+	logs := logBuf.String()
+	for _, must := range []string{
+		"[bootstrap] phase=rclone_install",
+		"[bootstrap] phase=drive_restore",
+		"Transferred: 4.2 GiB / 10.0 GiB",
+		"[bootstrap] phase=setup",
+		"[bootstrap] phase=done",
+	} {
+		if !strings.Contains(logs, must) {
+			t.Fatalf("expected %q in watchdog log:\n%s", must, logs)
+		}
+	}
+}
+
+func TestDetachedBootstrapRecoversFromLauncherHangAndKernelRestart(t *testing.T) {
+	now := time.Date(2026, 12, 12, 1, 0, 0, 0, time.UTC)
+	var seenOpIDs []string
+	extractOpID := func(code string) string {
+		marker := `\"op_id\":\"`
+		idx := strings.Index(code, marker)
+		if idx < 0 {
+			return ""
+		}
+		rest := code[idx+len(marker):]
+		end := strings.Index(rest, `\"`)
+		if end < 0 {
+			return ""
+		}
+		return rest[:end]
+	}
+
+	client := &fakeClient{
+		existsQueue: []struct{ exists, uncertain bool }{
+			{false, false}, // initial findActiveColabSession
+			{true, false},  // SessionExists check after try 2 launcher timeout -> VM IS alive!
+		},
+		bootstrapOpHandlers: []func(string) colab.CmdResult{
+			// Try 1: exact signature of google-colab-cli 0.8.0 execution.py:225 prelude hang!
+			func(code string) colab.CmdResult {
+				seenOpIDs = append(seenOpIDs, extractOpID(code))
+				now = now.Add(75 * time.Second)
+				return colab.CmdResult{
+					ExitCode: -1,
+					Stderr:   "RuntimeError: Connection was lost.",
+					Err:      fmt.Errorf("command timed out after 1m15s: %w", context.DeadlineExceeded),
+				}
+			},
+			// Try 2: kernel still wedged -> triggers SessionExists + RestartKernel!
+			func(code string) colab.CmdResult {
+				seenOpIDs = append(seenOpIDs, extractOpID(code))
+				now = now.Add(75 * time.Second)
+				return colab.CmdResult{
+					ExitCode: -1,
+					Err:      fmt.Errorf("command timed out after 1m15s: %w", context.DeadlineExceeded),
+				}
+			},
+			// Try 3 (after kernel restart): succeeds immediately with the SAME idempotent op_id!
+			func(code string) colab.CmdResult {
+				seenOpIDs = append(seenOpIDs, extractOpID(code))
+				return bootstrapOpOK(colab.BootstrapOpStatus{
+					OpID: extractOpID(code), PID: 202, Phase: "done", JobAlive: true, SyncAlive: true,
+					Restored: true, SetupDone: true, LogTail: "[bootstrap] started tmux session 'job'.",
+				})
+			},
+		},
+		execHandlers: []func(string) colab.CmdResult{
+			func(string) colab.CmdResult {
+				return probeOK(colab.ProbeResult{Heartbeat: true, JobAlive: false, Restored: true, SetupDone: true, StatusRun: "run-001", ExitCode: intPtr(0)})
+			},
+		},
+	}
+
+	wd, _, logBuf := makeTestWatchdog(t, client, nil)
+	wd.NowFn = func() time.Time { return now }
+	wd.SleepFn = func(_ context.Context, d time.Duration) bool {
+		now = now.Add(d)
+		return true
+	}
+
+	rc, err := wd.Run(context.Background())
+	if err != nil || rc != 0 {
+		t.Fatalf("expected launcher hang + kernel restart recovery to succeed on same VM, got rc=%d err=%v\nlog:\n%s", rc, err, logBuf.String())
+	}
+	if client.newCalls != 1 {
+		t.Fatalf("expected 1 VM (no reprovision), got newCalls=%d", client.newCalls)
+	}
+	if client.restartKernelCalls != 1 {
+		t.Fatalf("expected 1 RestartKernel call on wedged live VM, got %d\nlog:\n%s", client.restartKernelCalls, logBuf.String())
+	}
+	if len(seenOpIDs) != 3 || seenOpIDs[0] == "" || seenOpIDs[0] != seenOpIDs[1] || seenOpIDs[1] != seenOpIDs[2] {
+		t.Fatalf("expected all 3 launcher retries to share identical idempotent op_id, got %v", seenOpIDs)
+	}
+}
+
+func TestDetachedBootstrapDetectsStallKillsAndRetriesOnSameVM(t *testing.T) {
+	now := time.Date(2026, 12, 12, 1, 0, 0, 0, time.UTC)
+	stallPolls := 0
+
+	var handlers []func(string) colab.CmdResult
+	// Attempt 1 start: enters rclone_install
+	handlers = append(handlers, func(string) colab.CmdResult {
+		return bootstrapOpOK(colab.BootstrapOpStatus{
+			RunID: "run-001", PID: 303, Phase: "rclone_install",
+			Detail: "installing static rclone", LogBytes: 64, LogMtimeNS: 1000,
+			LogTail: "[bootstrap] installing static rclone...",
+		})
+	})
+	// Next 30 polls (30 * 10s = 300s == 5m default stall timeout): completely frozen phase & log_bytes!
+	for i := 0; i < 30; i++ {
+		handlers = append(handlers, func(string) colab.CmdResult {
+			stallPolls++
+			return bootstrapOpOK(colab.BootstrapOpStatus{
+				RunID: "run-001", PID: 303, Phase: "rclone_install",
+				Detail: "installing static rclone", LogBytes: 64, LogMtimeNS: 1000,
+				LogTail: "[bootstrap] installing static rclone...",
+			})
+		})
+	}
+	// Attempt 2 start (on the SAME VM, with kill_prev_op=true!): succeeds cleanly!
+	handlers = append(handlers, func(code string) colab.CmdResult {
+		if !strings.Contains(code, `\"kill_prev_op\":true`) {
+			t.Errorf("expected retry attempt 2 to set kill_prev_op=true")
+		}
+		return bootstrapOpOK(colab.BootstrapOpStatus{
+			RunID: "run-001", PID: 404, Phase: "done", JobAlive: true, SyncAlive: true,
+			Restored: true, SetupDone: true, LogBytes: 512,
+			LogTail: "[bootstrap] started tmux session 'job'.",
+		})
+	})
+
+	client := &fakeClient{
+		existsQueue:         []struct{ exists, uncertain bool }{{false, false}},
+		bootstrapOpHandlers: handlers,
+		execHandlers: []func(string) colab.CmdResult{
+			func(string) colab.CmdResult {
+				return probeOK(colab.ProbeResult{Heartbeat: true, JobAlive: false, Restored: true, SetupDone: true, StatusRun: "run-001", ExitCode: intPtr(0)})
+			},
+		},
+	}
+
+	wd, _, logBuf := makeTestWatchdog(t, client, func(c *config.RunConfig) {
+		c.BootstrapTimeoutSec = 2400
+		c.BootstrapStallTimeoutSec = 300 // 5m stall detector
+	})
+	wd.NowFn = func() time.Time { return now }
+	wd.SleepFn = func(_ context.Context, d time.Duration) bool {
+		now = now.Add(d)
+		return true
+	}
+
+	rc, err := wd.Run(context.Background())
+	if err != nil || rc != 0 {
+		t.Fatalf("expected stall kill + same-VM retry to succeed well before 2400s, got rc=%d err=%v\nlog:\n%s", rc, err, logBuf.String())
+	}
+	if client.newCalls != 1 {
+		t.Fatalf("expected 1 VM (retry on SAME VM without reprovisioning!), got newCalls=%d", client.newCalls)
+	}
+	if client.killBootstrapCalls != 1 {
+		t.Fatalf("expected 1 BuildKillBootstrapOpPython call on stall, got %d", client.killBootstrapCalls)
+	}
+	if len(client.bootstrapScripts) != 2 {
+		t.Fatalf("expected 2 bootstrap start calls (stalled attempt 1 + clean attempt 2), got %d", len(client.bootstrapScripts))
+	}
+	if elapsed := now.Sub(time.Date(2026, 12, 12, 1, 0, 0, 0, time.UTC)); elapsed >= 10*time.Minute {
+		t.Fatalf("expected stall recovery in ~5m (not waiting out 2400s!), elapsed=%s", elapsed)
+	}
+	logs := logBuf.String()
+	if !strings.Contains(logs, `WARN: bootstrap stalled in phase="rclone_install"`) || !strings.Contains(logs, "retrying bootstrap cleanly on same VM") {
+		t.Fatalf("expected stall warning and same-VM retry log:\n%s", logs)
+	}
+}
+
+func TestWarmVMAdoptionMissingSetupMarkerForcesRerunSetup(t *testing.T) {
+	// Reproduces vector-draw-v5-art: adopting an existing live VM where prior bootstrap stalled
+	// before creating /content/work or /tmp/colab_runner_setup.sha256.
+	client := &fakeClient{
+		existsQueue: []struct{ exists, uncertain bool }{{true, false}},
+		gpuCheckFn: func(_ string) colab.CmdResult {
+			return colab.CmdResult{
+				ExitCode: 0,
+				Stdout:   `COLAB_RUNNER_GPU={"has_gpu":true,"name":"NVIDIA A100-SXM4-80GB","vram_mib":81920,"restored":false,"setup_done":false}` + "\n",
+			}
+		},
+		execHandlers: []func(string) colab.CmdResult{
+			func(string) colab.CmdResult {
+				return probeOK(colab.ProbeResult{Heartbeat: true, JobAlive: false, Restored: true, SetupDone: true, StatusRun: "run-001", ExitCode: intPtr(0)})
+			},
+		},
+	}
+
+	wd, _, logBuf := makeTestWatchdog(t, client, func(c *config.RunConfig) {
+		c.GPU = "A100:high-mem"
+		c.MinVRAMGB = 75
+		c.Setup = "uv pip install -q vllm"
+		c.RerunSetup = false
+	})
+
+	rc, err := wd.Run(context.Background())
+	if err != nil || rc != 0 {
+		t.Fatalf("expected warm adoption with missing markers to run full bootstrap & setup, got rc=%d err=%v\nlog:\n%s", rc, err, logBuf.String())
+	}
+	if client.newCalls != 0 {
+		t.Fatalf("expected adoption of existing VM with 0 colab new calls, got %d", client.newCalls)
+	}
+	if len(client.bootstrapScripts) != 1 {
+		t.Fatalf("expected 1 bootstrap script, got %d", len(client.bootstrapScripts))
+	}
+	boot := client.bootstrapScripts[0]
+	if !strings.Contains(boot, `\"warm_reuse\":false`) {
+		t.Fatalf("expected warm_reuse=false when restored.ok is missing on adopted VM")
+	}
+	if !strings.Contains(boot, `\"rerun_setup\":true`) {
+		t.Fatalf("expected rerun_setup=true when /tmp/colab_runner_setup.sha256 is missing on adopted VM")
+	}
+	logs := logBuf.String()
+	if strings.Contains(logs, "rerun_setup=false") {
+		t.Fatalf("must NEVER log misleading rerun_setup=false when setup marker is missing on adopted VM:\n%s", logs)
+	}
+	if !strings.Contains(logs, "adopted VM is missing restore marker") || !strings.Contains(logs, "adopted VM is missing setup marker") {
+		t.Fatalf("expected explicit missing-marker logs:\n%s", logs)
+	}
+}
+
+func TestDetachedBootstrapLocalOfflineDoesNotFalseTriggerStall(t *testing.T) {
+	now := time.Date(2026, 12, 12, 1, 0, 0, 0, time.UTC)
+
+	var handlers []func(string) colab.CmdResult
+	handlers = append(handlers, func(string) colab.CmdResult {
+		return bootstrapOpOK(colab.BootstrapOpStatus{
+			RunID: "run-001", PID: 505, Phase: "setup", LogBytes: 128,
+			LogTail: "[bootstrap] running --setup command...",
+		})
+	})
+	// Simulate 40 polls (400s > 300s stall timeout!) of local Mac DNS/Wi-Fi offline!
+	for i := 0; i < 40; i++ {
+		handlers = append(handlers, func(string) colab.CmdResult {
+			return colab.CmdResult{
+				ExitCode: 1,
+				Stderr:   "gaierror: [Errno 8] nodename nor servname provided, or not known",
+			}
+		})
+	}
+	// Wi-Fi returns: remote detached bootstrap finished cleanly while Mac was offline!
+	handlers = append(handlers, func(string) colab.CmdResult {
+		return bootstrapOpOK(colab.BootstrapOpStatus{
+			RunID: "run-001", PID: 505, Phase: "done", JobAlive: true, SyncAlive: true,
+			Restored: true, SetupDone: true, LogBytes: 1024,
+			LogTail: "[bootstrap] started tmux session 'job'.",
+		})
+	})
+
+	client := &fakeClient{
+		existsQueue:         []struct{ exists, uncertain bool }{{false, false}},
+		bootstrapOpHandlers: handlers,
+		execHandlers: []func(string) colab.CmdResult{
+			func(string) colab.CmdResult {
+				return probeOK(colab.ProbeResult{Heartbeat: true, JobAlive: false, Restored: true, SetupDone: true, StatusRun: "run-001", ExitCode: intPtr(0)})
+			},
+		},
+	}
+
+	wd, _, logBuf := makeTestWatchdog(t, client, func(c *config.RunConfig) {
+		c.BootstrapTimeoutSec = 1200
+		c.BootstrapStallTimeoutSec = 300
+	})
+	wd.NowFn = func() time.Time { return now }
+	wd.SleepFn = func(_ context.Context, d time.Duration) bool {
+		now = now.Add(d)
+		return true
+	}
+
+	rc, err := wd.Run(context.Background())
+	if err != nil || rc != 0 {
+		t.Fatalf("expected local offline during bootstrap to wait without false stall kill, got rc=%d err=%v\nlog:\n%s", rc, err, logBuf.String())
+	}
+	if client.killBootstrapCalls != 0 || len(client.bootstrapScripts) != 1 || client.newCalls != 1 {
+		t.Fatalf("must NEVER kill/re-bootstrap/reprovision due to local Wi-Fi outage: kills=%d boots=%d news=%d",
+			client.killBootstrapCalls, len(client.bootstrapScripts), client.newCalls)
+	}
+}
+
+func TestDetachedBootstrapKillRaceWithJobLaunchTreatsAsSuccess(t *testing.T) {
+	// H1 regression: overall timeout fires right as the remote worker finished launching tmux 'job'.
+	// BuildKillBootstrapOpPython reports phase=done & job_alive=true & launched_run_id=run-001 ->
+	// watchdog must treat it as SUCCESS instead of returning failure while A100 trains unsupervised!
+	now := time.Date(2026, 12, 12, 1, 0, 0, 0, time.UTC)
+	var handlers []func(string) colab.CmdResult
+	handlers = append(handlers, func(string) colab.CmdResult {
+		return bootstrapOpOK(colab.BootstrapOpStatus{
+			RunID: "run-001", PID: 601, Phase: "launch_tmux", LogBytes: 512,
+		})
+	})
+	// Advance past 60s overall timeout on poll 6!
+	for i := 0; i < 6; i++ {
+		handlers = append(handlers, func(string) colab.CmdResult {
+			return bootstrapOpOK(colab.BootstrapOpStatus{
+				RunID: "run-001", PID: 601, Phase: "launch_tmux", LogBytes: 512 + int64(i*16),
+			})
+		})
+	}
+
+	client := &fakeClient{
+		existsQueue:         []struct{ exists, uncertain bool }{{false, false}},
+		bootstrapOpHandlers: handlers,
+		killBootstrapFn: func(string) colab.CmdResult {
+			return colab.CmdResult{
+				ExitCode: 0,
+				Stdout:   `COLAB_RUNNER_BOOTSTRAP_KILL={"killed":false,"pid":601,"phase":"done","job_alive":true,"restored":true,"setup_done":true,"launched_run_id":"run-001"}` + "\n",
+			}
+		},
+		execHandlers: []func(string) colab.CmdResult{
+			func(string) colab.CmdResult {
+				return probeOK(colab.ProbeResult{Heartbeat: true, JobAlive: false, Restored: true, SetupDone: true, StatusRun: "run-001", ExitCode: intPtr(0)})
+			},
+		},
+	}
+
+	wd, _, logBuf := makeTestWatchdog(t, client, func(c *config.RunConfig) {
+		c.BootstrapTimeoutSec = 60
+		c.BootstrapStallTimeoutSec = 300
+	})
+	wd.NowFn = func() time.Time { return now }
+	wd.SleepFn = func(_ context.Context, d time.Duration) bool {
+		now = now.Add(d)
+		return true
+	}
+
+	rc, err := wd.Run(context.Background())
+	if err != nil || rc != 0 {
+		t.Fatalf("expected H1 launch/kill race to be treated as success, got rc=%d err=%v\nlog:\n%s", rc, err, logBuf.String())
+	}
+	if client.killBootstrapCalls != 1 {
+		t.Fatalf("expected 1 kill check call, got %d", client.killBootstrapCalls)
+	}
+	if !strings.Contains(logBuf.String(), "finished launching job (run_id=run-001) right as kill/timeout fired") {
+		t.Fatalf("expected H1 recovery log:\n%s", logBuf.String())
+	}
+}
+
+func TestDetachedBootstrapQuietSetupActivityNotKilledAndHungZeroRateRcloneCaught(t *testing.T) {
+	// H2 Part 1: Quiet `uv pip install -q` produces 0 new log bytes for 7 minutes (420s > 300s stall),
+	// BUT process-group CPU ticks / IO bytes advance each poll -> MUST NOT be killed!
+	now := time.Date(2026, 12, 12, 1, 0, 0, 0, time.UTC)
+	var quietHandlers []func(string) colab.CmdResult
+	quietHandlers = append(quietHandlers, func(string) colab.CmdResult {
+		return bootstrapOpOK(colab.BootstrapOpStatus{
+			RunID: "run-001", PID: 701, Phase: "setup", LogBytes: 100, ProcCPUTicks: 10, ProcIOBytes: 10000,
+			LogTail: "[bootstrap] running --setup command...",
+		})
+	})
+	for i := 1; i <= 42; i++ {
+		tick := int64(10 + i*25)
+		ioB := int64(10000 + i*100000)
+		quietHandlers = append(quietHandlers, func(string) colab.CmdResult {
+			return bootstrapOpOK(colab.BootstrapOpStatus{
+				RunID: "run-001", PID: 701, Phase: "setup", LogBytes: 100, ProcCPUTicks: tick, ProcIOBytes: ioB,
+				LogTail: "[bootstrap] running --setup command...",
+			})
+		})
+	}
+	quietHandlers = append(quietHandlers, func(string) colab.CmdResult {
+		return bootstrapOpOK(colab.BootstrapOpStatus{
+			RunID: "run-001", PID: 701, Phase: "done", JobAlive: true, Restored: true, SetupDone: true, SetupRan: true,
+		})
+	})
+
+	c1 := &fakeClient{
+		existsQueue:         []struct{ exists, uncertain bool }{{false, false}},
+		bootstrapOpHandlers: quietHandlers,
+		execHandlers: []func(string) colab.CmdResult{
+			func(string) colab.CmdResult {
+				return probeOK(colab.ProbeResult{Heartbeat: true, JobAlive: false, Restored: true, SetupDone: true, StatusRun: "run-001", ExitCode: intPtr(0)})
+			},
+		},
+	}
+	wd1, _, log1 := makeTestWatchdog(t, c1, func(c *config.RunConfig) {
+		c.BootstrapTimeoutSec = 1200
+		c.BootstrapStallTimeoutSec = 300
+	})
+	wd1.NowFn = func() time.Time { return now }
+	wd1.SleepFn = func(_ context.Context, d time.Duration) bool {
+		now = now.Add(d)
+		return true
+	}
+	if rc, err := wd1.Run(context.Background()); err != nil || rc != 0 {
+		t.Fatalf("quiet active setup must NOT be killed: rc=%d err=%v\nlog:\n%s", rc, err, log1.String())
+	}
+	if c1.killBootstrapCalls != 0 || len(c1.bootstrapScripts) != 1 {
+		t.Fatalf("expected 0 kills and 1 bootstrap for active quiet setup, got kills=%d boots=%d", c1.killBootstrapCalls, len(c1.bootstrapScripts))
+	}
+
+	// H2 Part 2: Hung rclone in drive_restore emits `Transferred: 0 B / 10 GiB, 0%, 0 B/s, ETA -` every 10s
+	// (so log_bytes & log_mtime_ns KEEP growing!), yet 0 bytes transfer -> MUST trigger stall kill at 5m!
+	now2 := time.Date(2026, 12, 12, 2, 0, 0, 0, time.UTC)
+	var rcloneHandlers []func(string) colab.CmdResult
+	rcloneHandlers = append(rcloneHandlers, func(string) colab.CmdResult {
+		return bootstrapOpOK(colab.BootstrapOpStatus{
+			RunID: "run-001", PID: 702, Phase: "drive_restore", LogBytes: 100, LogMtimeNS: 1000,
+			LogTail: "Transferred: 0 B / 10 GiB, 0%, 0 B/s, ETA -",
+		})
+	})
+	for i := 1; i <= 30; i++ {
+		lb := int64(100 + i*60)
+		mt := int64(1000 + i*1000)
+		rcloneHandlers = append(rcloneHandlers, func(string) colab.CmdResult {
+			return bootstrapOpOK(colab.BootstrapOpStatus{
+				RunID: "run-001", PID: 702, Phase: "drive_restore", LogBytes: lb, LogMtimeNS: mt,
+				LogTail: "Transferred: 0 B / 10 GiB, 0%, 0 B/s, ETA -",
+			})
+		})
+	}
+	// Retry attempt 2 succeeds cleanly!
+	rcloneHandlers = append(rcloneHandlers, func(string) colab.CmdResult {
+		return bootstrapOpOK(colab.BootstrapOpStatus{
+			RunID: "run-001", PID: 703, Phase: "done", JobAlive: true, Restored: true, SetupDone: true,
+		})
+	})
+
+	c2 := &fakeClient{
+		existsQueue:         []struct{ exists, uncertain bool }{{false, false}},
+		bootstrapOpHandlers: rcloneHandlers,
+		execHandlers: []func(string) colab.CmdResult{
+			func(string) colab.CmdResult {
+				return probeOK(colab.ProbeResult{Heartbeat: true, JobAlive: false, Restored: true, SetupDone: true, StatusRun: "run-001", ExitCode: intPtr(0)})
+			},
+		},
+	}
+	wd2, _, log2 := makeTestWatchdog(t, c2, func(c *config.RunConfig) {
+		c.BootstrapTimeoutSec = 2400
+		c.BootstrapStallTimeoutSec = 300
+	})
+	wd2.NowFn = func() time.Time { return now2 }
+	wd2.SleepFn = func(_ context.Context, d time.Duration) bool {
+		now2 = now2.Add(d)
+		return true
+	}
+	if rc, err := wd2.Run(context.Background()); err != nil || rc != 0 {
+		t.Fatalf("hung 0 B/s rclone should stall-kill & recover on same VM: rc=%d err=%v\nlog:\n%s", rc, err, log2.String())
+	}
+	if c2.killBootstrapCalls != 1 || len(c2.bootstrapScripts) != 2 || c2.newCalls != 1 {
+		t.Fatalf("expected 1 kill, 2 bootstrap starts, 1 VM for hung 0 B/s rclone; got kills=%d boots=%d news=%d",
+			c2.killBootstrapCalls, len(c2.bootstrapScripts), c2.newCalls)
+	}
+}
+
+func TestDetachedBootstrapStallClockPausedDuringFailingPolls(t *testing.T) {
+	// M2 regression: 6 consecutive failing polls consume 6 minutes (> 5m stall timeout) while
+	// the Jupyter kernel is temporarily wedged. Poll 7 succeeds -> stall clock MUST exclude
+	// the failed-poll downtime and NOT kill the healthy remote worker!
+	now := time.Date(2026, 12, 12, 1, 0, 0, 0, time.UTC)
+	var handlers []func(string) colab.CmdResult
+	handlers = append(handlers, func(string) colab.CmdResult {
+		return bootstrapOpOK(colab.BootstrapOpStatus{
+			RunID: "run-001", PID: 801, Phase: "setup", LogBytes: 128,
+		})
+	})
+	for i := 0; i < 6; i++ {
+		handlers = append(handlers, func(string) colab.CmdResult {
+			now = now.Add(60 * time.Second) // each wedged kernel poll took 60s (6 * 60s = 6m > 5m!)
+			return colab.CmdResult{ExitCode: 1, Stderr: "RuntimeError: Connection was lost."}
+		})
+	}
+	// Poll 7 succeeds with same snapshot (no progress yet, only 10s of real healthy poll elapsed),
+	// then Poll 8 completes!
+	handlers = append(handlers, func(string) colab.CmdResult {
+		return bootstrapOpOK(colab.BootstrapOpStatus{
+			RunID: "run-001", PID: 801, Phase: "setup", LogBytes: 128,
+		})
+	})
+	handlers = append(handlers, func(string) colab.CmdResult {
+		return bootstrapOpOK(colab.BootstrapOpStatus{
+			RunID: "run-001", PID: 801, Phase: "done", JobAlive: true, Restored: true, SetupDone: true,
+		})
+	})
+
+	client := &fakeClient{
+		existsQueue: []struct{ exists, uncertain bool }{
+			{false, false}, // initial findActiveColabSession
+			{true, false},  // SessionExists on poll failure 3
+			{true, false},  // SessionExists on poll failure 4 (triggers RestartKernel)
+			{true, false},  // SessionExists on poll failure 5
+			{true, false},  // SessionExists on poll failure 6
+		},
+		bootstrapOpHandlers: handlers,
+		execHandlers: []func(string) colab.CmdResult{
+			func(string) colab.CmdResult {
+				return probeOK(colab.ProbeResult{Heartbeat: true, JobAlive: false, Restored: true, SetupDone: true, StatusRun: "run-001", ExitCode: intPtr(0)})
+			},
+		},
+	}
+
+	wd, _, logBuf := makeTestWatchdog(t, client, func(c *config.RunConfig) {
+		c.BootstrapTimeoutSec = 1800
+		c.BootstrapStallTimeoutSec = 300
+	})
+	wd.NowFn = func() time.Time { return now }
+	wd.SleepFn = func(_ context.Context, d time.Duration) bool {
+		now = now.Add(d)
+		return true
+	}
+
+	rc, err := wd.Run(context.Background())
+	if err != nil || rc != 0 {
+		t.Fatalf("expected healthy worker to survive temporary poll failures without stall kill, got rc=%d err=%v\nlog:\n%s", rc, err, logBuf.String())
+	}
+	if client.killBootstrapCalls != 0 {
+		t.Fatalf("must NOT kill worker due to failed-poll downtime (M2); kills=%d", client.killBootstrapCalls)
+	}
+	if client.restartKernelCalls != 1 {
+		t.Fatalf("expected 1 RestartKernel on poll failure 4, got %d", client.restartKernelCalls)
+	}
+}
+
+func TestDetachedBootstrapLocalOfflineDoesNotStopLiveVM(t *testing.T) {
+	// M3 regression: freshly acquired VM hits local DNS offline during bootstrap start AND
+	// SessionExists is uncertain AND stderr mentions requests/sessions.py + marker not found ->
+	// ProvisionAndLaunch MUST return ErrLocalNetworkOffline and NEVER call StopSession on live VM!
+	client := &fakeClient{
+		existsQueue: []struct{ exists, uncertain bool }{
+			{false, false}, // initial findActiveColabSession -> acquire fresh VM
+			{false, true},  // SessionExists uncertain (should not even be needed if returning early!)
+		},
+		bootstrapOpHandlers: []func(string) colab.CmdResult{
+			func(string) colab.CmdResult {
+				return colab.CmdResult{ExitCode: 1, Stderr: "requests/sessions.py: gaierror: [Errno 8] nodename nor servname provided"}
+			},
+			func(string) colab.CmdResult {
+				return colab.CmdResult{ExitCode: 1, Stderr: "requests/sessions.py: gaierror: [Errno 8] nodename nor servname provided"}
+			},
+			func(string) colab.CmdResult {
+				return colab.CmdResult{ExitCode: 1, Stderr: "requests/sessions.py: gaierror: [Errno 8] nodename nor servname provided"}
+			},
+		},
+	}
+
+	wd, _, logBuf := makeTestWatchdog(t, client, nil)
+	rc, err := wd.Run(context.Background())
+	if rc != 1 || !errors.Is(err, ErrLocalNetworkOffline) {
+		t.Fatalf("expected ErrLocalNetworkOffline, got rc=%d err=%v\nlog:\n%s", rc, err, logBuf.String())
+	}
+	if client.stopCalls != 0 {
+		t.Fatalf("M3 violation: must NEVER call StopSession on live VM during local network outage; stopCalls=%d", client.stopCalls)
+	}
+	if client.newCalls != 1 {
+		t.Fatalf("expected only 1 VM acquisition (no duplicate allocation), got %d", client.newCalls)
+	}
+}
+
+func TestDetachedBootstrapAdoptsExistingSameRunWorkerAndIgnoresExecLockBusy(t *testing.T) {
+	// M1 + L5 regression: start returns an already-running op for the same run_id ("op-adopted"),
+	// then polls hit local ErrExecLockBusy 10 times (must NOT abort or restart kernel!), then finish!
+	now := time.Date(2026, 12, 12, 1, 0, 0, 0, time.UTC)
+	var sawAdoptedPoll bool
+	var handlers []func(string) colab.CmdResult
+	handlers = append(handlers, func(string) colab.CmdResult {
+		return bootstrapOpOK(colab.BootstrapOpStatus{
+			OpID: "op-adopted-999", RunID: "run-001", PID: 909, Phase: "setup", LogBytes: 256,
+		})
+	})
+	for i := 0; i < 10; i++ {
+		handlers = append(handlers, func(code string) colab.CmdResult {
+			if strings.Contains(code, `"op-adopted-999"`) {
+				sawAdoptedPoll = true
+			}
+			return colab.CmdResult{ExitCode: -1, Err: colab.ErrExecLockBusy, Stderr: colab.ErrExecLockBusy.Error()}
+		})
+	}
+	handlers = append(handlers, func(code string) colab.CmdResult {
+		if !strings.Contains(code, `"op-adopted-999"`) {
+			t.Errorf("expected poll script to poll adopted op_id op-adopted-999")
+		}
+		return bootstrapOpOK(colab.BootstrapOpStatus{
+			OpID: "op-adopted-999", RunID: "run-001", PID: 909, Phase: "done", JobAlive: true, Restored: true, SetupDone: true,
+		})
+	})
+
+	client := &fakeClient{
+		existsQueue:         []struct{ exists, uncertain bool }{{false, false}},
+		bootstrapOpHandlers: handlers,
+		execHandlers: []func(string) colab.CmdResult{
+			func(string) colab.CmdResult {
+				return probeOK(colab.ProbeResult{Heartbeat: true, JobAlive: false, Restored: true, SetupDone: true, StatusRun: "run-001", ExitCode: intPtr(0)})
+			},
+		},
+	}
+
+	wd, _, logBuf := makeTestWatchdog(t, client, nil)
+	wd.NowFn = func() time.Time { return now }
+	wd.SleepFn = func(_ context.Context, d time.Duration) bool {
+		now = now.Add(d)
+		return true
+	}
+
+	rc, err := wd.Run(context.Background())
+	if err != nil || rc != 0 {
+		t.Fatalf("expected adopted op + ErrExecLockBusy tolerance to succeed, got rc=%d err=%v\nlog:\n%s", rc, err, logBuf.String())
+	}
+	if !sawAdoptedPoll {
+		t.Fatalf("expected poll script to target adopted op_id op-adopted-999")
+	}
+	if client.restartKernelCalls != 0 || client.killBootstrapCalls != 0 {
+		t.Fatalf("ErrExecLockBusy must NOT trigger kernel restart or stall kill; restarts=%d kills=%d",
+			client.restartKernelCalls, client.killBootstrapCalls)
 	}
 }

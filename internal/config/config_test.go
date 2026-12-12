@@ -538,3 +538,23 @@ func TestValidateSessionNameAndWatchdogFlockLiveness(t *testing.T) {
 		t.Fatalf("expected IsWatchdogAlive=false once watchdog.lock is released even if watchdog.pid matches a live PID; got pid=%d", pid)
 	}
 }
+
+func TestBootstrapStallTimeoutNormalization(t *testing.T) {
+	cfg := &RunConfig{Session: "s1", Cmd: "echo ok"}
+	cfg.Normalize()
+	if cfg.BootstrapStallTimeoutSec != DefaultBootstrapStallTimeout {
+		t.Fatalf("default BootstrapStallTimeoutSec = %d, want %d", cfg.BootstrapStallTimeoutSec, DefaultBootstrapStallTimeout)
+	}
+
+	custom := &RunConfig{Session: "s2", Cmd: "echo ok", BootstrapStallTimeoutSec: 180}
+	custom.Normalize()
+	if custom.BootstrapStallTimeoutSec != 180 {
+		t.Fatalf("custom BootstrapStallTimeoutSec = %d, want 180", custom.BootstrapStallTimeoutSec)
+	}
+
+	disabled := &RunConfig{Session: "s3", Cmd: "echo ok", BootstrapStallTimeoutDisabled: true}
+	disabled.Normalize()
+	if disabled.BootstrapStallTimeoutSec != 0 || !disabled.BootstrapStallTimeoutDisabled {
+		t.Fatalf("disabled stall timeout = (%d, %v), want (0, true)", disabled.BootstrapStallTimeoutSec, disabled.BootstrapStallTimeoutDisabled)
+	}
+}

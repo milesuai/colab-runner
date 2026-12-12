@@ -15,6 +15,7 @@ type ProbeResult struct {
 	JobAlive    bool    `json:"job_alive"`
 	SyncAlive   bool    `json:"sync_alive"`
 	Restored    bool    `json:"restored"`
+	SetupDone   bool    `json:"setup_done,omitempty"`
 	StatusRun   string  `json:"status_run_id"`
 	ExitCode    *int    `json:"exit_code"`
 	FinishedAt  string  `json:"finished_at"`
@@ -59,13 +60,61 @@ type StopOpStatus struct {
 	DiskFreeGB  float64 `json:"disk_free_gb,omitempty"`
 }
 
-// BootstrapOptions controls how BuildBootstrapPythonWithOptions configures a fresh or warm VM.
+// BootstrapOptions controls how BuildBootstrapPythonWithOptions and BuildStartBootstrapOpPython
+// configure a fresh or warm VM.
 type BootstrapOptions struct {
+	OpID               string // unique operation ID for detached bootstrap worker (idempotent across retries)
+	KillPrevOp         bool   // terminate any previous in-flight detached bootstrap worker before starting
 	RcloneConfUploaded bool
 	WarmReuse          bool   // true when reusing an already-restored live VM
 	HasNewCode         bool   // true when a new code.tar.gz was uploaded for this job
 	RerunSetup         bool   // force running --setup even if unchanged on a warm VM
 	JobLogFile         string // e.g. "job-001.log" under .colab-runner/logs/ (empty => legacy job.log)
+}
+
+// BootstrapOpStatus is returned by BuildStartBootstrapOpPython and BuildPollBootstrapOpPython.
+type BootstrapOpStatus struct {
+	OpID          string  `json:"op_id"`
+	RunID         string  `json:"run_id,omitempty"`
+	LaunchedRunID string  `json:"launched_run_id,omitempty"`
+	PID           int     `json:"pid,omitempty"`
+	PGID          int     `json:"pgid,omitempty"`
+	Phase         string  `json:"phase"` // starting, rclone_install, drive_restore, unpack_code, write_scripts, setup, launch_tmux, done, error, killed
+	Detail        string  `json:"detail,omitempty"`
+	Error         string  `json:"error,omitempty"`
+	ExitCode      int     `json:"rc,omitempty"`
+	WarmReuse     bool    `json:"warm_reuse,omitempty"`
+	Restored      bool    `json:"restored,omitempty"`
+	SetupDone     bool    `json:"setup_done,omitempty"`
+	SetupRan      bool    `json:"setup_ran,omitempty"`
+	JobAlive      bool    `json:"job_alive"`
+	SyncAlive     bool    `json:"sync_alive"`
+	StartedAt     string  `json:"started_at,omitempty"`
+	UpdatedAt     string  `json:"updated_at,omitempty"`
+	FinishedAt    string  `json:"finished_at,omitempty"`
+	LogBytes      int64   `json:"log_bytes,omitempty"`
+	LogMtimeNS    int64   `json:"log_mtime_ns,omitempty"`
+	LogTail       string  `json:"log_tail,omitempty"`
+	LogExcerpt    string  `json:"log_excerpt,omitempty"`
+	ProcCPUTicks  int64   `json:"proc_cpu_ticks,omitempty"`
+	ProcIOBytes   int64   `json:"proc_io_bytes,omitempty"`
+	DiskTotalGB   float64 `json:"disk_total_gb,omitempty"`
+	DiskUsedGB    float64 `json:"disk_used_gb,omitempty"`
+	DiskFreeGB    float64 `json:"disk_free_gb,omitempty"`
+}
+
+// BootstrapKillResult is returned by BuildKillBootstrapOpPython.
+type BootstrapKillResult struct {
+	Killed        bool   `json:"killed"`
+	PID           int    `json:"pid,omitempty"`
+	PGID          int    `json:"pgid,omitempty"`
+	OpID          string `json:"op_id,omitempty"`
+	RunID         string `json:"run_id,omitempty"`
+	Phase         string `json:"phase,omitempty"`
+	JobAlive      bool   `json:"job_alive"`
+	Restored      bool   `json:"restored"`
+	SetupDone     bool   `json:"setup_done"`
+	LaunchedRunID string `json:"launched_run_id,omitempty"`
 }
 
 func b64(s string) string {
@@ -352,13 +401,17 @@ if not P["no_drive_sync"]:
         dst_dir = Path("/root/.config/rclone")
         dst_dir.mkdir(parents=True, exist_ok=True)
         dst = dst_dir / "rclone.conf"
-        shutil.move(str(src), str(dst))
-        os.chmod(dst, 0o600)
+        if src.exists():
+            shutil.move(str(src), str(dst))
+            os.chmod(dst, 0o600)
+        elif not dst.exists():
+            raise RuntimeError("rclone config missing at /content/.colab_runner_rclone.conf and /root/.config/rclone/rclone.conf")
 
     if not shutil.which("rclone"):
         print("[bootstrap] installing static rclone...", flush=True)
         sh(
-            "curl -fsSL https://downloads.rclone.org/rclone-current-linux-amd64.zip -o /tmp/rclone.zip && "
+            "curl -fsSL --connect-timeout 20 --max-time 120 --retry 3 --retry-delay 3 "
+            "https://downloads.rclone.org/rclone-current-linux-amd64.zip -o /tmp/rclone.zip && "
             "unzip -q -j /tmp/rclone.zip '*/rclone' -d /usr/local/bin && "
             "chmod +x /usr/local/bin/rclone && rm -f /tmp/rclone.zip"
         )
@@ -374,7 +427,9 @@ if not P["no_drive_sync"]:
             sh(
                 f"rclone copy {json.dumps(remote)} {json.dumps(str(workdir))} "
                 "--exclude '/.colab-runner/code.tar.gz' "
-                "--transfers 16 --checkers 16 --fast-list --multi-thread-streams 4 --buffer-size 64M"
+                "--transfers 16 --checkers 16 --fast-list --multi-thread-streams 4 --buffer-size 64M "
+                "--contimeout 30s --timeout 2m --low-level-retries 3 --retries 2 "
+                "--stats 10s --stats-one-line -v"
             )
         else:
             print(f"[bootstrap] remote {remote} does not exist yet (starting fresh workdir).", flush=True)
@@ -382,7 +437,11 @@ if not P["no_drive_sync"]:
     def unpack_drive_code():
         if subprocess.run(["rclone", "lsf", code_remote], capture_output=True, text=True).returncode == 0:
             print(f"[bootstrap] downloading & unpacking code archive {code_remote}...", flush=True)
-            sh(f"rclone copyto {json.dumps(code_remote)} {json.dumps(str(code_tmp))}")
+            sh(
+                f"rclone copyto {json.dumps(code_remote)} {json.dumps(str(code_tmp))} "
+                "--contimeout 30s --timeout 2m --low-level-retries 3 --retries 2 "
+                "--stats 10s --stats-one-line -v"
+            )
             count = unpack_tarball(code_tmp)
             code_tmp.unlink(missing_ok=True)
             print(f"[bootstrap] unpacked {count} archived files into {workdir}.", flush=True)
@@ -402,7 +461,7 @@ if not P["no_drive_sync"]:
             restore_from_drive()
 else:
     direct_code = Path("/content/.colab_runner_code.tar.gz")
-    if direct_code.exists():
+    if P["has_new_code"] and direct_code.exists():
         count = unpack_tarball(direct_code)
         direct_code.unlink(missing_ok=True)
         print(f"[bootstrap] unpacked {count} uploaded code files into {workdir}.", flush=True)
@@ -495,7 +554,7 @@ func BuildProbePythonForLog(workdir string, tailLines int, logFile string) strin
 	if tailLines <= 0 {
 		tailLines = 20
 	}
-	return fmt.Sprintf(`import json, shutil, subprocess
+	return fmt.Sprintf(`import json, os, shutil, subprocess
 from pathlib import Path
 
 workdir = Path(%q)
@@ -574,6 +633,7 @@ print("COLAB_RUNNER_PROBE=" + json.dumps({
     "job_alive": tmux_alive("job"),
     "sync_alive": tmux_alive("sync"),
     "restored": (meta / "restored.ok").exists(),
+    "setup_done": Path(os.environ.get("COLAB_RUNNER_SETUP_MARKER", "/tmp/colab_runner_setup.sha256")).exists(),
     "status_run_id": status.get("run_id", ""),
     "exit_code": status.get("exit_code"),
     "finished_at": status.get("finished_at", ""),
@@ -774,7 +834,12 @@ def is_superseded():
         return False
     try:
         cur = json.loads(state_path.read_text(encoding="utf-8"))
-        return bool(cur.get("op_id")) and cur.get("op_id") != op_id
+        cur_op = cur.get("op_id")
+        if bool(cur_op) and cur_op != op_id:
+            return True
+        if cur_op == op_id and cur.get("phase") == "killed":
+            return True
+        return False
     except Exception:
         return False
 
@@ -888,6 +953,51 @@ try:
         subprocess.run(["tmux", "kill-session", "-t", "sync"], capture_output=True)
 
     if P.get("stop_job"):
+        # Terminate any in-flight detached bootstrap worker so stop/replace/cancel never races with a pending launch.
+        boot_state_path = Path(os.environ.get("COLAB_RUNNER_BOOTSTRAP_DIR", "/tmp")) / "colab-runner-bootstrap.json"
+        if boot_state_path.exists():
+            try:
+                bst = json.loads(boot_state_path.read_text(encoding="utf-8"))
+                if bst.get("phase") not in ("done", "error", "killed"):
+                    bpid = int(bst.get("pid") or 0)
+                    bpgid = int(bst.get("pgid") or bpid)
+                    is_worker = bpid > 1 and bpid != my_pid
+                    cmd_p = Path(f"/proc/{bpid}/cmdline")
+                    if is_worker and cmd_p.exists():
+                        try:
+                            is_worker = "colab-runner-bootstrap-worker" in cmd_p.read_bytes().decode("utf-8", errors="ignore")
+                        except Exception:
+                            pass
+                    if is_worker:
+                        for sig in (signal.SIGTERM, signal.SIGKILL):
+                            if bpgid > 1 and bpgid != my_pgid:
+                                try:
+                                    os.killpg(bpgid, sig)
+                                except Exception:
+                                    pass
+                            try:
+                                os.kill(bpid, sig)
+                            except Exception:
+                                pass
+                            if sig == signal.SIGTERM:
+                                for _ in range(15):
+                                    try:
+                                        os.kill(bpid, 0)
+                                        time.sleep(0.1)
+                                    except Exception:
+                                        break
+                        try:
+                            bst2 = json.loads(boot_state_path.read_text(encoding="utf-8"))
+                            if bst2.get("op_id") == bst.get("op_id") and bst2.get("phase") not in ("done", "error", "killed"):
+                                bst2["phase"] = "killed"
+                                bst2["detail"] = f"cancelled by stop op ({op_id})"
+                                tmpb = Path(f"{boot_state_path}.stop.tmp")
+                                tmpb.write_text(json.dumps(bst2), encoding="utf-8")
+                                os.replace(tmpb, boot_state_path)
+                        except Exception:
+                            pass
+            except Exception:
+                pass
         if tmux_alive("job"):
             skip_trap_path.write_text(op_id + "\n", encoding="utf-8")
             try:
@@ -1280,17 +1390,1035 @@ func pyBool(b bool) string {
 	return "False"
 }
 
-// GPUInfo is returned by BuildGPUCheckPython right after `colab new` (or live VM attach)
-// to verify Colab actually gave us the requested GPU / minimum VRAM (e.g. 80GB vs 40GB A100).
-type GPUInfo struct {
-	HasGPU  bool    `json:"has_gpu"`
-	Name    string  `json:"name"`
-	VRAMMiB float64 `json:"vram_mib"`
+const bootstrapWorkerPython = `import base64, datetime, glob, hashlib, json, os, shutil, subprocess, sys, tarfile
+from pathlib import Path
+
+P = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+op_id = P["op_id"]
+state_dir = Path(os.environ.get("COLAB_RUNNER_BOOTSTRAP_DIR", "/tmp"))
+state_path = state_dir / "colab-runner-bootstrap.json"
+log_path = state_dir / "colab-runner-bootstrap.log"
+setup_marker = Path(os.environ.get("COLAB_RUNNER_SETUP_MARKER", "/tmp/colab_runner_setup.sha256"))
+sync_bin = Path(os.environ.get("COLAB_RUNNER_SYNC_BIN", "/usr/local/bin/colab-runner-sync"))
+baseline_path = state_dir / "colab_code_baseline.json"
+
+workdir = Path(P["workdir"])
+meta = workdir / ".colab-runner"
+
+my_pid = os.getpid()
+try:
+    my_pgid = os.getpgrp()
+except Exception:
+    my_pgid = my_pid
+
+def utc_now():
+    return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+started_at = utc_now()
+is_warm = False
+setup_ran = False
+
+def is_superseded():
+    if not state_path.exists():
+        return False
+    try:
+        cur = json.loads(state_path.read_text(encoding="utf-8"))
+        cur_op = cur.get("op_id")
+        if bool(cur_op) and cur_op != op_id:
+            return True
+        if cur_op == op_id and cur.get("phase") == "killed":
+            return True
+        return False
+    except Exception:
+        return False
+
+def read_log_tail():
+    if not log_path.exists():
+        return ""
+    try:
+        with open(log_path, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            size = f.tell()
+            f.seek(max(0, size - 65536))
+            raw = f.read().decode("utf-8", errors="replace")
+        for line in reversed(raw.splitlines()):
+            parts = [s.strip() for s in line.split("\r") if s.strip()]
+            if parts:
+                return parts[-1][-240:]
+    except Exception:
+        pass
+    return ""
+
+def write_state(phase, detail="", err="", rc=0, finished_at=""):
+    if is_superseded():
+        sys.exit(0)
+    payload = {
+        "op_id": op_id,
+        "run_id": P["run_id"],
+        "pid": my_pid,
+        "pgid": my_pgid,
+        "phase": phase,
+        "detail": detail,
+        "error": err,
+        "rc": rc,
+        "warm_reuse": is_warm,
+        "restored": (meta / "restored.ok").exists(),
+        "setup_done": setup_marker.exists(),
+        "setup_ran": setup_ran,
+        "started_at": started_at,
+        "updated_at": utc_now(),
+        "finished_at": finished_at,
+    }
+    tmp = Path(f"{state_path}.{my_pid}.tmp")
+    tmp.write_text(json.dumps(payload), encoding="utf-8")
+    os.replace(tmp, state_path)
+
+def sh(cmd, check=True):
+    sys.stdout.flush()
+    sys.stderr.flush()
+    r = subprocess.run(["bash", "-lc", cmd])
+    sys.stdout.flush()
+    sys.stderr.flush()
+    if check and r.returncode != 0:
+        raise RuntimeError(f"cmd failed (rc={r.returncode}): {cmd}")
+    return r
+
+def atomic_write_bytes(path, data, mode=None):
+    tmp = Path(f"{path}.{my_pid}.tmp")
+    tmp.write_bytes(data)
+    if mode is not None:
+        os.chmod(tmp, mode)
+    os.replace(tmp, path)
+
+def unpack_tarball(archive_path):
+    baseline = {}
+    with tarfile.open(archive_path, "r:gz") as tf:
+        members = tf.getmembers()
+        tf.extractall(workdir, filter="data")
+        for m in members:
+            if m.isfile() or m.issym():
+                rel = m.name[2:] if m.name.startswith("./") else m.name.lstrip("/")
+                p = workdir / rel
+                try:
+                    st = p.lstat()
+                    baseline[rel] = [st.st_size, st.st_mtime_ns]
+                except OSError:
+                    pass
+    baseline_path.write_text(json.dumps(baseline), encoding="utf-8")
+    return len(baseline)
+
+try:
+    write_state("starting", "preparing workdir")
+    workdir.mkdir(parents=True, exist_ok=True)
+    meta.mkdir(parents=True, exist_ok=True)
+    (meta / "logs").mkdir(parents=True, exist_ok=True)
+
+    is_warm = bool(P["warm_reuse"]) and (meta / "restored.ok").exists()
+    if bool(P["warm_reuse"]) and not is_warm:
+        print("[bootstrap] warm_reuse requested but restored.ok missing; running full restore.", flush=True)
+
+    rclone_src = Path("/content/.colab_runner_rclone.conf")
+    direct_code = Path("/content/.colab_runner_code.tar.gz")
+
+    if not P["no_drive_sync"]:
+        if P["rclone_conf_up"]:
+            dst_dir = Path("/root/.config/rclone")
+            dst_dir.mkdir(parents=True, exist_ok=True)
+            dst = dst_dir / "rclone.conf"
+            if rclone_src.exists():
+                shutil.move(str(rclone_src), str(dst))
+                os.chmod(dst, 0o600)
+            elif not dst.exists():
+                raise RuntimeError("rclone config missing at /content/.colab_runner_rclone.conf and /root/.config/rclone/rclone.conf")
+
+        if not shutil.which("rclone"):
+            write_state("rclone_install", "installing static rclone")
+            print("[bootstrap] installing static rclone...", flush=True)
+            sh(
+                "curl -fsSL --connect-timeout 20 --max-time 120 --retry 3 --retry-delay 3 "
+                "https://downloads.rclone.org/rclone-current-linux-amd64.zip -o /tmp/rclone.zip && "
+                "unzip -q -j /tmp/rclone.zip '*/rclone' -d /usr/local/bin && "
+                "chmod +x /usr/local/bin/rclone && rm -f /tmp/rclone.zip"
+            )
+
+        remote = P["remote"]
+        code_remote = remote.rstrip("/") + "/.colab-runner/code.tar.gz"
+        code_tmp = state_dir / "colab_code.tar.gz"
+
+        def restore_from_drive():
+            write_state("drive_restore", f"checking remote {remote}")
+            probe = subprocess.run(["rclone", "lsf", "--max-depth", "1", remote], capture_output=True, text=True)
+            if probe.returncode == 0:
+                write_state("drive_restore", f"restoring {remote} -> {workdir}")
+                print(f"[bootstrap] restoring {remote} -> {workdir}...", flush=True)
+                sh(
+                    f"rclone copy {json.dumps(remote)} {json.dumps(str(workdir))} "
+                    "--exclude '/.colab-runner/code.tar.gz' "
+                    "--transfers 16 --checkers 16 --fast-list --multi-thread-streams 4 --buffer-size 64M "
+                    "--contimeout 30s --timeout 2m --low-level-retries 3 --retries 2 "
+                    "--stats 10s --stats-one-line -v"
+                )
+            else:
+                print(f"[bootstrap] remote {remote} does not exist yet (starting fresh workdir).", flush=True)
+
+        def unpack_drive_code():
+            write_state("unpack_code", f"checking code archive {code_remote}")
+            if subprocess.run(["rclone", "lsf", code_remote], capture_output=True, text=True).returncode == 0:
+                write_state("unpack_code", f"downloading & unpacking {code_remote}")
+                print(f"[bootstrap] downloading & unpacking code archive {code_remote}...", flush=True)
+                sh(
+                    f"rclone copyto {json.dumps(code_remote)} {json.dumps(str(code_tmp))} "
+                    "--contimeout 30s --timeout 2m --low-level-retries 3 --retries 2 "
+                    "--stats 10s --stats-one-line -v"
+                )
+                count = unpack_tarball(code_tmp)
+                code_tmp.unlink(missing_ok=True)
+                print(f"[bootstrap] unpacked {count} archived files into {workdir}.", flush=True)
+
+        if is_warm:
+            print("[bootstrap] warm VM reuse: preserving /content/work and /tmp caches (skipping Drive restore).", flush=True)
+            if P["has_new_code"]:
+                unpack_drive_code()
+        else:
+            if P["has_new_code"]:
+                restore_from_drive()
+                unpack_drive_code()
+            else:
+                unpack_drive_code()
+                restore_from_drive()
+    else:
+        if P["has_new_code"] and direct_code.exists():
+            write_state("unpack_code", "unpacking uploaded code archive")
+            count = unpack_tarball(direct_code)
+            print(f"[bootstrap] unpacked {count} uploaded code files into {workdir}.", flush=True)
+        elif is_warm:
+            print("[bootstrap] warm VM reuse: preserving /content/work and /tmp caches.", flush=True)
+
+    write_state("write_scripts", "writing runner helper scripts")
+    # Mark restore verified BEFORE allowing any outbound rclone sync.
+    (meta / "restored.ok").write_text(P["run_id"] + "\n", encoding="utf-8")
+
+    atomic_write_bytes(meta / "excludes", base64.b64decode(P["excludes"]))
+    sync_bin.parent.mkdir(parents=True, exist_ok=True)
+    atomic_write_bytes(sync_bin, base64.b64decode(P["sync_helper"]), 0o755)
+
+    job_sh = meta / "run_job.sh"
+    atomic_write_bytes(job_sh, base64.b64decode(P["job_script"]), 0o755)
+
+    user_cmd_sh = meta / "user_cmd.sh"
+    atomic_write_bytes(user_cmd_sh, base64.b64decode(P["user_cmd"]), 0o755)
+
+    sync_sh = meta / "run_sync_loop.sh"
+    new_sync_bytes = base64.b64decode(P["sync_loop"])
+    sync_changed = (not sync_sh.exists()) or (sync_sh.read_bytes() != new_sync_bytes)
+    atomic_write_bytes(sync_sh, new_sync_bytes, 0o755)
+
+    if P["setup"]:
+        write_state("setup", "checking --setup hash and marker")
+        h = hashlib.sha256()
+        h.update(P["setup"].encode("utf-8"))
+        manifest_paths = set()
+        for pat in ("requirements*.txt", "pyproject.toml", "uv.lock", "setup.py", "setup.cfg"):
+            for mp in glob.glob(str(workdir / pat)):
+                if os.path.isfile(mp):
+                    manifest_paths.add(mp)
+        for mp in sorted(manifest_paths):
+            h.update(b"\0" + os.path.basename(mp).encode("utf-8") + b"\0")
+            h.update(Path(mp).read_bytes())
+        setup_hash = h.hexdigest()
+        marker_exists = setup_marker.exists()
+        marker_matches = False
+        if marker_exists:
+            try:
+                marker_matches = setup_marker.read_text(encoding="utf-8").strip() == setup_hash
+            except Exception:
+                marker_matches = False
+        if is_warm and (not P["rerun_setup"]) and marker_matches:
+            print("[bootstrap] skipping --setup (unchanged on warm VM; pass --rerun-setup to force).", flush=True)
+            write_state("setup", "skipped --setup (unchanged on warm VM)")
+        else:
+            reason = "running --setup command"
+            if is_warm and not marker_exists:
+                reason = "setup marker missing on warm VM; running --setup command"
+            elif P["rerun_setup"]:
+                reason = "running --setup command (--rerun-setup)"
+            print(f"[bootstrap] {reason}...", flush=True)
+            write_state("setup", reason)
+            sh(f"cd {json.dumps(str(workdir))} && {P['setup']}")
+            setup_marker.write_text(setup_hash + "\n", encoding="utf-8")
+            setup_ran = True
+
+    write_state("launch_tmux", "launching tmux sessions")
+    if not shutil.which("tmux"):
+        print("[bootstrap] installing tmux...", flush=True)
+        sh("apt-get update -qq && apt-get install -y -qq tmux")
+
+    if not P["no_drive_sync"]:
+        sync_alive = subprocess.run(["tmux", "has-session", "-t", "sync"], capture_output=True).returncode == 0
+        if (not is_warm) or sync_changed or (not sync_alive):
+            subprocess.run(["tmux", "kill-session", "-t", "sync"], capture_output=True)
+            r = subprocess.run(["tmux", "new-session", "-d", "-s", "sync", str(sync_sh)])
+            if r.returncode != 0:
+                raise RuntimeError(f"tmux new-session sync failed (rc={r.returncode})")
+    else:
+        subprocess.run(["tmux", "kill-session", "-t", "sync"], capture_output=True)
+
+    launched_run_path = meta / "launched_run_id"
+    chk = subprocess.run(["tmux", "has-session", "-t", "job"], capture_output=True)
+    if chk.returncode != 0:
+        # Write launched_run_id atomically BEFORE tmux new-session so a kill/timeout landing
+        # right after tmux creates the session never sees the previous run's stale ID.
+        atomic_write_bytes(launched_run_path, (P["run_id"] + "\n").encode("utf-8"))
+        r = subprocess.run(["tmux", "new-session", "-d", "-s", "job", str(job_sh)])
+        if r.returncode != 0:
+            launched_run_path.unlink(missing_ok=True)
+            raise RuntimeError(f"tmux new-session job failed (rc={r.returncode})")
+        print("[bootstrap] started tmux session 'job'.", flush=True)
+    else:
+        already_same = False
+        if launched_run_path.exists():
+            try:
+                already_same = launched_run_path.read_text(encoding="utf-8").strip() == P["run_id"]
+            except Exception:
+                already_same = False
+        if already_same and (meta / "restored.ok").exists():
+            print(f"[bootstrap] tmux session 'job' is already running for run_id={P['run_id']}; treating as launched.", flush=True)
+        else:
+            raise RuntimeError("tmux session 'job' is already running; stop or replace it before launching a new job")
+
+    # Clean up temporary upload staging file only once bootstrap succeeds (so retries remain idempotent).
+    if P["no_drive_sync"] and P["has_new_code"]:
+        direct_code.unlink(missing_ok=True)
+
+    write_state("done", "started tmux session 'job'", rc=0, finished_at=utc_now())
+except Exception as exc:
+    tail = read_log_tail()
+    err = str(exc)
+    if tail and tail not in err:
+        err = f"{err} | {tail}"
+    write_state("error", detail="bootstrap failed", err=err, rc=1, finished_at=utc_now())
+    print(f"[bootstrap] ERROR: {err}", file=sys.stderr, flush=True)
+    sys.exit(1)
+`
+
+// BuildStartBootstrapOpPython launches a detached remote bootstrap worker outside the Jupyter
+// kernel and returns immediately (<1s) with COLAB_RUNNER_BOOTSTRAP=<json>. Idempotent on opts.OpID.
+func BuildStartBootstrapOpPython(cfg *config.RunConfig, opts BootstrapOptions) string {
+	opID := opts.OpID
+	if opID == "" {
+		opID = config.NewRunID()
+	}
+	syncHelperB64 := b64(BuildSyncHelperScript(cfg))
+	jobScriptB64 := b64(BuildJobWrapperScriptWithLog(cfg, opts.JobLogFile))
+	userCmdB64 := b64("#!/usr/bin/env bash\n" + cfg.Cmd + "\n")
+	syncLoopB64 := b64(BuildSyncLoopScript(cfg))
+	excludesB64 := b64(strings.Join(cfg.Excludes, "\n") + "\n")
+
+	workerParams := map[string]any{
+		"op_id":          opID,
+		"workdir":        cfg.Workdir,
+		"remote":         cfg.Remote,
+		"no_drive_sync":  cfg.NoDriveSync,
+		"rclone_conf_up": opts.RcloneConfUploaded,
+		"warm_reuse":     opts.WarmReuse,
+		"has_new_code":   opts.HasNewCode,
+		"rerun_setup":    opts.RerunSetup,
+		"setup":          cfg.Setup,
+		"run_id":         cfg.RunID,
+		"sync_helper":    syncHelperB64,
+		"job_script":     jobScriptB64,
+		"user_cmd":       userCmdB64,
+		"sync_loop":      syncLoopB64,
+		"excludes":       excludesB64,
+	}
+	paramsJSON, _ := json.Marshal(map[string]any{
+		"op_id":         opID,
+		"workdir":       cfg.Workdir,
+		"kill_prev_op":  opts.KillPrevOp,
+		"worker_b64":    b64(bootstrapWorkerPython),
+		"worker_params": workerParams,
+	})
+
+	return fmt.Sprintf(`import base64, datetime, json, os, shutil, signal, subprocess, sys, time
+from pathlib import Path
+
+P = json.loads(%q)
+op_id = P["op_id"]
+workdir = Path(P["workdir"])
+meta = workdir / ".colab-runner"
+state_dir = Path(os.environ.get("COLAB_RUNNER_BOOTSTRAP_DIR", "/tmp"))
+state_dir.mkdir(parents=True, exist_ok=True)
+state_path = state_dir / "colab-runner-bootstrap.json"
+log_path = state_dir / "colab-runner-bootstrap.log"
+worker_path = state_dir / "colab-runner-bootstrap-worker.py"
+params_path = state_dir / "colab-runner-bootstrap-params.json"
+setup_marker = Path(os.environ.get("COLAB_RUNNER_SETUP_MARKER", "/tmp/colab_runner_setup.sha256"))
+
+def tmux_alive(name):
+    try:
+        return subprocess.run(["tmux", "has-session", "-t", name], capture_output=True).returncode == 0
+    except FileNotFoundError:
+        return False
+
+def pid_alive(pid):
+    if not pid or pid <= 1:
+        return False
+    stat_path = Path(f"/proc/{pid}/stat")
+    if stat_path.exists():
+        try:
+            raw = stat_path.read_text(encoding="utf-8", errors="replace")
+            rparen = raw.rfind(")")
+            if rparen > 0:
+                fields = raw[rparen + 1:].split()
+                if fields and fields[0] == "Z":
+                    return False
+        except Exception:
+            pass
+    try:
+        os.kill(pid, 0)
+        return True
+    except PermissionError:
+        return True
+    except Exception:
+        return False
+
+def is_bootstrap_worker_pid(pid):
+    if not pid_alive(pid):
+        return False
+    cmd_path = Path(f"/proc/{pid}/cmdline")
+    if cmd_path.exists():
+        try:
+            raw = cmd_path.read_bytes().decode("utf-8", errors="ignore")
+            return "colab-runner-bootstrap-worker" in raw
+        except Exception:
+            return False
+    return True
+
+def read_launched_run_id():
+    lp = meta / "launched_run_id"
+    if lp.exists():
+        try:
+            return lp.read_text(encoding="utf-8").strip()
+        except Exception:
+            pass
+    return ""
+
+def read_pgid_activity(target_pid, target_pgid):
+    cpu_ticks = 0
+    io_bytes = 0
+    proc_root = Path("/proc")
+    if not proc_root.is_dir() or (target_pid <= 1 and target_pgid <= 1):
+        return cpu_ticks, io_bytes
+    try:
+        for entry in os.scandir("/proc"):
+            if not entry.name.isdigit():
+                continue
+            p = int(entry.name)
+            try:
+                raw = Path(f"/proc/{p}/stat").read_text(encoding="utf-8", errors="replace")
+                rparen = raw.rfind(")")
+                if rparen <= 0:
+                    continue
+                fields = raw[rparen + 1:].split()
+                if len(fields) < 13:
+                    continue
+                pgrp = int(fields[2])
+                if p != target_pid and (target_pgid <= 1 or pgrp != target_pgid):
+                    continue
+                cpu_ticks += int(fields[11]) + int(fields[12])
+            except Exception:
+                continue
+            try:
+                io_raw = Path(f"/proc/{p}/io").read_text(encoding="utf-8", errors="replace")
+                for line in io_raw.splitlines():
+                    if line.startswith(("rchar:", "wchar:", "read_bytes:", "write_bytes:")):
+                        parts = line.split(":", 1)
+                        if len(parts) == 2:
+                            io_bytes += int(parts[1].strip())
+            except Exception:
+                pass
+    except Exception:
+        pass
+    return cpu_ticks, io_bytes
+
+def read_extras(state):
+    dt, du, df = 0.0, 0.0, 0.0
+    for target in (workdir, Path("/content"), Path("/")):
+        if target.exists():
+            try:
+                u = shutil.disk_usage(str(target))
+                dt = round(u.total / (1024 ** 3), 2)
+                du = round(u.used / (1024 ** 3), 2)
+                df = round(u.free / (1024 ** 3), 2)
+                break
+            except Exception:
+                pass
+    log_bytes = 0
+    log_mtime_ns = 0
+    tail = ""
+    if log_path.exists():
+        try:
+            lst = log_path.stat()
+            log_bytes = lst.st_size
+            log_mtime_ns = lst.st_mtime_ns
+            with open(log_path, "rb") as f:
+                f.seek(max(0, log_bytes - 65536))
+                raw = f.read().decode("utf-8", errors="replace")
+            for line in reversed(raw.splitlines()):
+                parts = [s.strip() for s in line.split("\r") if s.strip()]
+                if parts:
+                    tail = parts[-1][-240:]
+                    break
+        except Exception:
+            pass
+    pid = int(state.get("pid") or 0)
+    pgid = int(state.get("pgid") or pid)
+    cpu_ticks, io_bytes = read_pgid_activity(pid, pgid)
+    return log_bytes, log_mtime_ns, tail, cpu_ticks, io_bytes, dt, du, df
+
+def emit(state):
+    log_bytes, log_mtime_ns, tail, cpu_ticks, io_bytes, dt, du, df = read_extras(state)
+    out = dict(state)
+    out["op_id"] = out.get("op_id") or op_id
+    out["run_id"] = out.get("run_id") or P["worker_params"].get("run_id", "")
+    out["launched_run_id"] = read_launched_run_id()
+    out["job_alive"] = tmux_alive("job")
+    out["sync_alive"] = tmux_alive("sync")
+    out["restored"] = (meta / "restored.ok").exists()
+    out["setup_done"] = setup_marker.exists()
+    out["log_bytes"] = log_bytes
+    out["log_mtime_ns"] = log_mtime_ns
+    out["log_tail"] = tail
+    out["proc_cpu_ticks"] = cpu_ticks
+    out["proc_io_bytes"] = io_bytes
+    out["disk_total_gb"] = dt
+    out["disk_used_gb"] = du
+    out["disk_free_gb"] = df
+    print("COLAB_RUNNER_BOOTSTRAP=" + json.dumps(out))
+
+existing = None
+if state_path.exists():
+    try:
+        existing = json.loads(state_path.read_text(encoding="utf-8"))
+    except Exception:
+        existing = None
+
+def any_bootstrap_worker_running():
+    proc_root = Path("/proc")
+    if not proc_root.is_dir():
+        return False
+    my_pid = os.getpid()
+    try:
+        for entry in os.scandir("/proc"):
+            if not entry.name.isdigit():
+                continue
+            p = int(entry.name)
+            if p == my_pid or p <= 1:
+                continue
+            try:
+                raw = Path(f"/proc/{p}/cmdline").read_bytes().decode("utf-8", errors="ignore")
+                if "colab-runner-bootstrap-worker" in raw and pid_alive(p):
+                    return True
+            except Exception:
+                continue
+    except Exception:
+        pass
+    return False
+
+if existing and existing.get("op_id") == op_id:
+    ex_phase = existing.get("phase", "")
+    ex_pid = int(existing.get("pid") or 0)
+    should_relaunch_stuck_init = False
+    if ex_phase not in ("done", "error", "killed") and ex_pid == 0 and existing.get("started_at"):
+        try:
+            started = datetime.datetime.strptime(existing["started_at"], "%%Y-%%m-%%dT%%H:%%M:%%SZ").replace(tzinfo=datetime.timezone.utc)
+            if (datetime.datetime.now(datetime.timezone.utc) - started).total_seconds() >= 3 and not any_bootstrap_worker_running():
+                should_relaunch_stuck_init = True
+        except Exception:
+            pass
+    if not should_relaunch_stuck_init:
+        emit(existing)
+        raise SystemExit(0)
+
+# M1: Never allow two detached bootstrap workers to run concurrently.
+# If an identical run_id bootstrap worker is already alive and kill_prev_op is False
+# (e.g. watchdog restarted after local crash/offline), adopt it instead of duplicating work;
+# otherwise cleanly terminate the prior worker (verified via /proc cmdline) before starting.
+if existing and existing.get("op_id") != op_id and existing.get("phase") not in ("done", "error", "killed"):
+    prev_pid = int(existing.get("pid") or 0)
+    prev_pgid = int(existing.get("pgid") or prev_pid)
+    prev_live = is_bootstrap_worker_pid(prev_pid)
+    same_run = bool(P["worker_params"].get("run_id")) and existing.get("run_id") == P["worker_params"].get("run_id")
+    if prev_live and same_run and not P.get("kill_prev_op"):
+        emit(existing)
+        raise SystemExit(0)
+    if prev_live:
+        my_pid = os.getpid()
+        try:
+            my_pgid = os.getpgrp()
+        except Exception:
+            my_pgid = my_pid
+        for sig in (signal.SIGTERM, signal.SIGKILL):
+            if prev_pgid > 1 and prev_pgid != my_pgid:
+                try:
+                    os.killpg(prev_pgid, sig)
+                except Exception:
+                    pass
+            if prev_pid > 1 and prev_pid != my_pid:
+                try:
+                    os.kill(prev_pid, sig)
+                except Exception:
+                    pass
+            if sig == signal.SIGTERM and prev_pid > 1:
+                for _ in range(15):
+                    if not pid_alive(prev_pid):
+                        break
+                    time.sleep(0.1)
+
+now = datetime.datetime.now(datetime.timezone.utc).strftime("%%Y-%%m-%%dT%%H:%%M:%%SZ")
+init_state = {
+    "op_id": op_id,
+    "run_id": P["worker_params"].get("run_id", ""),
+    "pid": 0,
+    "pgid": 0,
+    "phase": "starting",
+    "detail": "launching detached bootstrap worker",
+    "error": "",
+    "rc": 0,
+    "warm_reuse": bool(P["worker_params"].get("warm_reuse")) and (meta / "restored.ok").exists(),
+    "restored": (meta / "restored.ok").exists(),
+    "setup_done": setup_marker.exists(),
+    "setup_ran": False,
+    "started_at": now,
+    "updated_at": now,
+    "finished_at": "",
+}
+tmp_state = Path(f"{state_path}.init.tmp")
+tmp_state.write_text(json.dumps(init_state), encoding="utf-8")
+os.replace(tmp_state, state_path)
+
+tmp_params = Path(f"{params_path}.tmp")
+tmp_params.write_text(json.dumps(P["worker_params"]), encoding="utf-8")
+os.chmod(tmp_params, 0o600)
+os.replace(tmp_params, params_path)
+
+tmp_worker = Path(f"{worker_path}.tmp")
+tmp_worker.write_bytes(base64.b64decode(P["worker_b64"]))
+os.chmod(tmp_worker, 0o700)
+os.replace(tmp_worker, worker_path)
+
+launcher = (
+    "import subprocess, sys; "
+    "lf = open(sys.argv[1], 'wb'); "
+    "subprocess.Popen(sys.argv[2:], stdin=subprocess.DEVNULL, stdout=lf, stderr=subprocess.STDOUT, start_new_session=True, close_fds=True)"
+)
+subprocess.run(
+    [sys.executable, "-c", launcher, str(log_path), sys.executable, str(worker_path), str(params_path)],
+    check=True,
+)
+
+time.sleep(0.2)
+cur = init_state
+if state_path.exists():
+    try:
+        loaded = json.loads(state_path.read_text(encoding="utf-8"))
+        if loaded.get("op_id") == op_id:
+            cur = loaded
+    except Exception:
+        pass
+emit(cur)
+`, string(paramsJSON))
 }
 
-// BuildGPUCheckPython queries nvidia-smi on the allocated VM.
+// BuildPollBootstrapOpPython polls the non-blocking detached bootstrap worker in <0.5s,
+// keeping Colab's Jupyter kernel alive and reporting phase, live log growth, and disk space.
+func BuildPollBootstrapOpPython(opID, workdir string) string {
+	if workdir == "" {
+		workdir = config.DefaultWorkdir
+	}
+	return fmt.Sprintf(`import datetime, json, os, shutil, subprocess
+from pathlib import Path
+
+op_id = %q
+workdir = Path(%q)
+meta = workdir / ".colab-runner"
+state_dir = Path(os.environ.get("COLAB_RUNNER_BOOTSTRAP_DIR", "/tmp"))
+state_path = state_dir / "colab-runner-bootstrap.json"
+log_path = state_dir / "colab-runner-bootstrap.log"
+setup_marker = Path(os.environ.get("COLAB_RUNNER_SETUP_MARKER", "/tmp/colab_runner_setup.sha256"))
+
+def tmux_alive(name):
+    try:
+        return subprocess.run(["tmux", "has-session", "-t", name], capture_output=True).returncode == 0
+    except FileNotFoundError:
+        return False
+
+def pid_alive(pid):
+    if not pid or pid <= 1:
+        return False
+    stat_path = Path(f"/proc/{pid}/stat")
+    if stat_path.exists():
+        try:
+            raw = stat_path.read_text(encoding="utf-8", errors="replace")
+            rparen = raw.rfind(")")
+            if rparen > 0:
+                fields = raw[rparen + 1:].split()
+                if fields and fields[0] == "Z":
+                    return False
+        except Exception:
+            pass
+    try:
+        os.kill(pid, 0)
+        return True
+    except PermissionError:
+        return True
+    except Exception:
+        return False
+
+def read_state():
+    if not state_path.exists():
+        return None
+    try:
+        return json.loads(state_path.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+
+st = read_state()
+if not st or st.get("op_id") != op_id:
+    st = {
+        "op_id": op_id,
+        "pid": 0,
+        "phase": "error",
+        "detail": "bootstrap state missing or superseded",
+        "error": "remote bootstrap operation state missing or superseded",
+        "rc": 1,
+    }
+else:
+    phase = st.get("phase", "")
+    pid = int(st.get("pid") or 0)
+    if phase not in ("done", "error", "killed"):
+        if pid > 0 and not pid_alive(pid):
+            st2 = read_state()
+            if st2 and st2.get("op_id") == op_id:
+                st = st2
+            if st.get("phase") not in ("done", "error", "killed"):
+                st["phase"] = "error"
+                st["error"] = f"remote detached bootstrap worker (pid {pid}) exited unexpectedly"
+                st["rc"] = 1
+        elif pid == 0 and st.get("started_at"):
+            try:
+                started = datetime.datetime.strptime(st["started_at"], "%%Y-%%m-%%dT%%H:%%M:%%SZ").replace(tzinfo=datetime.timezone.utc)
+                age = (datetime.datetime.now(datetime.timezone.utc) - started).total_seconds()
+                if age > 30:
+                    st["phase"] = "error"
+                    st["error"] = "remote detached bootstrap worker failed to initialize (pid=0 after 30s)"
+                    st["rc"] = 1
+            except Exception:
+                pass
+
+def read_launched_run_id():
+    lp = meta / "launched_run_id"
+    if lp.exists():
+        try:
+            return lp.read_text(encoding="utf-8").strip()
+        except Exception:
+            pass
+    return ""
+
+def read_pgid_activity(target_pid, target_pgid):
+    cpu_ticks = 0
+    io_bytes = 0
+    proc_root = Path("/proc")
+    if not proc_root.is_dir() or (target_pid <= 1 and target_pgid <= 1):
+        return cpu_ticks, io_bytes
+    try:
+        for entry in os.scandir("/proc"):
+            if not entry.name.isdigit():
+                continue
+            p = int(entry.name)
+            try:
+                raw = Path(f"/proc/{p}/stat").read_text(encoding="utf-8", errors="replace")
+                rparen = raw.rfind(")")
+                if rparen <= 0:
+                    continue
+                fields = raw[rparen + 1:].split()
+                if len(fields) < 13:
+                    continue
+                pgrp = int(fields[2])
+                if p != target_pid and (target_pgid <= 1 or pgrp != target_pgid):
+                    continue
+                cpu_ticks += int(fields[11]) + int(fields[12])
+            except Exception:
+                continue
+            try:
+                io_raw = Path(f"/proc/{p}/io").read_text(encoding="utf-8", errors="replace")
+                for line in io_raw.splitlines():
+                    if line.startswith(("rchar:", "wchar:", "read_bytes:", "write_bytes:")):
+                        parts = line.split(":", 1)
+                        if len(parts) == 2:
+                            io_bytes += int(parts[1].strip())
+            except Exception:
+                pass
+    except Exception:
+        pass
+    return cpu_ticks, io_bytes
+
+dt, du, df = 0.0, 0.0, 0.0
+for target in (workdir, Path("/content"), Path("/")):
+    if target.exists():
+        try:
+            u = shutil.disk_usage(str(target))
+            dt = round(u.total / (1024 ** 3), 2)
+            du = round(u.used / (1024 ** 3), 2)
+            df = round(u.free / (1024 ** 3), 2)
+            break
+        except Exception:
+            pass
+
+log_bytes = 0
+log_mtime_ns = 0
+tail = ""
+excerpt = ""
+if log_path.exists():
+    try:
+        lst = log_path.stat()
+        log_bytes = lst.st_size
+        log_mtime_ns = lst.st_mtime_ns
+        with open(log_path, "rb") as f:
+            f.seek(max(0, log_bytes - 65536))
+            raw = f.read().decode("utf-8", errors="replace")
+        lines = raw.splitlines()
+        for line in reversed(lines):
+            parts = [s.strip() for s in line.split("\r") if s.strip()]
+            if parts:
+                tail = parts[-1][-240:]
+                break
+        if st.get("phase") in ("done", "error", "killed"):
+            excerpt = "\n".join(lines[-40:])[-4096:]
+    except Exception:
+        pass
+
+w_pid = int(st.get("pid") or 0)
+w_pgid = int(st.get("pgid") or w_pid)
+cpu_ticks, io_bytes = read_pgid_activity(w_pid, w_pgid)
+
+st["launched_run_id"] = read_launched_run_id()
+st["job_alive"] = tmux_alive("job")
+st["sync_alive"] = tmux_alive("sync")
+st["restored"] = (meta / "restored.ok").exists()
+st["setup_done"] = setup_marker.exists()
+st["log_bytes"] = log_bytes
+st["log_mtime_ns"] = log_mtime_ns
+st["log_tail"] = tail
+if excerpt:
+    st["log_excerpt"] = excerpt
+st["proc_cpu_ticks"] = cpu_ticks
+st["proc_io_bytes"] = io_bytes
+st["disk_total_gb"] = dt
+st["disk_used_gb"] = du
+st["disk_free_gb"] = df
+
+print("COLAB_RUNNER_BOOTSTRAP=" + json.dumps(st))
+`, opID, workdir)
+}
+
+// BuildKillBootstrapOpPython terminates a stalled detached bootstrap worker and its entire
+// process group (curl, rclone, uv/pip, etc.) without touching tmux 'job' or the VM itself.
+// Never signals or overwrites a worker that already reached a terminal state (done/error),
+// and reports final phase + job_alive + launched_run_id so Go can resolve launch/kill races safely.
+func BuildKillBootstrapOpPython(opID, workdir string) string {
+	if workdir == "" {
+		workdir = config.DefaultWorkdir
+	}
+	return fmt.Sprintf(`import json, os, signal, subprocess, time
+from pathlib import Path
+
+op_id = %q
+workdir = Path(%q)
+meta = workdir / ".colab-runner"
+state_dir = Path(os.environ.get("COLAB_RUNNER_BOOTSTRAP_DIR", "/tmp"))
+state_path = state_dir / "colab-runner-bootstrap.json"
+setup_marker = Path(os.environ.get("COLAB_RUNNER_SETUP_MARKER", "/tmp/colab_runner_setup.sha256"))
+my_pid = os.getpid()
+try:
+    my_pgid = os.getpgrp()
+except Exception:
+    my_pgid = my_pid
+
+def tmux_alive(name):
+    try:
+        return subprocess.run(["tmux", "has-session", "-t", name], capture_output=True).returncode == 0
+    except FileNotFoundError:
+        return False
+
+def pid_alive(pid):
+    if not pid or pid <= 1:
+        return False
+    stat_path = Path(f"/proc/{pid}/stat")
+    if stat_path.exists():
+        try:
+            raw = stat_path.read_text(encoding="utf-8", errors="replace")
+            rparen = raw.rfind(")")
+            if rparen > 0:
+                fields = raw[rparen + 1:].split()
+                if fields and fields[0] == "Z":
+                    return False
+        except Exception:
+            pass
+    try:
+        os.kill(pid, 0)
+        return True
+    except PermissionError:
+        return True
+    except Exception:
+        return False
+
+def is_bootstrap_worker_pid(pid):
+    if not pid_alive(pid):
+        return False
+    cmd_path = Path(f"/proc/{pid}/cmdline")
+    if cmd_path.exists():
+        try:
+            raw = cmd_path.read_bytes().decode("utf-8", errors="ignore")
+            return "colab-runner-bootstrap-worker" in raw
+        except Exception:
+            return False
+    return True
+
+def read_state():
+    if not state_path.exists():
+        return None
+    try:
+        return json.loads(state_path.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+
+def read_launched_run_id():
+    lp = meta / "launched_run_id"
+    if lp.exists():
+        try:
+            return lp.read_text(encoding="utf-8").strip()
+        except Exception:
+            pass
+    return ""
+
+killed = False
+pid = 0
+pgid = 0
+st = read_state()
+
+if st and (not op_id or st.get("op_id") == op_id):
+    pid = int(st.get("pid") or 0)
+    pgid = int(st.get("pgid") or pid)
+    if st.get("phase") not in ("done", "error", "killed") and is_bootstrap_worker_pid(pid):
+        for sig in (signal.SIGTERM, signal.SIGKILL):
+            if pgid > 1 and pgid != my_pgid:
+                try:
+                    os.killpg(pgid, sig)
+                    killed = True
+                except Exception:
+                    pass
+            if pid > 1 and pid != my_pid:
+                try:
+                    os.kill(pid, sig)
+                    killed = True
+                except Exception:
+                    pass
+            if sig == signal.SIGTERM and pid > 1:
+                for _ in range(20):
+                    if not pid_alive(pid):
+                        break
+                    time.sleep(0.1)
+    # Re-read state AFTER signaling so we NEVER overwrite a concurrent transition to done/error!
+    st_latest = read_state()
+    if st_latest:
+        st = st_latest
+    if st and (not op_id or st.get("op_id") == op_id) and st.get("phase") not in ("done", "error", "killed"):
+        st["phase"] = "killed"
+        st["detail"] = "killed after stall/timeout"
+        tmp = Path(f"{state_path}.kill.tmp")
+        tmp.write_text(json.dumps(st), encoding="utf-8")
+        os.replace(tmp, state_path)
+
+final_phase = st.get("phase", "") if st else ""
+final_op_id = st.get("op_id", "") if st else ""
+final_run_id = st.get("run_id", "") if st else ""
+print("COLAB_RUNNER_BOOTSTRAP_KILL=" + json.dumps({
+    "killed": killed,
+    "pid": pid,
+    "pgid": pgid,
+    "op_id": final_op_id,
+    "run_id": final_run_id,
+    "phase": final_phase,
+    "job_alive": tmux_alive("job"),
+    "restored": (meta / "restored.ok").exists(),
+    "setup_done": setup_marker.exists(),
+    "launched_run_id": read_launched_run_id(),
+}))
+`, opID, workdir)
+}
+
+// ParseBootstrapKillResult extracts BootstrapKillResult from `colab exec` stdout.
+func ParseBootstrapKillResult(stdout string) (*BootstrapKillResult, error) {
+	const prefix = "COLAB_RUNNER_BOOTSTRAP_KILL="
+	for _, line := range strings.Split(stdout, "\n") {
+		line = strings.TrimSpace(line)
+		if idx := strings.Index(line, prefix); idx >= 0 {
+			raw := line[idx+len(prefix):]
+			var res BootstrapKillResult
+			if err := json.Unmarshal([]byte(raw), &res); err != nil {
+				return nil, fmt.Errorf("decode bootstrap kill JSON: %w", err)
+			}
+			return &res, nil
+		}
+	}
+	return nil, fmt.Errorf("bootstrap kill marker not found in output")
+}
+
+// ParseBootstrapOpStatus extracts BootstrapOpStatus from `colab exec` stdout.
+func ParseBootstrapOpStatus(stdout string) (*BootstrapOpStatus, error) {
+	const prefix = "COLAB_RUNNER_BOOTSTRAP="
+	for _, line := range strings.Split(stdout, "\n") {
+		line = strings.TrimSpace(line)
+		if idx := strings.Index(line, prefix); idx >= 0 {
+			raw := line[idx+len(prefix):]
+			var res BootstrapOpStatus
+			if err := json.Unmarshal([]byte(raw), &res); err != nil {
+				return nil, fmt.Errorf("decode bootstrap status JSON: %w", err)
+			}
+			return &res, nil
+		}
+	}
+	return nil, fmt.Errorf("bootstrap status marker not found in output")
+}
+
+// GPUInfo is returned by BuildGPUCheckPython right after `colab new` (or live VM attach)
+// to verify Colab actually gave us the requested GPU / minimum VRAM (e.g. 80GB vs 40GB A100).
+// When present on adopted live VMs, Restored and SetupDone also report whether prior bootstrap
+// completed Drive restore (.colab-runner/restored.ok) and --setup (/tmp/colab_runner_setup.sha256).
+type GPUInfo struct {
+	HasGPU    bool    `json:"has_gpu"`
+	Name      string  `json:"name"`
+	VRAMMiB   float64 `json:"vram_mib"`
+	Restored  *bool   `json:"restored,omitempty"`
+	SetupDone *bool   `json:"setup_done,omitempty"`
+}
+
+// BuildGPUCheckPython queries nvidia-smi (and default workdir markers) on the allocated VM.
 func BuildGPUCheckPython() string {
-	return `import json, subprocess
+	return BuildGPUCheckPythonWithWorkdir(config.DefaultWorkdir)
+}
+
+// BuildGPUCheckPythonWithWorkdir queries nvidia-smi and restore/setup markers on the allocated VM.
+func BuildGPUCheckPythonWithWorkdir(workdir string) string {
+	if workdir == "" {
+		workdir = config.DefaultWorkdir
+	}
+	return fmt.Sprintf(`import json, os, subprocess
+from pathlib import Path
+
+restored = (Path(%q) / ".colab-runner" / "restored.ok").exists()
+setup_done = Path(os.environ.get("COLAB_RUNNER_SETUP_MARKER", "/tmp/colab_runner_setup.sha256")).exists()
 try:
     out = subprocess.check_output(
         ["nvidia-smi", "--query-gpu=name,memory.total", "--format=csv,noheader,nounits"],
@@ -1298,12 +2426,12 @@ try:
     ).strip().splitlines()
     if out:
         parts = [p.strip() for p in out[0].split(",")]
-        print("COLAB_RUNNER_GPU=" + json.dumps({"has_gpu": True, "name": parts[0], "vram_mib": float(parts[1])}))
+        print("COLAB_RUNNER_GPU=" + json.dumps({"has_gpu": True, "name": parts[0], "vram_mib": float(parts[1]), "restored": restored, "setup_done": setup_done}))
     else:
-        print("COLAB_RUNNER_GPU=" + json.dumps({"has_gpu": False, "name": "", "vram_mib": 0}))
+        print("COLAB_RUNNER_GPU=" + json.dumps({"has_gpu": False, "name": "", "vram_mib": 0, "restored": restored, "setup_done": setup_done}))
 except Exception:
-    print("COLAB_RUNNER_GPU=" + json.dumps({"has_gpu": False, "name": "", "vram_mib": 0}))
-`
+    print("COLAB_RUNNER_GPU=" + json.dumps({"has_gpu": False, "name": "", "vram_mib": 0, "restored": restored, "setup_done": setup_done}))
+`, workdir)
 }
 
 // ParseGPUInfo extracts GPUInfo from `colab exec` stdout.

@@ -648,3 +648,276 @@ func TestAccountPreemptStateStreakCooldownAndClear(t *testing.T) {
 		t.Fatalf("expected cleared streak=0, got %+v", cleared)
 	}
 }
+
+func TestIsTransientExecErrorTimeoutAndSessionNotFound(t *testing.T) {
+	if !IsExecTimeoutError(CmdResult{ExitCode: -1, Err: context.DeadlineExceeded}, nil) {
+		t.Fatalf("expected context.DeadlineExceeded to match IsExecTimeoutError")
+	}
+	if !IsExecTimeoutError(CmdResult{ExitCode: -1, Stderr: "command timed out after 1m15s"}, nil) {
+		t.Fatalf("expected command timed out to match IsExecTimeoutError")
+	}
+	if IsExecTimeoutError(CmdResult{ExitCode: -1, Err: context.Canceled}, nil) {
+		t.Fatalf("context.Canceled must NOT match IsExecTimeoutError")
+	}
+	// M5: Keep local command timeouts out of IsTransientExecError so interactive status/logs fail fast.
+	if IsTransientExecError(CmdResult{ExitCode: -1, Err: context.DeadlineExceeded}, nil) {
+		t.Fatalf("IsTransientExecError should not treat local command timeout as generic transient retry")
+	}
+	if IsTransientExecError(CmdResult{ExitCode: -1, Err: context.Canceled}, nil) {
+		t.Fatalf("context.Canceled must NOT be classified as transient")
+	}
+	// Definitive session-not-found must NEVER be masked as transient by a downstream missing-marker parseErr!
+	if IsTransientExecError(
+		CmdResult{ExitCode: 1, Stderr: "[colab] Session 'vector-draw-v5-art' not found.", Err: errors.New("exit status 1")},
+		errors.New("bootstrap status marker not found in output"),
+	) {
+		t.Fatalf("definitive Session not found must NOT be classified as transient")
+	}
+	if IsTransientExecError(
+		CmdResult{ExitCode: 1, Stderr: "[colab] Session 'vector-draw-v5-art' appears to be lost (404/401). Cleaning up.", Err: errors.New("exit status 1")},
+		errors.New("stop status marker not found in output"),
+	) {
+		t.Fatalf("definitive Session appears to be lost must NOT be classified as transient")
+	}
+	// M5: Python tracebacks mentioning requests/sessions.py + "bootstrap status marker not found"
+	// must NOT be falsely classified as IsDefinitiveSessionLost!
+	if IsDefinitiveSessionLost("File \"/usr/lib/python3/requests/sessions.py\", line 12: bootstrap status marker not found") {
+		t.Fatalf("traceback mentioning sessions.py + marker not found must NOT match IsDefinitiveSessionLost")
+	}
+	if !IsDefinitiveSessionLost("[colab] Session 'vector-draw-v5-art-a100' not found.") {
+		t.Fatalf("expected real colab CLI session-not-found message to match IsDefinitiveSessionLost")
+	}
+}
+
+func TestDetachedBootstrapScriptsSyntaxAndHardening(t *testing.T) {
+	py, err := exec.LookPath("python3")
+	if err != nil {
+		t.Skip("python3 not found")
+	}
+	cfg := &config.RunConfig{
+		Session:      "boot-syntax",
+		Cmd:          "python train.py",
+		Remote:       "gdrive:colab-work/boot-syntax",
+		Workdir:      "/content/work",
+		Setup:        "uv pip install -q torch",
+		SyncInterval: 300,
+		RunID:        "run-boot-01",
+		Excludes:     config.DefaultExcludes,
+	}
+
+	scripts := map[string]string{
+		"worker":         bootstrapWorkerPython,
+		"startBootstrap": BuildStartBootstrapOpPython(cfg, BootstrapOptions{OpID: "op-1", RcloneConfUploaded: true, HasNewCode: true, JobLogFile: "job-001.log"}),
+		"pollBootstrap":  BuildPollBootstrapOpPython("op-1", "/content/work"),
+		"killBootstrap":  BuildKillBootstrapOpPython("op-1", "/content/work"),
+		"gpuCheck":       BuildGPUCheckPythonWithWorkdir("/content/work"),
+	}
+	for name, src := range scripts {
+		cmd := exec.Command(py, "-c", "import ast, sys; ast.parse(sys.stdin.read())")
+		cmd.Stdin = strings.NewReader(src)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("python syntax check failed for %s: %v\n%s", name, err, string(out))
+		}
+	}
+
+	// Verify curl timeout/retry hardening, rclone transfer timeout + stats flags, and marker checks.
+	for _, must := range []string{
+		"--connect-timeout 20 --max-time 120 --retry 3 --retry-delay 3",
+		"--contimeout 30s --timeout 2m --low-level-retries 3 --retries 2",
+		"--stats 10s --stats-one-line -v",
+		"setup marker missing on warm VM",
+		"COLAB_RUNNER_SETUP_MARKER",
+		"launched_run_id",
+	} {
+		if !strings.Contains(bootstrapWorkerPython, must) {
+			t.Fatalf("bootstrapWorkerPython missing required hardening %q", must)
+		}
+	}
+}
+
+func TestDetachedBootstrapExecutesStreamsAndKillsEndToEnd(t *testing.T) {
+	py, err := exec.LookPath("python3")
+	if err != nil {
+		t.Skip("python3 not found")
+	}
+
+	tmp := t.TempDir()
+	workdir := filepath.Join(tmp, "work")
+	bootDir := filepath.Join(tmp, "boot-tmp")
+	setupMarker := filepath.Join(tmp, "setup.sha256")
+	syncBin := filepath.Join(tmp, "bin", "colab-runner-sync")
+	fakeBinDir := filepath.Join(tmp, "fakebin")
+	if err := os.MkdirAll(fakeBinDir, 0o755); err != nil {
+		t.Fatalf("mkdir fakebin: %v", err)
+	}
+	// Fake tmux binary that records sessions in a temp state dir (never touches real host tmux!).
+	fakeTmuxState := filepath.Join(tmp, "tmux-sessions")
+	_ = os.MkdirAll(fakeTmuxState, 0o755)
+	fakeTmux := filepath.Join(fakeBinDir, "tmux")
+	fakeTmuxScript := `#!/usr/bin/env bash
+set -e
+DIR="` + fakeTmuxState + `"
+cmd="$1"; shift || true
+case "$cmd" in
+  has-session)
+    shift # -t
+    [ -f "$DIR/$1" ] && exit 0 || exit 1
+    ;;
+  new-session)
+    while [ $# -gt 0 ]; do
+      if [ "$1" = "-s" ]; then
+        touch "$DIR/$2"
+        exit 0
+      fi
+      shift
+    done
+    exit 0
+    ;;
+  kill-session)
+    shift # -t
+    rm -f "$DIR/$1"
+    exit 0
+    ;;
+esac
+exit 0
+`
+	if err := os.WriteFile(fakeTmux, []byte(fakeTmuxScript), 0o755); err != nil {
+		t.Fatalf("write fake tmux: %v", err)
+	}
+
+	runPy := func(src string) string {
+		t.Helper()
+		cmd := exec.Command(py, "-")
+		cmd.Stdin = strings.NewReader(src)
+		cmd.Env = append(os.Environ(),
+			"PATH="+fakeBinDir+":"+os.Getenv("PATH"),
+			"COLAB_RUNNER_BOOTSTRAP_DIR="+bootDir,
+			"COLAB_RUNNER_SETUP_MARKER="+setupMarker,
+			"COLAB_RUNNER_SYNC_BIN="+syncBin,
+		)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("python exec failed: %v\nout:\n%s", err, string(out))
+		}
+		return string(out)
+	}
+
+	// Part A: Happy-path detached bootstrap streams output, sets setup_done/restored markers, and is idempotent on op_id.
+	cfg := &config.RunConfig{
+		Session:      "e2e-boot",
+		Cmd:          "echo hello-job",
+		Workdir:      workdir,
+		NoDriveSync:  true,
+		Setup:        "echo setup_step_1; sleep 0.15; echo setup_step_2",
+		SyncInterval: 300,
+		RunID:        "run-e2e-boot",
+		Excludes:     config.DefaultExcludes,
+	}
+	opID := "op-e2e-" + config.NewRunID()
+	startSrc := BuildStartBootstrapOpPython(cfg, BootstrapOptions{
+		OpID:       opID,
+		JobLogFile: "job-001.log",
+	})
+	st, err := ParseBootstrapOpStatus(runPy(startSrc))
+	if err != nil {
+		t.Fatalf("ParseBootstrapOpStatus(start): %v", err)
+	}
+	if st.OpID != opID || st.DiskTotalGB <= 0 {
+		t.Fatalf("unexpected start bootstrap status: %+v", st)
+	}
+
+	// Re-invoking start with the SAME opID must attach idempotently without error or duplicate launch.
+	stDup, err := ParseBootstrapOpStatus(runPy(startSrc))
+	if err != nil || stDup.OpID != opID {
+		t.Fatalf("idempotent start failed: st=%+v err=%v", stDup, err)
+	}
+
+	pollSrc := BuildPollBootstrapOpPython(opID, workdir)
+	deadline := time.Now().Add(10 * time.Second)
+	for st.Phase != "done" && st.Phase != "error" && time.Now().Before(deadline) {
+		time.Sleep(100 * time.Millisecond)
+		st, err = ParseBootstrapOpStatus(runPy(pollSrc))
+		if err != nil {
+			t.Fatalf("ParseBootstrapOpStatus(poll): %v", err)
+		}
+	}
+	if st.Phase != "done" {
+		t.Fatalf("expected detached bootstrap to reach phase=done, got: %+v", st)
+	}
+	if !st.Restored || !st.SetupDone || !st.SetupRan || !st.JobAlive || st.LogBytes <= 0 || st.LogMtimeNS <= 0 {
+		t.Fatalf("expected restored/setup_done/setup_ran/job_alive/log_bytes>0, got: %+v", st)
+	}
+	if !strings.Contains(st.LogExcerpt, "setup_step_2") || !strings.Contains(st.LogExcerpt, "started tmux session 'job'") {
+		t.Fatalf("expected streamed setup & tmux lines in LogExcerpt, got:\n%s", st.LogExcerpt)
+	}
+
+	// Verify BuildGPUCheckPythonWithWorkdir and BuildProbePythonForLog both detect restored & setup_done!
+	gpuInfo, err := ParseGPUInfo(runPy(BuildGPUCheckPythonWithWorkdir(workdir)))
+	if err != nil || gpuInfo.Restored == nil || !*gpuInfo.Restored || gpuInfo.SetupDone == nil || !*gpuInfo.SetupDone {
+		t.Fatalf("expected GPUCheck markers restored=true setup_done=true, got info=%+v err=%v", gpuInfo, err)
+	}
+	probe, err := ParseProbeOutput(runPy(BuildProbePythonForLog(workdir, 10, "")))
+	if err != nil || !probe.Restored || !probe.SetupDone {
+		t.Fatalf("expected Probe markers restored=true setup_done=true, got probe=%+v err=%v", probe, err)
+	}
+
+	// H1: Calling BuildKillBootstrapOpPython AFTER worker reached done must NOT overwrite done
+	// and must report phase=done, job_alive=true, launched_run_id=run-e2e-boot!
+	killDone, err := ParseBootstrapKillResult(runPy(BuildKillBootstrapOpPython(opID, workdir)))
+	if err != nil {
+		t.Fatalf("ParseBootstrapKillResult(after done): %v", err)
+	}
+	if killDone.Killed || killDone.Phase != "done" || !killDone.JobAlive || killDone.LaunchedRunID != "run-e2e-boot" {
+		t.Fatalf("kill after done must preserve done & report launched_run_id: %+v", killDone)
+	}
+
+	// Part B: Stalled --setup command — test M1 same-run adoption AND clean kill via BuildKillBootstrapOpPython.
+	_ = os.Remove(filepath.Join(fakeTmuxState, "job"))
+	_ = os.Remove(setupMarker)
+	stallCfg := *cfg
+	stallCfg.RunID = "run-stall-m1"
+	stallCfg.Setup = "echo stalled_setup_begin; sleep 60"
+	stallOpID := "op-stall-" + config.NewRunID()
+	stallStart := BuildStartBootstrapOpPython(&stallCfg, BootstrapOptions{
+		OpID:       stallOpID,
+		RerunSetup: true,
+		JobLogFile: "job-002.log",
+	})
+	st2, err := ParseBootstrapOpStatus(runPy(stallStart))
+	if err != nil {
+		t.Fatalf("ParseBootstrapOpStatus(stall start): %v", err)
+	}
+	stallPoll := BuildPollBootstrapOpPython(stallOpID, workdir)
+	waitSetup := time.Now().Add(5 * time.Second)
+	for (st2.Phase != "setup" || st2.PID <= 0) && time.Now().Before(waitSetup) {
+		time.Sleep(100 * time.Millisecond)
+		st2, err = ParseBootstrapOpStatus(runPy(stallPoll))
+		if err != nil {
+			t.Fatalf("poll stall: %v", err)
+		}
+	}
+	if st2.Phase != "setup" || st2.PID <= 0 {
+		t.Fatalf("expected stalled worker in phase=setup with pid>0, got: %+v", st2)
+	}
+
+	// M1: Starting with a DIFFERENT opID for the SAME run_id (without kill_prev_op) adopts the live worker!
+	adoptStart := BuildStartBootstrapOpPython(&stallCfg, BootstrapOptions{
+		OpID:       "op-new-after-restart-" + config.NewRunID(),
+		RerunSetup: true,
+		JobLogFile: "job-002.log",
+	})
+	stAdopted, err := ParseBootstrapOpStatus(runPy(adoptStart))
+	if err != nil || stAdopted.OpID != stallOpID || stAdopted.PID != st2.PID {
+		t.Fatalf("expected same-run start to adopt live worker op=%s pid=%d, got: %+v err=%v", stallOpID, st2.PID, stAdopted, err)
+	}
+
+	killRes, err := ParseBootstrapKillResult(runPy(BuildKillBootstrapOpPython(stallOpID, workdir)))
+	if err != nil || !killRes.Killed || killRes.Phase != "killed" {
+		t.Fatalf("expected kill output to confirm killed=true phase=killed, got: %+v err=%v", killRes, err)
+	}
+	// Verify polling reports killed cleanly with log excerpt included.
+	stAfterKill, err := ParseBootstrapOpStatus(runPy(stallPoll))
+	if err != nil || stAfterKill.Phase != "killed" || !strings.Contains(stAfterKill.LogExcerpt, "stalled_setup_begin") {
+		t.Fatalf("expected phase=killed with log excerpt after BuildKillBootstrapOpPython, got st=%+v err=%v", stAfterKill, err)
+	}
+}

@@ -107,3 +107,46 @@ func TestFormatDiskLineAndTailLinesStr(t *testing.T) {
 		t.Fatalf("tailLinesStr = %q, want %q", got, "c\nd")
 	}
 }
+
+func TestStripLaunchdAndDetachFlagsAndScrubEnv(t *testing.T) {
+	in := []string{"-s", "demo", "-d", "--detach=true", "--launchd", "--supervised=true", "--gpu", "G4", "--cmd", "echo hi"}
+	got := stripLaunchdAndDetachFlags(in)
+	want := []string{"-s", "demo", "--gpu", "G4", "--cmd", "echo hi"}
+	if strings.Join(got, "|") != strings.Join(want, "|") {
+		t.Fatalf("stripLaunchdAndDetachFlags = %v, want %v", got, want)
+	}
+	if !argsContainFlag([]string{"start", "--attach-if-running"}, "--attach-if-running") {
+		t.Fatalf("expected argsContainFlag=true for exact flag")
+	}
+	if !argsContainFlag([]string{"start", "--attach-if-running=true"}, "--attach-if-running") {
+		t.Fatalf("expected argsContainFlag=true for =value flag")
+	}
+	if argsContainFlag(got, "--attach-if-running") {
+		t.Fatalf("expected argsContainFlag=false when absent")
+	}
+
+	baseEnv := []string{
+		"PATH=/usr/bin:/bin",
+		"HOME=/Users/tester",
+		"T3_THREAD_ID=abc",
+		"T3_ACP_MCP_NODE=/opt/node",
+		"CLAUDECODE=1",
+		"CLAUDE_CODE_SSE_PORT=1234",
+		"CODEX_THREAD_ID=xyz",
+		"ANTIGRAVITY_SESSION=foo",
+		"COLAB_RUNNER_LAUNCHD=1",
+		"COLAB_RUNNER_STATE_DIR=/tmp/state",
+	}
+	scrubbed := scrubDetachedEnv(baseEnv)
+	joined := "\n" + strings.Join(scrubbed, "\n") + "\n"
+	for _, mustKeep := range []string{"\nPATH=/usr/bin:/bin\n", "\nHOME=/Users/tester\n", "\nCOLAB_RUNNER_STATE_DIR=/tmp/state\n"} {
+		if !strings.Contains(joined, mustKeep) {
+			t.Fatalf("scrubDetachedEnv dropped %q", strings.TrimSpace(mustKeep))
+		}
+	}
+	for _, mustDrop := range []string{"T3_THREAD_ID=", "T3_ACP_MCP_NODE=", "CLAUDECODE=", "CLAUDE_CODE_SSE_PORT=", "CODEX_THREAD_ID=", "ANTIGRAVITY_SESSION=", "COLAB_RUNNER_LAUNCHD="} {
+		if strings.Contains(joined, "\n"+mustDrop) {
+			t.Fatalf("scrubDetachedEnv failed to strip %q", mustDrop)
+		}
+	}
+}

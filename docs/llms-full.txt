@@ -198,6 +198,7 @@ Provision (or attach to) a Colab VM, upload code, restore workdir from Drive, ru
 | `--acquire-retries` | `20` | Max GPU acquisition retry rounds (`0` = retry indefinitely until `Ctrl-C` / `stop`) |
 | `--acquire-interval` | `30` | Base wait seconds between acquisition retries (elapsed-aware: short 10–15 s breather after slow 30 s+ server-paced rounds; backs off up to `120 s` on fast rejections) |
 | `--acquire-parallel` | `false` | Race eligible `(account, GPU)` candidates concurrently (staggered 2 s, isolated session names per account), keeping the highest-priority valid VM and immediately releasing extras |
+| `--no-account-lock` | `false` | Disable cross-session per-account assign serialization lock (`~/.local/state/colab-runner/_account_locks/<account>.assign.lock`) |
 | `--bootstrap-timeout` | `600` | Max seconds for remote bootstrap/setup `colab exec` before timing out (retried once on transient socket drops) |
 | `--heartbeat-interval` | `300` | Max seconds between Jupyter kernel heartbeats |
 | `--sync-interval` | `300` | Seconds between VM-side periodic `rclone sync` runs |
@@ -213,7 +214,8 @@ Provision (or attach to) a Colab VM, upload code, restore workdir from Drive, ru
 | `--enqueue` | `false` | If a job is already running on this session, append this job to the sequential queue |
 | `--keep` | `false` | Legacy: leave VM running after `--cmd` finishes without watchdog heartbeats (prefer `--idle-timeout`) |
 | `--no-drive-sync` | `false` | Disable `rclone` Drive sync (ephemeral testing only) |
-| `-d`, `--detach` | `false` | Run watchdog detached in background (logs to `~/.local/state/colab-runner/<session>/watchdog.log`) |
+| `-d`, `--detach` | `false` | Run watchdog detached in background (logs to `~/.local/state/colab-runner/<session>/watchdog.log`; scrubs agent-harness env vars) |
+| `--launchd`, `--supervised` | `false` | macOS: run watchdog under a `launchd` LaunchAgent (`io.github.milesuai.colab-runner.<session>`) with `KeepAlive` on crash, clean env, and automatic `--attach-if-running` (or set `COLAB_RUNNER_LAUNCHD=1` to auto-upgrade `-d`) |
 | `--no-prevent-sleep` | `false` | Disable macOS `caffeinate -i` sleep prevention |
 | `--exclude` | *(repeatable)* | Extra `rclone` exclude patterns (appended to defaults) |
 | `--ssh-key` | `~/.ssh/colab_ed25519` | Dedicated SSH key path for `colab-runner ssh` |
@@ -222,11 +224,18 @@ Provision (or attach to) a Colab VM, upload code, restore workdir from Drive, ru
 | `--slack-webhook` | `$COLAB_SLACK_WEBHOOK_URL` | Slack Incoming Webhook URL |
 | `--webhook` | `$COLAB_WEBHOOK_URL` | Discord / ntfy.sh / Slack / generic JSON webhook URL |
 
-### `colab-runner attach -s <session> [--detach] [--idle-timeout ...] [flags]`
+### `colab-runner attach -s <session> [--detach | --launchd] [--idle-timeout ...] [flags]`
 Attaches a fresh watchdog to an already-running Colab VM (e.g., after upgrading `colab-runner`, restarting a detached watchdog, or rebooting your Mac) **without** seeding code, calling `colab new`, or interrupting an active remote `tmux job`:
 - Inherits saved `config.json`, `job_seq`, `current_job`, `job_history`, and `queue.json` automatically.
+- **Orphaned race-VM adoption:** Scans all enabled accounts for `<session>` or parallel-race variants (`<session>-a100`, `<session>-g4`, `<session>-h100`, etc.) and adopts them automatically (`start`, `attach`, and `stop` all support this), persisting the discovered `account` and `colab_session`.
 - If `tmux job` is running, resumes heartbeat supervision immediately; if the job already exited while detached, processes `status.json` and advances `queue.json` right away; if the VM is idle, resumes warm-idle heartbeats (or launches the next queued job).
-- **Local network outage resilience:** While your Mac is offline (local DNS/network errors or unreachable Colab API), the watchdog pauses in `status=network_offline` (preserving `vm_state` and leaving the remote VM intact) instead of counting offline probes toward VM death or triggering reprovision. Before any retry `colab new`, `acquireVM()` also re-checks `SessionExists` + remote `tmux job` and reattaches automatically if the existing VM is still alive.
+- **Local network outage resilience & early preemption detection:** While your Mac is offline (local DNS/network errors or unreachable Colab API), the watchdog pauses in `status=network_offline` (preserving `vm_state` and leaving the remote VM intact) instead of counting offline probes toward VM death or triggering reprovision. Before any retry `colab new`, `acquireVM()` also re-checks existing sessions and reattaches automatically if still alive. If Colab reclaims a newly assigned VM within `<5m`, the watchdog logs `WARN: early VM loss/preemption detected`, sends an alert, and applies graduated cooldown (`30s → 60s → 120s → 180s`).
+
+### `colab-runner supervise -s <session> [--unload] [--idle-timeout ...] [--account ...]`
+*(macOS)* Promotes a session's watchdog into a `launchd` LaunchAgent (`~/Library/LaunchAgents/io.github.milesuai.colab-runner.<session>.plist`, `0600`) without touching the remote Colab VM or `tmux job`:
+- Protects long-running watchdogs from external IDE / coding-agent process-scope reapers (`SIGKILL` on idle harness shutdown) and auto-reattaches within 15 s if the watchdog dies unexpectedly.
+- Passes a curated clean environment (zero harness markers, zero secrets) and removes the LaunchAgent automatically when the session finishes cleanly (`rc=0`) or when `colab-runner stop -s <session>` runs.
+- Pass `--unload` to remove only the LaunchAgent while leaving the remote VM intact.
 
 ### `colab-runner replace -s <session> --cmd <cmd> [flags]`
 Hot-swap the running job on an already-acquired VM without releasing the GPU or losing `/tmp` caches:
@@ -296,7 +305,7 @@ Manage multiple Google Colab account profiles (`~/.config/colab-runner/accounts.
 ### `colab-runner limits [--account NAME | --accounts auto|a,b] [--min-balance-cu N] [--json]`
 *(Alias: `quotas`)* Inspects every selected account concurrently via `colab sessions` (`/tun/m/assignments`) and `colab usage` (`/tun/m/ccu-info`), displaying:
 - CU balance, budget floor & headroom, live hourly burn rate, and active assignments grouped by GPU type.
-- Per-GPU concurrent usage vs known/learned/default caps (`G4=2`, `H100=1` by default; HTTP `412` quota refusals automatically learn & persist new caps).
+- Per-GPU concurrent usage vs known/learned/default caps (`G4=2`, `H100=1` by default; HTTP `412` quota refusals learn temporary caps with a 2 h TTL so transient capacity crunches self-heal automatically, while explicit `--cap` overrides never expire).
 - Which GPUs are immediately acquirable on each account, plus a combined fleet summary and cost-preferred next `(account, GPU)` recommendation.
 
 ### `colab-runner notify-test [-s label]`

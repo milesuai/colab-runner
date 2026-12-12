@@ -23,7 +23,7 @@ import (
 )
 
 var (
-	version = "0.4.1"
+	version = "0.4.2"
 	commit  = ""
 	date    = ""
 )
@@ -62,6 +62,8 @@ func main() {
 		err = cmdStart(args)
 	case "attach":
 		err = cmdAttach(args)
+	case "supervise":
+		err = cmdSupervise(args)
 	case "replace":
 		err = cmdReplace(args)
 	case "cancel", "stop-job":
@@ -129,6 +131,7 @@ Usage:
 Commands:
   start        Provision/attach Colab VM, restore workdir, run command in tmux with heartbeat, idle hold & auto-resume
   attach       Attach a fresh watchdog to an already-running Colab VM & tmux job without interrupting it (preserves queue)
+  supervise    Run or promote a session's watchdog under a macOS launchd agent (survives shell/agent exits, auto-reattaches)
   replace      Hot-swap the running job on an acquired VM (non-blocking stop/sync, --no-sync, --force, per-job --exclude)
   cancel       Stop ONLY the active job (optional --no-sync / --force) and hold the VM warm in idle state (alias: stop-job)
   queue        Manage sequential follow-up jobs on a live VM: queue <add|ls|rm|clear|resume>
@@ -445,6 +448,7 @@ func cmdStart(args []string) error {
 	acquireRetries := fs.Int("acquire-retries", 20, "Max VM/GPU acquisition retry rounds when capacity is unavailable (0 = retry indefinitely)")
 	acquireInterval := fs.Int("acquire-interval", 30, "Base wait seconds between GPU acquisition retries (elapsed-aware; fast failures back off up to 120s)")
 	acquireParallel := fs.Bool("acquire-parallel", false, "Race eligible (account, GPU) candidates concurrently, keeping the highest-priority match and stopping extras")
+	noAccountLock := fs.Bool("no-account-lock", false, "Disable cross-session per-account assign serialization lock")
 	bootstrapTimeout := fs.Int("bootstrap-timeout", config.DefaultBootstrapTimeout, "Max seconds for remote bootstrap/setup exec before timing out")
 	heartbeatSec := fs.Int("heartbeat-interval", 300, "Kernel heartbeat interval in seconds (keeps Colab alive 12-24h)")
 	syncSec := fs.Int("sync-interval", 300, "Periodic Drive sync interval in seconds")
@@ -468,6 +472,8 @@ func cmdStart(args []string) error {
 	noDrive := fs.Bool("no-drive-sync", false, "Disable rclone Drive sync (for local/ephemeral testing)")
 	detach := fs.Bool("detach", false, "Run watchdog detached in the background (logs to ~/.local/state/colab-runner/<session>/watchdog.log)")
 	fs.BoolVar(detach, "d", false, "Detach watchdog (shorthand)")
+	launchdFlag := fs.Bool("launchd", false, "macOS: run watchdog under a launchd LaunchAgent (survives shell/agent exits & auto-reattaches; or set COLAB_RUNNER_LAUNCHD=1)")
+	supervisedFlag := fs.Bool("supervised", false, "Alias for --launchd")
 	sshKey := fs.String("ssh-key", config.DefaultSSHKey(), "Dedicated SSH key path for Colab (never touches other keys)")
 	rcloneConf := fs.String("rclone-config", config.DefaultRcloneConfig(), "Path to local rclone.conf")
 	noMacOSNotify := fs.Bool("no-macos-notify", false, "Disable macOS desktop notifications")
@@ -663,7 +669,7 @@ func cmdStart(args []string) error {
 		}
 		fmt.Printf("Reused live VM for session %q (watchdog pid %d): %s\n", *session, pid, ack.Message)
 		fmt.Printf("Check status: colab-runner status -s %s\n", *session)
-		if !*detach && ack.RunID != "" {
+		if !*detach && !*launchdFlag && !*supervisedFlag && ack.RunID != "" {
 			rc, err := waitForJobCompletion(store, ack.RunID)
 			if err != nil {
 				return err
@@ -675,34 +681,22 @@ func cmdStart(args []string) error {
 		return nil
 	}
 
-	if *detach {
-		// Re-exec ourselves without --detach, writing stdout/stderr to watchdog.log.
-		reArgs := []string{"start"}
-		for i := 0; i < len(args); i++ {
-			a := args[i]
-			if a == "--detach" || a == "-d" || strings.HasPrefix(a, "--detach=") || strings.HasPrefix(a, "-d=") {
-				continue
-			}
-			reArgs = append(reArgs, a)
-		}
+	useLaunchd := (*launchdFlag || *supervisedFlag || (*detach && os.Getenv("COLAB_RUNNER_LAUNCHD") == "1")) && os.Getenv(launchdManagedEnv) != "1"
+	if useLaunchd {
 		exe, err := os.Executable()
 		if err != nil {
 			return fmt.Errorf("resolve executable: %w", err)
 		}
-		logFile, err := os.OpenFile(store.LogPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+		reArgs := append([]string{exe, "start"}, stripLaunchdAndDetachFlags(args)...)
+		if !argsContainFlag(reArgs, "--attach-if-running") {
+			reArgs = append(reArgs, "--attach-if-running")
+		}
+		label, plistPath, err := startLaunchdAgent(*session, reArgs, store.LogPath)
 		if err != nil {
-			return fmt.Errorf("open watchdog log: %w", err)
+			return err
 		}
-		child := exec.Command(exe, reArgs...)
-		child.Stdout = logFile
-		child.Stderr = logFile
-		configureDetachedProcess(child)
-		if err := child.Start(); err != nil {
-			_ = logFile.Close()
-			return fmt.Errorf("start detached watchdog: %w", err)
-		}
-		_ = logFile.Close()
-		fmt.Printf("Detached watchdog started (pid %d) for session %q\n", child.Process.Pid, *session)
+		fmt.Printf("Launchd-supervised watchdog started for session %q (label=%s)\n", *session, label)
+		fmt.Printf("Plist       : %s\n", plistPath)
 		if idleSec > 0 {
 			fmt.Printf("Warm idle hold: %s after completion\n", config.FormatDurationSec(idleSec))
 			if idleSec > config.MaxSafeIdleTimeoutSec {
@@ -712,6 +706,53 @@ func cmdStart(args []string) error {
 		fmt.Printf("Watchdog log: %s\n", store.LogPath)
 		fmt.Printf("Check status: colab-runner status -s %s\n", *session)
 		return nil
+	}
+
+	if *detach {
+		// Re-exec ourselves without --detach, writing stdout/stderr to watchdog.log.
+		reArgs := append([]string{"start"}, stripLaunchdAndDetachFlags(args)...)
+		exe, err := os.Executable()
+		if err != nil {
+			return fmt.Errorf("resolve executable: %w", err)
+		}
+		logFile, err := os.OpenFile(store.LogPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+		if err != nil {
+			return fmt.Errorf("open watchdog log: %w", err)
+		}
+		child := exec.Command(exe, reArgs...)
+		child.Env = scrubDetachedEnv(os.Environ())
+		child.Stdout = logFile
+		child.Stderr = logFile
+		configureDetachedProcess(child)
+		if err := child.Start(); err != nil {
+			_ = logFile.Close()
+			return fmt.Errorf("start detached watchdog: %w", err)
+		}
+		_ = logFile.Close()
+		fmt.Printf("Detached watchdog started (pid %d) for session %q\n", child.Process.Pid, *session)
+		if runtime.GOOS == "darwin" && runningUnderAgentHarness() {
+			fmt.Printf("Tip: running inside an agent harness; pass --launchd (or set COLAB_RUNNER_LAUNCHD=1) so macOS launchd supervises this watchdog independently of agent session restarts.\n")
+		}
+		if idleSec > 0 {
+			fmt.Printf("Warm idle hold: %s after completion\n", config.FormatDurationSec(idleSec))
+			if idleSec > config.MaxSafeIdleTimeoutSec {
+				fmt.Printf("WARN: long idle timeout (%s) enabled via --allow-long-idle; run 'colab-runner stop -s %s' when done.\n", config.FormatDurationSec(idleSec), *session)
+			}
+		}
+		fmt.Printf("Watchdog log: %s\n", store.LogPath)
+		fmt.Printf("Check status: colab-runner status -s %s\n", *session)
+		return nil
+	}
+
+	// Preserve any previously recorded race-acquired Colab session name so restarting `start`
+	// after an interrupted race does not forget an existing "<session>-a100" / "<session>-g4" VM.
+	prevCfg, _ := store.LoadConfig()
+	prevSt, _ := store.LoadState()
+	prevColabSession := ""
+	if prevSt != nil && strings.TrimSpace(prevSt.ColabSession) != "" {
+		prevColabSession = strings.TrimSpace(prevSt.ColabSession)
+	} else if prevCfg != nil && strings.TrimSpace(prevCfg.ColabSession) != "" {
+		prevColabSession = strings.TrimSpace(prevCfg.ColabSession)
 	}
 
 	var candidateAcctNames []string
@@ -739,6 +780,7 @@ func cmdStart(args []string) error {
 
 	cfg := &config.RunConfig{
 		Session:              *session,
+		ColabSession:         prevColabSession,
 		Account:              pinnedAccount,
 		Accounts:             candidateAcctNames,
 		Cmd:                  *cmdStr,
@@ -761,6 +803,7 @@ func cmdStart(args []string) error {
 		AcquireRetries:       *acquireRetries,
 		AcquireInterval:      *acquireInterval,
 		AcquireParallel:      *acquireParallel,
+		NoAccountLock:        *noAccountLock,
 		BootstrapTimeoutSec:  *bootstrapTimeout,
 		HeartbeatInterval:    *heartbeatSec,
 		SyncInterval:         *syncSec,
@@ -840,6 +883,9 @@ func cmdStart(args []string) error {
 	if runErr != nil && !errors.Is(runErr, context.Canceled) {
 		return runErr
 	}
+	if runErr == nil && rc == 0 {
+		cleanupOwnLaunchdAgentIfManaged(cfg.Session)
+	}
 	if rc != 0 {
 		return &exitCodeError{code: rc}
 	}
@@ -852,6 +898,8 @@ func cmdAttach(args []string) error {
 	fs.StringVar(session, "s", "", "Colab session name (shorthand)")
 	detach := fs.Bool("detach", false, "Run attached watchdog detached in the background")
 	fs.BoolVar(detach, "d", false, "Detach watchdog (shorthand)")
+	launchdFlag := fs.Bool("launchd", false, "macOS: run attached watchdog under a launchd LaunchAgent (survives shell/agent exits & auto-reattaches)")
+	supervisedFlag := fs.Bool("supervised", false, "Alias for --launchd")
 	idleTimeoutStr := fs.String("idle-timeout", "", "Override post-job warm-idle hold duration (omitted: inherits saved session config)")
 	allowLongIdle := fs.Bool("allow-long-idle", false, "Allow --idle-timeout > 60m")
 	pollSec := fs.Int("poll-interval", 30, "Override health probe polling interval in seconds")
@@ -894,14 +942,26 @@ func cmdAttach(args []string) error {
 		idleSec = sec
 	}
 
-	if *detach {
-		reArgs := []string{"attach"}
-		for _, a := range args {
-			if a == "--detach" || a == "-d" || strings.HasPrefix(a, "--detach=") || strings.HasPrefix(a, "-d=") {
-				continue
-			}
-			reArgs = append(reArgs, a)
+	useLaunchd := (*launchdFlag || *supervisedFlag || (*detach && os.Getenv("COLAB_RUNNER_LAUNCHD") == "1")) && os.Getenv(launchdManagedEnv) != "1"
+	if useLaunchd {
+		exe, err := os.Executable()
+		if err != nil {
+			return fmt.Errorf("resolve executable: %w", err)
 		}
+		reArgs := append([]string{exe, "attach"}, stripLaunchdAndDetachFlags(args)...)
+		label, plistPath, err := startLaunchdAgent(*session, reArgs, store.LogPath)
+		if err != nil {
+			return err
+		}
+		fmt.Printf("Launchd-supervised watchdog attaching to session %q (label=%s)\n", *session, label)
+		fmt.Printf("Plist       : %s\n", plistPath)
+		fmt.Printf("Watchdog log: %s\n", store.LogPath)
+		fmt.Printf("Check status: colab-runner status -s %s\n", *session)
+		return nil
+	}
+
+	if *detach {
+		reArgs := append([]string{"attach"}, stripLaunchdAndDetachFlags(args)...)
 		exe, err := os.Executable()
 		if err != nil {
 			return fmt.Errorf("resolve executable: %w", err)
@@ -911,6 +971,7 @@ func cmdAttach(args []string) error {
 			return fmt.Errorf("open watchdog log: %w", err)
 		}
 		child := exec.Command(exe, reArgs...)
+		child.Env = scrubDetachedEnv(os.Environ())
 		child.Stdout = logFile
 		child.Stderr = logFile
 		configureDetachedProcess(child)
@@ -920,6 +981,9 @@ func cmdAttach(args []string) error {
 		}
 		_ = logFile.Close()
 		fmt.Printf("Detached watchdog attaching to session %q (pid %d)\n", *session, child.Process.Pid)
+		if runtime.GOOS == "darwin" && runningUnderAgentHarness() {
+			fmt.Printf("Tip: running inside an agent harness; pass --launchd (or set COLAB_RUNNER_LAUNCHD=1) so macOS launchd supervises this watchdog independently of agent session restarts.\n")
+		}
 		fmt.Printf("Watchdog log: %s\n", store.LogPath)
 		fmt.Printf("Check status: colab-runner status -s %s\n", *session)
 		return nil
@@ -1035,10 +1099,135 @@ func cmdAttach(args []string) error {
 	if runErr != nil && !errors.Is(runErr, context.Canceled) {
 		return runErr
 	}
+	if runErr == nil && rc == 0 {
+		cleanupOwnLaunchdAgentIfManaged(cfg.Session)
+	}
 	if rc != 0 {
 		return &exitCodeError{code: rc}
 	}
 	return nil
+}
+
+// cmdSupervise promotes a session (running or dead watchdog) into a macOS launchd-supervised
+// LaunchAgent without interrupting the remote Colab VM or tmux job.
+func cmdSupervise(args []string) error {
+	fs := flag.NewFlagSet("supervise", flag.ExitOnError)
+	session := fs.String("session", "", "Colab session name (required)")
+	fs.StringVar(session, "s", "", "Colab session name (shorthand)")
+	unload := fs.Bool("unload", false, "Unload and remove the launchd agent for this session (leaves remote VM intact)")
+	idleTimeoutStr := fs.String("idle-timeout", "", "Optional post-job warm-idle hold override")
+	allowLongIdle := fs.Bool("allow-long-idle", false, "Allow --idle-timeout > 60m")
+	accountFlag := fs.String("account", "", "Optional Colab account profile override")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if *session == "" {
+		return fmt.Errorf("--session / -s is required")
+	}
+	if *unload {
+		if stopLaunchdAgent(*session) {
+			fmt.Printf("Unloaded launchd agent for session %q (remote VM left intact).\n", *session)
+		} else {
+			fmt.Printf("No launchd agent installed for session %q.\n", *session)
+		}
+		return nil
+	}
+	if runtime.GOOS != "darwin" {
+		return fmt.Errorf("supervise (launchd) is only supported on macOS")
+	}
+	store, err := config.NewSessionStore(*session, "")
+	if err != nil {
+		return err
+	}
+	// If an unmanaged watchdog is already alive locally, politely stop ONLY the local watchdog
+	// (SIGTERM leaves the remote VM and tmux job completely intact) so launchd can own it cleanly.
+	if pid, alive := store.IsWatchdogAlive(); alive {
+		fmt.Printf("Handing off session %q from local watchdog pid %d to launchd (remote VM stays untouched)...\n", *session, pid)
+		_ = stopLaunchdAgent(*session)
+		_ = config.TerminateProcess(pid)
+		deadline := time.Now().Add(10 * time.Second)
+		for time.Now().Before(deadline) {
+			if _, still := store.IsWatchdogAlive(); !still {
+				break
+			}
+			time.Sleep(150 * time.Millisecond)
+		}
+		if pid2, still := store.IsWatchdogAlive(); still {
+			return fmt.Errorf("existing watchdog pid %d did not exit within 10s; wait or terminate it before supervising", pid2)
+		}
+	}
+
+	attachArgs := []string{"-s", *session, "--launchd"}
+	if flagWasSet(fs, "idle-timeout") {
+		attachArgs = append(attachArgs, "--idle-timeout", *idleTimeoutStr)
+	}
+	if *allowLongIdle {
+		attachArgs = append(attachArgs, "--allow-long-idle")
+	}
+	if flagWasSet(fs, "account") {
+		attachArgs = append(attachArgs, "--account", *accountFlag)
+	}
+	return cmdAttach(attachArgs)
+}
+
+func stripLaunchdAndDetachFlags(args []string) []string {
+	out := make([]string, 0, len(args))
+	for _, a := range args {
+		if a == "--detach" || a == "-d" || strings.HasPrefix(a, "--detach=") || strings.HasPrefix(a, "-d=") ||
+			a == "--launchd" || strings.HasPrefix(a, "--launchd=") ||
+			a == "--supervised" || strings.HasPrefix(a, "--supervised=") {
+			continue
+		}
+		out = append(out, a)
+	}
+	return out
+}
+
+func argsContainFlag(args []string, flagName string) bool {
+	for _, a := range args {
+		if a == flagName || strings.HasPrefix(a, flagName+"=") {
+			return true
+		}
+	}
+	return false
+}
+
+// scrubDetachedEnv strips agent/IDE harness tracking env vars from detached children
+// so external session/scope reapers are less likely to match long-lived watchdogs.
+func scrubDetachedEnv(base []string) []string {
+	out := make([]string, 0, len(base))
+	for _, kv := range base {
+		k, _, ok := strings.Cut(kv, "=")
+		if !ok {
+			continue
+		}
+		if strings.HasPrefix(k, "T3_") ||
+			strings.HasPrefix(k, "CLAUDE") ||
+			strings.HasPrefix(k, "CODEX_") ||
+			strings.HasPrefix(k, "ANTIGRAVITY_") ||
+			k == "TERM_SESSION_ID" ||
+			k == "COLAB_RUNNER_LAUNCHD" {
+			continue
+		}
+		out = append(out, kv)
+	}
+	return out
+}
+
+func runningUnderAgentHarness() bool {
+	for _, kv := range os.Environ() {
+		k, _, ok := strings.Cut(kv, "=")
+		if !ok {
+			continue
+		}
+		if strings.HasPrefix(k, "T3_") ||
+			strings.HasPrefix(k, "CLAUDECODE") ||
+			strings.HasPrefix(k, "CODEX_") ||
+			strings.HasPrefix(k, "ANTIGRAVITY_") {
+			return true
+		}
+	}
+	return false
 }
 
 func cmdReplace(args []string) error {
@@ -1682,12 +1871,55 @@ func cmdStop(args []string) error {
 		wh = os.Getenv("COLAB_WEBHOOK_URL")
 	}
 
-	_, acctProf, acctErr := resolveSessionAccountProfile(store, "")
+	if stopLaunchdAgent(*session) {
+		fmt.Printf("Unloaded launchd supervisor agent for session %q.\n", *session)
+	}
+
+	acctStore, acctProf, acctErr := resolveSessionAccountProfile(store, "")
 	if acctErr != nil {
 		return acctErr
 	}
 	notifier := notify.New(*session, macos, slack, wh)
 	client := newAccountExecClient(*session, acctProf)
+
+	// If the session wasn't found under the saved account/name, check all enabled accounts
+	// for an exact or race-suffixed live VM (e.g. "<session>-a100") so `stop` never leaves orphans.
+	st, _ := store.LoadState()
+	curColabSess := resolveColabSession(cfg, st, *session)
+	if exists, uncertain := client.SessionExists(context.Background(), curColabSess); !exists && !uncertain && acctStore != nil {
+		if allAccts, err := acctStore.ResolveCandidates("", "auto"); err == nil && len(allAccts) > 0 {
+			if foundAcct, foundSess, _ := watchdog.DiscoverExistingColabSession(context.Background(), client, allAccts, *session, curColabSess); foundSess != "" {
+				if foundAcct != nil {
+					client = newAccountExecClient(*session, foundAcct)
+				}
+				if cfg == nil {
+					cfg = &config.RunConfig{Session: *session}
+				}
+				if foundAcct != nil && (!foundAcct.IsDefault() || cfg.Account != "") {
+					cfg.Account = foundAcct.Name
+				}
+				if foundSess != *session {
+					cfg.ColabSession = foundSess
+				}
+				_ = store.SaveConfig(cfg)
+				if st != nil {
+					if foundAcct != nil && (!foundAcct.IsDefault() || st.Account != "") {
+						st.Account = foundAcct.Name
+					}
+					if foundSess != *session {
+						st.ColabSession = foundSess
+					}
+					_ = store.SaveState(st)
+				}
+				acctLabel := config.DefaultAccountName
+				if foundAcct != nil {
+					acctLabel = foundAcct.Name
+				}
+				fmt.Printf("Discovered live Colab VM %q on account %q for teardown.\n", foundSess, acctLabel)
+			}
+		}
+	}
+
 	return watchdog.GracefulStopWithOptions(context.Background(), *session, store, client, notifier, watchdog.StopOptions{
 		DoSync:   doSync,
 		Force:    *forceFlag || *killNowFlag,
@@ -1734,6 +1966,9 @@ func cmdStatus(args []string) error {
 	colabSess := resolveColabSession(cfg, st, *session)
 	fmt.Printf("=== Local Watchdog [%s] ===\n", *session)
 	fmt.Printf("Watchdog PID : %d (alive=%v)\n", pid, alive)
+	if label, supervised := isLaunchdAgentInstalled(*session); supervised {
+		fmt.Printf("Supervised   : launchd (%s)\n", label)
+	}
 	if acctProf != nil {
 		showAcct := !acctProf.IsDefault()
 		if !showAcct && acctStore != nil {

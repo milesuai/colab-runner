@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -43,6 +44,7 @@ type Watchdog struct {
 	StopPollInterval        time.Duration // poll interval while a detached remote stop/sync op is running (default 3s)
 	RaceStagger             time.Duration // stagger delay between parallel GPU racers (default 2s; 0 when SleepFn is overridden)
 	RaceDrainTimeout        time.Duration // max time to let in-flight parallel racers finish after a winner is found (default 45s)
+	AccountLockRoot         string        // optional override for per-account assign lock dir (defaults to parent of Store.Dir)
 
 	logMu                  sync.Mutex
 	activeAccount          *config.AccountProfile
@@ -53,7 +55,9 @@ type Watchdog struct {
 	reattachedToRunningJob bool   // true when ProvisionAndLaunch/acquireVM reattached to an already-running tmux job
 	networkOffline         bool   // true while paused waiting for local DNS/network connectivity
 	lastOfflineLog         time.Time
-	lowDiskNotified        bool // throttles low-disk warning to once per job
+	vmAcquiredAt           time.Time // timestamp when current VM was acquired (for early-preemption detection)
+	earlyLossCount         int       // consecutive early (<5m) VM losses/preemptions
+	lowDiskNotified        bool      // throttles low-disk warning to once per job
 	gpuName                string
 	vramGB                 float64
 	jobSeq                 int
@@ -278,10 +282,57 @@ func (w *Watchdog) ensureCodeSeededForActiveRemote(ctx context.Context) error {
 	return nil
 }
 
-// findActiveColabSession checks the active account's effective Colab session name (and
-// fallback primary session name). If not yet bound to a specific account and multiple
-// candidate accounts exist, it checks each candidate account so reattach/reuse always finds it.
-func (w *Watchdog) findActiveColabSession(ctx context.Context) (exists bool, uncertain bool) {
+func (w *Watchdog) accountLockRoot() string {
+	if w.Cfg != nil && w.Cfg.NoAccountLock {
+		return ""
+	}
+	if strings.TrimSpace(w.AccountLockRoot) != "" {
+		return w.AccountLockRoot
+	}
+	if w.Store != nil && strings.TrimSpace(w.Store.Dir) != "" {
+		return filepath.Dir(w.Store.Dir)
+	}
+	return ""
+}
+
+// discoveryAccounts returns accounts to scan when adopting an existing/orphaned Colab VM:
+// configured/active account first, then candidate accounts, then any remaining enabled accounts in AccountStore.
+func (w *Watchdog) discoveryAccounts() []*config.AccountProfile {
+	seen := make(map[string]bool)
+	var out []*config.AccountProfile
+	add := func(p *config.AccountProfile) {
+		if p == nil || p.Disabled || !p.HasCredentials() || seen[p.Name] {
+			return
+		}
+		seen[p.Name] = true
+		out = append(out, p)
+	}
+	add(w.activeAccount)
+	if w.AccountStore != nil && strings.TrimSpace(w.Cfg.Account) != "" {
+		if p, err := w.AccountStore.Get(w.Cfg.Account); err == nil {
+			add(p)
+		}
+	}
+	for _, p := range w.resolveCandidateAccounts() {
+		add(p)
+	}
+	if w.AccountStore != nil {
+		if all, err := w.AccountStore.ResolveCandidates("", "auto"); err == nil {
+			for _, p := range all {
+				add(p)
+			}
+		}
+	}
+	if len(out) == 0 {
+		return w.resolveCandidateAccounts()
+	}
+	return out
+}
+
+// findActiveColabSessionExact checks the active/candidate accounts for exact matches on
+// the configured colabSession or primary session name via SessionExists (without running
+// a full multi-account `colab sessions` scan).
+func (w *Watchdog) findActiveColabSessionExact(ctx context.Context) (exists bool, uncertain bool) {
 	checkOn := func(c colab.Client) (bool, bool) {
 		cur := w.colabSession()
 		ex, unc := c.SessionExists(ctx, cur)
@@ -298,7 +349,6 @@ func (w *Watchdog) findActiveColabSession(ctx context.Context) (exists bool, unc
 	if w.activeAccount != nil || strings.TrimSpace(w.Cfg.Account) != "" {
 		return checkOn(w.activeClient())
 	}
-
 	accts := w.resolveCandidateAccounts()
 	if len(accts) <= 1 {
 		return checkOn(w.activeClient())
@@ -315,6 +365,37 @@ func (w *Watchdog) findActiveColabSession(ctx context.Context) (exists bool, unc
 		}
 	}
 	return false, allUncertain
+}
+
+// findActiveColabSession checks the active account's effective Colab session name (and
+// fallback primary session name). If not found directly, it scans all enabled accounts
+// for any live `<session>` or parallel-race `<session>-<gpu>` (e.g. `<session>-a100`)
+// assignment so orphaned VMs are adopted seamlessly instead of allocating duplicates.
+func (w *Watchdog) findActiveColabSession(ctx context.Context) (exists bool, uncertain bool) {
+	if ex, unc := w.findActiveColabSessionExact(ctx); ex || unc {
+		return ex, unc
+	}
+
+	// Fallback discovery across all enabled accounts for exact or race-suffixed VMs
+	// (e.g. "<session>-a100", "<session>-g4") left behind after a killed parallel race.
+	discAccts := w.discoveryAccounts()
+	if foundAcct, foundSess, discUnc := DiscoverExistingColabSession(ctx, w.Client, discAccts, w.Cfg.Session, w.Cfg.ColabSession); foundSess != "" {
+		if foundSess != w.colabSession() || (foundAcct != nil && foundAcct.Name != w.Cfg.EffectiveAccount()) {
+			acctLabel := config.DefaultAccountName
+			if foundAcct != nil {
+				acctLabel = foundAcct.Name
+			}
+			w.logf("adopted existing live Colab VM %q on account %q (for session %q)", foundSess, acctLabel, w.Cfg.Session)
+		}
+		if foundAcct != nil {
+			w.setActiveAccount(foundAcct)
+		}
+		w.setColabSession(foundSess)
+		return true, false
+	} else if discUnc {
+		return false, true
+	}
+	return false, false
 }
 
 func (w *Watchdog) notify(title, msg string, level notify.Level) {
@@ -1191,7 +1272,7 @@ func (w *Watchdog) acquireVM(ctx context.Context) (gpu string, reattached bool, 
 		// On retry rounds, ALWAYS re-check whether our existing VM is still alive on Colab
 		// before calling `colab new` (protects against network-outage reconnects or late assignments).
 		if attempt > 1 {
-			exists, uncertain := w.findActiveColabSession(ctx)
+			exists, uncertain := w.findActiveColabSessionExact(ctx)
 			if uncertain {
 				w.logf("local network/Colab API unreachable while waiting to acquire VM; waiting 30s before re-checking existing session...")
 				if !w.sleep(ctx, 30*time.Second) {
@@ -1244,6 +1325,37 @@ func (w *Watchdog) acquireVM(ctx context.Context) (gpu string, reattached bool, 
 			}
 			attempt--
 			continue
+		}
+
+		// Reuse the freshly fetched assignments from InspectAccounts to detect & adopt any
+		// late-arriving or race-suffixed ("<session>-a100", etc.) VM with zero extra API calls!
+		if attempt > 1 {
+			if foundAcct, foundSess := matchExistingColabSessionInSnapshots(fleet.Accounts, w.Cfg.Session, w.Cfg.ColabSession); foundSess != "" {
+				if foundAcct != nil {
+					w.setActiveAccount(foundAcct)
+				}
+				w.setColabSession(foundSess)
+				reatt, warmOK, checkErr := w.tryReattachExistingVM(ctx)
+				if errors.Is(checkErr, errLocalNetworkOffline) {
+					w.logf("local network/DNS offline while probing discovered VM %q; waiting 30s...", foundSess)
+					if !w.sleep(ctx, 30*time.Second) {
+						return "", false, false, ctx.Err()
+					}
+					attempt--
+					continue
+				}
+				if reatt {
+					w.logf("adopted live Colab VM %q on account %q with running tmux job — reattaching instead of allocating!", foundSess, w.Cfg.EffectiveAccount())
+					return "", true, false, nil
+				}
+				if warmOK {
+					w.logf("adopted healthy Colab VM %q on account %q — reusing warm VM instead of calling colab new!", foundSess, w.Cfg.EffectiveAccount())
+					return "", false, true, nil
+				}
+				if checkErr != nil && !w.Cfg.Reprovision {
+					return "", false, false, fmt.Errorf("%w; refusing to clobber existing live VM without --reprovision", checkErr)
+				}
+			}
 		}
 
 		allPairs := buildAcquirePairs(gpuCandidates, accounts, snapByName, standardFallbacks)
@@ -1377,6 +1489,138 @@ func (w *Watchdog) acquireVM(ctx context.Context) (gpu string, reattached bool, 
 			continue
 		}
 
+		// Serialize in-flight `colab new` POST /tun/m/assign rounds per account across all local
+		// colab-runner sessions (prevents multi-watchdog burst assign storms & colliding 412s).
+		var releaseAccountLocks func()
+		if lockRoot := w.accountLockRoot(); lockRoot != "" {
+			acctSet := make(map[string]bool)
+			var sortedAccts []string
+			for _, p := range eligiblePairs {
+				if !acctSet[p.Account.Name] {
+					acctSet[p.Account.Name] = true
+					sortedAccts = append(sortedAccts, p.Account.Name)
+				}
+			}
+			sort.Strings(sortedAccts)
+
+			var releases []func()
+			lockedAccts := make(map[string]bool)
+			waitedForLock := false
+
+			if len(sortedAccts) > 1 {
+				// Fast try on each account so we immediately probe free accounts while another session uses a busy one.
+				for _, acctName := range sortedAccts {
+					rel, lErr := colab.AcquireAccountAssignLock(ctx, lockRoot, acctName, 100*time.Millisecond)
+					if lErr == nil {
+						releases = append(releases, rel)
+						lockedAccts[acctName] = true
+					} else if !errors.Is(lErr, colab.ErrExecLockBusy) && ctx.Err() != nil {
+						for _, r := range releases {
+							r()
+						}
+						return "", false, false, ctx.Err()
+					}
+				}
+			}
+			if len(lockedAccts) == 0 && len(sortedAccts) > 0 {
+				targetAcct := sortedAccts[0]
+				rel, lErr := colab.AcquireAccountAssignLock(ctx, lockRoot, targetAcct, 50*time.Millisecond)
+				if errors.Is(lErr, colab.ErrExecLockBusy) {
+					waitedForLock = true
+					w.logf("waiting for per-account assign lock on %q (another local colab-runner session is currently acquiring on this account)...", targetAcct)
+					rel, lErr = colab.AcquireAccountAssignLock(ctx, lockRoot, targetAcct, 45*time.Second)
+				}
+				if lErr != nil {
+					if ctx.Err() != nil {
+						return "", false, false, ctx.Err()
+					}
+					if errors.Is(lErr, colab.ErrExecLockBusy) {
+						w.logf("per-account assign lock on %q still busy after 45s; retrying next cycle...", targetAcct)
+						attempt-- // don't burn finite retries while another local session is acquiring
+						continue
+					}
+					w.logf("WARN: per-account assign lock error on %q (%v); proceeding unlocked", targetAcct, lErr)
+				} else {
+					releases = append(releases, rel)
+					lockedAccts[targetAcct] = true
+				}
+			}
+			releaseAccountLocks = func() {
+				for i := len(releases) - 1; i >= 0; i-- {
+					releases[i]()
+				}
+			}
+
+			// Filter eligiblePairs to accounts we actually locked this round.
+			if len(lockedAccts) > 0 && len(lockedAccts) < len(sortedAccts) {
+				var filtered []acquirePair
+				for _, p := range eligiblePairs {
+					if lockedAccts[p.Account.Name] {
+						filtered = append(filtered, p)
+					}
+				}
+				if len(filtered) > 0 {
+					w.logf("deferring busy account(s); acquiring on unlocked account(s) first")
+					eligiblePairs = filtered
+				}
+			}
+
+			// If we waited for another watchdog to finish acquiring, refresh live assignments and
+			// account caps on our locked account(s) so we immediately respect any VM or cap it recorded!
+			if waitedForLock && len(lockedAccts) > 0 {
+				var lockedProfs []*config.AccountProfile
+				for idx, a := range accounts {
+					if lockedAccts[a.Name] {
+						if w.AccountStore != nil {
+							if fresh, err := w.AccountStore.Get(a.Name); err == nil && fresh != nil {
+								accounts[idx] = fresh
+								a = fresh
+							}
+						}
+						lockedProfs = append(lockedProfs, a)
+					}
+				}
+				refreshed := InspectAccounts(ctx, w.Client, lockedProfs, w.Cfg.MinBalanceCU)
+				for _, s := range refreshed.Accounts {
+					if s != nil {
+						snapByName[s.Account] = s
+					}
+				}
+				var stillEligible []acquirePair
+				for _, p := range eligiblePairs {
+					if w.AccountStore != nil {
+						if fresh, err := w.AccountStore.Get(p.Account.Name); err == nil && fresh != nil {
+							p.Account = fresh
+						}
+					}
+					snap := snapByName[p.Account.Name]
+					gpuKey := config.NormalizeGPUKey(p.GPU.Name)
+					if snap != nil && snap.BelowBudget {
+						w.logf("skipping %s/%s after lock refresh: account at/below CU budget floor", p.Account.Name, dashEmpty(gpuKey))
+						continue
+					}
+					if gpuKey != "" && snap != nil {
+						capVal, capSrc := p.Account.EffectiveCap(gpuKey)
+						if capVal > 0 && snap.ActiveByGPU[gpuKey] >= capVal {
+							w.logf("skipping %s/%s after lock refresh: %s", p.Account.Name, gpuKey, formatQuotaReachedReason(p.Account.Name, gpuKey, snap.ActiveByGPU[gpuKey], capVal, capSrc))
+							continue
+						}
+					}
+					stillEligible = append(stillEligible, p)
+				}
+				if len(stillEligible) == 0 {
+					releaseAccountLocks()
+					if !w.sleep(ctx, 15*time.Second) {
+						return "", false, false, ctx.Err()
+					}
+					continue
+				}
+				eligiblePairs = stillEligible
+			}
+		} else {
+			releaseAccountLocks = func() {}
+		}
+
 		roundStart := w.now()
 		sawLocalOffline := false
 		sawQuotaFailure := false
@@ -1385,6 +1629,7 @@ func (w *Watchdog) acquireVM(ctx context.Context) (gpu string, reattached bool, 
 
 		if w.Cfg.AcquireParallel && len(eligiblePairs) > 1 {
 			winner, outcomes := w.acquireRoundParallel(ctx, attempt, maxAttempts, eligiblePairs, multiAccount)
+			releaseAccountLocks()
 			if ctx.Err() != nil {
 				return "", false, false, ctx.Err()
 			}
@@ -1393,6 +1638,7 @@ func (w *Watchdog) acquireVM(ctx context.Context) (gpu string, reattached bool, 
 					w.gpuName = winner.gpuInfo.Name
 					w.vramGB = winner.gpuInfo.VRAMMiB / 1024.0
 				}
+				w.vmAcquiredAt = w.now()
 				w.setActiveAccount(winner.pair.Account)
 				w.setColabSession(winner.colabSess)
 				if multiAccount || winner.colabSess != w.Cfg.Session || !winner.pair.Account.IsDefault() {
@@ -1433,6 +1679,9 @@ func (w *Watchdog) acquireVM(ctx context.Context) (gpu string, reattached bool, 
 				return "", false, false, permanentErr
 			}
 		} else {
+			var seqWon bool
+			var seqWinnerGPU string
+			var seqPermErr error
 			for _, pair := range eligiblePairs {
 				acctClient := w.clientForAccount(pair.Account)
 				acctDebug := colab.DescribeAccountDebug(pair.Account)
@@ -1447,6 +1696,7 @@ func (w *Watchdog) acquireVM(ctx context.Context) (gpu string, reattached bool, 
 							w.gpuName = info.Name
 							w.vramGB = info.VRAMMiB / 1024.0
 						}
+						w.vmAcquiredAt = w.now()
 						w.setActiveAccount(pair.Account)
 						w.setColabSession(w.Cfg.Session)
 						if multiAccount || !pair.Account.IsDefault() {
@@ -1454,7 +1704,9 @@ func (w *Watchdog) acquireVM(ctx context.Context) (gpu string, reattached bool, 
 						} else {
 							w.logf("VM acquired (gpu=%q)", pair.GPU.Name)
 						}
-						return pair.GPU.Name, false, false, nil
+						seqWon = true
+						seqWinnerGPU = pair.GPU.Name
+						break
 					}
 					lastErr = detail
 					w.logf("rejecting mismatched VM (%s %s: %s); releasing and retrying...", acctDebug, assignDesc, detail)
@@ -1468,7 +1720,8 @@ func (w *Watchdog) acquireVM(ctx context.Context) (gpu string, reattached bool, 
 				}
 				off, quota, capErr, fallbackNew, pErr := classifyNewFailure(pair, res, snapByName[pair.Account.Name], len(allPairs))
 				if pErr != nil {
-					return "", false, false, pErr
+					seqPermErr = pErr
+					break
 				}
 				if off {
 					sawLocalOffline = true
@@ -1483,6 +1736,13 @@ func (w *Watchdog) acquireVM(ctx context.Context) (gpu string, reattached bool, 
 				if fallbackNew {
 					unlockedFallback = true
 				}
+			}
+			releaseAccountLocks()
+			if seqWon {
+				return seqWinnerGPU, false, false, nil
+			}
+			if seqPermErr != nil {
+				return "", false, false, seqPermErr
 			}
 		}
 
@@ -1735,7 +1995,7 @@ func (w *Watchdog) bootstrapAndStartJob(ctx context.Context, warmReuse bool, upl
 	if err != nil {
 		return err
 	}
-	for _, line := range strings.Split(strings.TrimSpace(res.Stdout), "\n") {
+	for _, line := range strings.Split(strings.TrimSpace(colab.StripColabBanner(res.Stdout)), "\n") {
 		if line != "" && line != "BOOTSTRAP_OK" {
 			w.logf("remote: %s", line)
 		}
@@ -3113,15 +3373,37 @@ func (w *Watchdog) Run(ctx context.Context) (int, error) {
 			st.LastError = truncate(errDetail, 300)
 			_ = w.Store.SaveState(st)
 
-			w.logf("VM disconnected/unhealthy — auto-resuming (attempt %d/%d)...", st.Restarts, w.Cfg.MaxRestarts)
-			w.notify(
-				"VM Disconnected — Auto-Resuming",
-				fmt.Sprintf("Attempt %d/%d. Reprovisioning VM and restoring %s.\nLast output: %s", st.Restarts, w.Cfg.MaxRestarts, remoteLabel(w.Cfg), truncate(lastLine(lastLogTail), 140)),
-				notify.LevelWarning,
-			)
+			backoff := time.Duration(minInt(st.Restarts*5, 30)) * time.Second
+			if !w.vmAcquiredAt.IsZero() {
+				lived := w.now().Sub(w.vmAcquiredAt).Round(time.Second)
+				if lived >= 0 && lived < 5*time.Minute {
+					w.earlyLossCount++
+					earlyWaitSec := minInt(30*w.earlyLossCount, 180)
+					backoff = time.Duration(earlyWaitSec) * time.Second
+					earlyMsg := fmt.Sprintf("early VM loss/preemption detected (lived %s on account=%q gpu=%q colab_session=%q; Colab reclaimed assignment without local unassign, consecutive=%d) — cooling down %ds before re-acquiring (attempt %d/%d)...",
+						lived, w.Cfg.EffectiveAccount(), dashEmpty(st.GPUName), w.colabSession(), w.earlyLossCount, earlyWaitSec, st.Restarts, w.Cfg.MaxRestarts)
+					w.logf("WARN: %s", earlyMsg)
+					st.LastError = truncate(earlyMsg, 400)
+					_ = w.Store.SaveState(st)
+					w.notify("VM Disconnected — Auto-Resuming (Early Preemption)", earlyMsg, notify.LevelWarning)
+				} else {
+					w.logf("VM disconnected/unhealthy — auto-resuming (attempt %d/%d)...", st.Restarts, w.Cfg.MaxRestarts)
+					w.notify(
+						"VM Disconnected — Auto-Resuming",
+						fmt.Sprintf("Attempt %d/%d. Reprovisioning VM and restoring %s.\nLast output: %s", st.Restarts, w.Cfg.MaxRestarts, remoteLabel(w.Cfg), truncate(lastLine(lastLogTail), 140)),
+						notify.LevelWarning,
+					)
+				}
+			} else {
+				w.logf("VM disconnected/unhealthy — auto-resuming (attempt %d/%d)...", st.Restarts, w.Cfg.MaxRestarts)
+				w.notify(
+					"VM Disconnected — Auto-Resuming",
+					fmt.Sprintf("Attempt %d/%d. Reprovisioning VM and restoring %s.\nLast output: %s", st.Restarts, w.Cfg.MaxRestarts, remoteLabel(w.Cfg), truncate(lastLine(lastLogTail), 140)),
+					notify.LevelWarning,
+				)
+			}
 
 			// Backoff briefly before reprovisioning.
-			backoff := time.Duration(minInt(st.Restarts*5, 30)) * time.Second
 			if !w.sleep(ctx, backoff) {
 				return 0, ctx.Err()
 			}
@@ -3170,6 +3452,9 @@ func (w *Watchdog) Run(ctx context.Context) (int, error) {
 		consecutiveFailures = 0
 		w.clearNetworkOffline(st, fmt.Sprintf("resumed monitoring live VM (vm_state=%s, job_alive=%v)", st.VMState, probe.JobAlive))
 		now := w.now()
+		if w.earlyLossCount > 0 && !w.vmAcquiredAt.IsZero() && now.Sub(w.vmAcquiredAt) >= 5*time.Minute {
+			w.earlyLossCount = 0
+		}
 		st.LastHeartbeatAt = now.Format(time.RFC3339)
 		if probe.LastSync != "" {
 			st.LastSyncAt = probe.LastSync
@@ -3701,6 +3986,9 @@ func cleanBoxLine(s string) string {
 }
 
 func isColabBannerLine(s string) bool {
+	if colab.IsColabUpdateBannerLine(s) {
+		return true
+	}
 	lower := strings.ToLower(strings.TrimSpace(s))
 	return strings.HasPrefix(lower, "[colab] creating session ") ||
 		strings.HasPrefix(lower, "[colab] connecting to ") ||
@@ -3709,9 +3997,11 @@ func isColabBannerLine(s string) bool {
 
 // SummarizeCLIError extracts the meaningful tail / exception lines from Python Rich/Typer
 // tracebacks and general CLI failures so logs and alerts always show the real exception
-// (e.g. httpx.ReadTimeout, HTTP 503/403, etc.) instead of a truncated traceback box header.
+// (e.g. httpx.ReadTimeout, HTTP 503/403, Session not found, etc.) instead of a truncated
+// traceback box header or unsolicited `colab` CLI auto-update banner.
 func SummarizeCLIError(raw string, maxChars int) string {
-	cleaned := strings.ReplaceAll(stripANSI(raw), "\r\n", "\n")
+	cleaned := colab.StripColabBanner(stripANSI(raw))
+	cleaned = strings.ReplaceAll(cleaned, "\r\n", "\n")
 	cleaned = strings.ReplaceAll(cleaned, "\r", "\n")
 	rawLines := strings.Split(cleaned, "\n")
 

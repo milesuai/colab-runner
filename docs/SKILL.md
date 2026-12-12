@@ -123,8 +123,10 @@ colab-runner queue resume -s <session>
 colab-runner hold -s <session> --idle-timeout 45m
 colab-runner hold -s <session> --release
 
-# Reattach a fresh watchdog (e.g. after CLI upgrade or local detach) without interrupting the live tmux job:
-colab-runner attach -s <session> --detach
+# Reattach a fresh watchdog (e.g. after CLI upgrade or local detach) without interrupting the live tmux job
+# (automatically discovers & adopts orphaned "<session>-a100" / "<session>-g4" race VMs across all enabled accounts):
+colab-runner attach -s <session> --launchd   # macOS: launchd-supervised (recommended inside coding-agent harnesses)
+colab-runner supervise -s <session>          # macOS: promote an existing/dead watchdog into launchd without touching the VM
 ```
 
 ## 4. Monitoring, Retrieving Outputs, and Stopping

@@ -11,6 +11,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/milesuai/colab-runner/internal/config"
 )
@@ -155,12 +156,55 @@ func ParseWhoamiEmail(raw string) string {
 	return ""
 }
 
-// StripRichTracebackFrames strips ANSI escapes and Python/Rich traceback source-context
-// frames (e.g. `│ 170 │ except TooManyAssignmentsError: │`) while preserving actual CLI
-// messages and final exception lines. This prevents source-code snippets inside a 503
-// traceback from being misclassified as HTTP 412 quota errors.
+// IsColabUpdateBannerLine reports whether a line is part of google-colab-cli's unsolicited
+// upgrade banner (`[colab] A new version of Colab CLI is available: ...`).
+func IsColabUpdateBannerLine(line string) bool {
+	lower := strings.ToLower(strings.TrimSpace(ansiStripRe.ReplaceAllString(line, "")))
+	return strings.HasPrefix(lower, "[colab] a new version of colab cli is available:") ||
+		strings.HasPrefix(lower, "[colab] you can run 'colab update") ||
+		strings.HasPrefix(lower, "[colab] run 'colab update'") ||
+		strings.HasPrefix(lower, "[colab] run 'uv tool install") ||
+		strings.HasPrefix(lower, "[colab] run 'pip install") ||
+		strings.HasPrefix(lower, "[colab] to silence this check, set \"enable_update_check\": false")
+}
+
+// StripColabBanner removes google-colab-cli's unsolicited auto-update banner lines so they
+// never pollute bootstrap logs or truncate real probe/assign errors.
+func StripColabBanner(raw string) string {
+	clean := strings.ReplaceAll(raw, "\r\n", "\n")
+	lines := strings.Split(clean, "\n")
+	out := make([]string, 0, len(lines))
+	for _, line := range lines {
+		if IsColabUpdateBannerLine(line) {
+			continue
+		}
+		out = append(out, line)
+	}
+	return strings.Join(out, "\n")
+}
+
+// AcquireAccountAssignLock serializes in-flight `colab new` POST /tun/m/assign rounds per
+// Colab account across all local colab-runner watchdogs using a kernel-backed flock file.
+// Because the OS releases flocks immediately on process death/SIGKILL, dead watchdogs can
+// never leave stale locks behind.
+func AcquireAccountAssignLock(ctx context.Context, stateRoot, accountName string, wait time.Duration) (func(), error) {
+	if strings.TrimSpace(stateRoot) == "" {
+		return func() {}, nil
+	}
+	acct := strings.TrimSpace(accountName)
+	if acct == "" {
+		acct = config.DefaultAccountName
+	}
+	lockPath := filepath.Join(stateRoot, "_account_locks", acct+".assign.lock")
+	return AcquireSessionExecLock(ctx, lockPath, wait)
+}
+
+// StripRichTracebackFrames strips ANSI escapes, unsolicited colab update banners, and
+// Python/Rich traceback source-context frames (e.g. `│ 170 │ except TooManyAssignmentsError: │`)
+// while preserving actual CLI messages and final exception lines. This prevents source-code
+// snippets inside a 503 traceback from being misclassified as HTTP 412 quota errors.
 func StripRichTracebackFrames(raw string) string {
-	clean := ansiStripRe.ReplaceAllString(raw, "")
+	clean := StripColabBanner(ansiStripRe.ReplaceAllString(raw, ""))
 	clean = strings.ReplaceAll(clean, "\r\n", "\n")
 	lines := strings.Split(clean, "\n")
 	out := make([]string, 0, len(lines))

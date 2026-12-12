@@ -384,3 +384,184 @@ func raceSessionNameForPair(baseSession string, pair acquirePair, usedByAccount 
 	}
 	return raceSessionName(baseSession, pair.GPU, used)
 }
+
+var knownRaceAccelSlugs = map[string]bool{
+	"g4":   true,
+	"a100": true,
+	"h100": true,
+	"l4":   true,
+	"t4":   true,
+	"v5e1": true,
+	"v6e1": true,
+	"cpu":  true,
+}
+
+// MatchesRaceSessionName reports whether candidate is either exact baseSession or a
+// colab-runner parallel-race variant of baseSession such as "<baseSession>-a100",
+// "<baseSession>-g4", "<baseSession>-h100", or "<baseSession>-a100-2".
+// Unrelated sibling sessions (e.g. "proj-v5-t1" vs "proj-v5") return false.
+func MatchesRaceSessionName(candidate, baseSession string) bool {
+	cand := strings.TrimSpace(candidate)
+	base := strings.TrimSpace(baseSession)
+	if cand == "" || base == "" {
+		return false
+	}
+	if cand == base {
+		return true
+	}
+	prefix := base + "-"
+	if !strings.HasPrefix(cand, prefix) {
+		return false
+	}
+	rest := strings.ToLower(strings.TrimPrefix(cand, prefix))
+	if knownRaceAccelSlugs[rest] {
+		return true
+	}
+	// Handle numeric collision suffix like "<base>-a100-2".
+	if idx := strings.LastIndex(rest, "-"); idx > 0 {
+		slug := rest[:idx]
+		numPart := rest[idx+1:]
+		if knownRaceAccelSlugs[slug] && len(numPart) > 0 {
+			allDigits := true
+			for _, r := range numPart {
+				if r < '0' || r > '9' {
+					allDigits = false
+					break
+				}
+			}
+			return allDigits
+		}
+	}
+	return false
+}
+
+// DiscoverExistingColabSession scans the given accounts (in order) for a live Colab
+// assignment matching configuredColabSession, baseSession, or a race-suffixed variant
+// like "<baseSession>-a100". Returns the matched account & session name if found.
+func DiscoverExistingColabSession(
+	ctx context.Context,
+	baseClient colab.Client,
+	accounts []*config.AccountProfile,
+	baseSession string,
+	configuredColabSession string,
+) (foundAccount *config.AccountProfile, foundSession string, uncertain bool) {
+	if baseClient == nil || strings.TrimSpace(baseSession) == "" {
+		return nil, "", false
+	}
+	if len(accounts) == 0 {
+		accounts = []*config.AccountProfile{{Name: config.DefaultAccountName, AuthProvider: config.AuthProviderOAuth2}}
+	}
+
+	type acctScan struct {
+		acct      *config.AccountProfile
+		assigns   []colab.ActiveAssignment
+		uncertain bool
+	}
+	scans := make([]acctScan, len(accounts))
+	var wg sync.WaitGroup
+	for i, a := range accounts {
+		wg.Add(1)
+		go func(idx int, prof *config.AccountProfile) {
+			defer wg.Done()
+			c := clientForProfile(baseClient, prof)
+			res := c.SessionsRaw(ctx)
+			if colab.IsLocalNetworkError(res, nil) {
+				scans[idx] = acctScan{acct: prof, uncertain: true}
+				return
+			}
+			if !res.OK() && strings.TrimSpace(res.Stdout) == "" {
+				scans[idx] = acctScan{acct: prof, uncertain: true}
+				return
+			}
+			scans[idx] = acctScan{
+				acct:    prof,
+				assigns: colab.ParseSessionsOutput(res.Stdout),
+			}
+		}(i, a)
+	}
+	wg.Wait()
+
+	// Pass 1: exact match for configuredColabSession (if distinct from baseSession).
+	cfgSess := strings.TrimSpace(configuredColabSession)
+	if cfgSess != "" && cfgSess != baseSession {
+		for _, sc := range scans {
+			for _, asg := range sc.assigns {
+				if asg.Name == cfgSess {
+					return sc.acct, asg.Name, false
+				}
+			}
+		}
+	}
+	// Pass 2: exact match for baseSession.
+	for _, sc := range scans {
+		for _, asg := range sc.assigns {
+			if asg.Name == baseSession {
+				return sc.acct, asg.Name, false
+			}
+		}
+	}
+	// Pass 3: race-suffixed variant (e.g. "<baseSession>-a100", "<baseSession>-g4").
+	for _, sc := range scans {
+		for _, asg := range sc.assigns {
+			if MatchesRaceSessionName(asg.Name, baseSession) {
+				return sc.acct, asg.Name, false
+			}
+		}
+	}
+
+	allUncertain := len(scans) > 0
+	for _, sc := range scans {
+		if !sc.uncertain {
+			allUncertain = false
+			break
+		}
+	}
+	return nil, "", allUncertain
+}
+
+// matchExistingColabSessionInSnapshots matches configuredColabSession, baseSession, or any
+// race-suffixed variant (e.g. "<baseSession>-a100") using already-fetched AccountSnapshots
+// without issuing extra `colab sessions` subprocess calls.
+func matchExistingColabSessionInSnapshots(
+	snaps []*AccountSnapshot,
+	baseSession string,
+	configuredColabSession string,
+) (*config.AccountProfile, string) {
+	if strings.TrimSpace(baseSession) == "" {
+		return nil, ""
+	}
+	cfgSess := strings.TrimSpace(configuredColabSession)
+	if cfgSess != "" && cfgSess != baseSession {
+		for _, s := range snaps {
+			if s == nil {
+				continue
+			}
+			for _, asg := range s.Assignments {
+				if asg.Name == cfgSess {
+					return s.Profile, asg.Name
+				}
+			}
+		}
+	}
+	for _, s := range snaps {
+		if s == nil {
+			continue
+		}
+		for _, asg := range s.Assignments {
+			if asg.Name == baseSession {
+				return s.Profile, asg.Name
+			}
+		}
+	}
+	for _, s := range snaps {
+		if s == nil {
+			continue
+		}
+		for _, asg := range s.Assignments {
+			if MatchesRaceSessionName(asg.Name, baseSession) {
+				return s.Profile, asg.Name
+			}
+		}
+	}
+	return nil, ""
+}

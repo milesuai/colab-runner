@@ -64,6 +64,7 @@ type RunConfig struct {
 	AcquireRetries       int      `json:"acquire_retries"`
 	AcquireInterval      int      `json:"acquire_interval"`
 	AcquireParallel      bool     `json:"acquire_parallel,omitempty"`
+	NoAccountLock        bool     `json:"no_account_lock,omitempty"` // disable cross-session per-account assign serialization lock
 	BootstrapTimeoutSec  int      `json:"bootstrap_timeout_sec,omitempty"`
 	HeartbeatInterval    int      `json:"heartbeat_interval"`
 	SyncInterval         int      `json:"sync_interval"`

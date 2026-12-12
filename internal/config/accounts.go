@@ -159,9 +159,20 @@ func (p *AccountProfile) EffectiveAuthProvider() string {
 	return AuthProviderOAuth2
 }
 
+// DefaultLearnedCapTTL controls how long a dynamically learned HTTP 412 cap stays active
+// before expiring back to the built-in default cap (so transient capacity-crunch 412s
+// that temporarily throttle G4 to 1 never permanently downgrade an account from G4=2).
+var DefaultLearnedCapTTL = 2 * time.Hour
+
 // EffectiveCap returns the concurrent VM cap for gpu and its source ("override", "learned", "default", or "").
+// Learned HTTP 412 caps expire automatically after DefaultLearnedCapTTL; explicit overrides never expire.
 // A cap <= 0 means no known cap.
 func (p *AccountProfile) EffectiveCap(gpu string) (int, string) {
+	return p.EffectiveCapAt(gpu, time.Now().UTC())
+}
+
+// EffectiveCapAt evaluates EffectiveCap at an explicit timestamp (used by unit tests).
+func (p *AccountProfile) EffectiveCapAt(gpu string, now time.Time) (int, string) {
 	key := NormalizeGPUKey(gpu)
 	if key == "" {
 		return 0, ""
@@ -177,7 +188,17 @@ func (p *AccountProfile) EffectiveCap(gpu string) (int, string) {
 	}
 	if p != nil && p.LearnedCaps != nil {
 		if v, ok := p.LearnedCaps[key]; ok && v > 0 {
-			return v, "learned"
+			expired := false
+			if DefaultLearnedCapTTL > 0 && p.LearnedAt != nil {
+				if tsStr := strings.TrimSpace(p.LearnedAt[key]); tsStr != "" {
+					if ts, err := time.Parse(time.RFC3339, tsStr); err == nil && now.Sub(ts) > DefaultLearnedCapTTL {
+						expired = true
+					}
+				}
+			}
+			if !expired {
+				return v, "learned"
+			}
 		}
 	}
 	if v, ok := DefaultGPUCaps[key]; ok && v > 0 {

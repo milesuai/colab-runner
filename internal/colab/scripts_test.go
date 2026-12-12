@@ -550,3 +550,48 @@ func TestExecClientAccountArgsAndEnv(t *testing.T) {
 		t.Fatalf("expected GOOGLE_APPLICATION_CREDENTIALS=/tmp/acct2/credentials.json in env")
 	}
 }
+
+func TestStripColabBanner(t *testing.T) {
+	raw := strings.Join([]string{
+		"[colab] A new version of Colab CLI is available: 0.8.1 (current: 0.8.0).",
+		"[colab] You can run 'colab update --install' or 'uv tool upgrade google-colab-cli' to update.",
+		"[colab] To silence this check, set \"enable_update_check\": false in /Users/k/.config/colab-cli/settings.json.",
+		"[colab] Session 'vector-draw-v5-t1' not found.",
+	}, "\n")
+
+	cleaned := StripColabBanner(raw)
+	if strings.Contains(cleaned, "A new version of Colab CLI") || strings.Contains(cleaned, "enable_update_check") {
+		t.Fatalf("expected update banner lines stripped, got:\n%s", cleaned)
+	}
+	if strings.TrimSpace(cleaned) != "[colab] Session 'vector-draw-v5-t1' not found." {
+		t.Fatalf("unexpected cleaned output: %q", cleaned)
+	}
+}
+
+func TestAcquireAccountAssignLockSerializesAcrossCallers(t *testing.T) {
+	root := t.TempDir()
+	relDef, err := AcquireAccountAssignLock(context.Background(), root, "default", time.Second)
+	if err != nil {
+		t.Fatalf("AcquireAccountAssignLock(default): %v", err)
+	}
+
+	// Second caller for the SAME account must time out with ErrExecLockBusy while held.
+	if _, err2 := AcquireAccountAssignLock(context.Background(), root, "default", 150*time.Millisecond); !errors.Is(err2, ErrExecLockBusy) {
+		t.Fatalf("expected ErrExecLockBusy on same account, got: %v", err2)
+	}
+
+	// Caller for a DIFFERENT account ("tr") must acquire immediately without blocking!
+	relTR, errTR := AcquireAccountAssignLock(context.Background(), root, "tr", 150*time.Millisecond)
+	if errTR != nil {
+		t.Fatalf("expected different account 'tr' lock to succeed concurrently, got: %v", errTR)
+	}
+	relTR()
+
+	// Release default -> second caller succeeds immediately.
+	relDef()
+	relDef2, err3 := AcquireAccountAssignLock(context.Background(), root, "default", time.Second)
+	if err3 != nil {
+		t.Fatalf("AcquireAccountAssignLock(default) after release: %v", err3)
+	}
+	relDef2()
+}

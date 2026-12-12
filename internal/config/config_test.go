@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestRunConfigNormalizeDefaults(t *testing.T) {
@@ -467,5 +468,38 @@ func TestAccountStoreRoundTripCapsAndResolve(t *testing.T) {
 	}
 	if err := store.Remove("acct3"); err != nil {
 		t.Fatalf("Remove acct3: %v", err)
+	}
+}
+
+func TestLearnedCapTTLExpiry(t *testing.T) {
+	base := time.Date(2026, 12, 12, 6, 0, 0, 0, time.UTC)
+	prof := AccountProfile{
+		Name:         "default",
+		AuthProvider: AuthProviderOAuth2,
+		LearnedCaps:  map[string]int{"G4": 1, "A100": 1},
+		LearnedAt:    map[string]string{"G4": base.Format(time.RFC3339), "A100": base.Format(time.RFC3339)},
+	}
+
+	// Within TTL (30m later): learned caps apply.
+	if capVal, src := prof.EffectiveCapAt("G4", base.Add(30*time.Minute)); capVal != 1 || src != "learned" {
+		t.Fatalf("within TTL G4 = %d(%s), want 1(learned)", capVal, src)
+	}
+	if capVal, src := prof.EffectiveCapAt("A100", base.Add(30*time.Minute)); capVal != 1 || src != "learned" {
+		t.Fatalf("within TTL A100 = %d(%s), want 1(learned)", capVal, src)
+	}
+
+	// Past TTL (2h01m later): learned caps expire back to defaults (G4=2 default, A100=0 uncapped).
+	expired := base.Add(DefaultLearnedCapTTL + time.Minute)
+	if capVal, src := prof.EffectiveCapAt("G4", expired); capVal != 2 || src != "default" {
+		t.Fatalf("past TTL G4 = %d(%s), want 2(default)", capVal, src)
+	}
+	if capVal, src := prof.EffectiveCapAt("A100", expired); capVal != 0 || src != "" {
+		t.Fatalf("past TTL A100 = %d(%s), want 0('')", capVal, src)
+	}
+
+	// Explicit override never expires.
+	prof.GPUCaps = map[string]int{"G4": 3}
+	if capVal, src := prof.EffectiveCapAt("G4", expired); capVal != 3 || src != "override" {
+		t.Fatalf("explicit override G4 = %d(%s), want 3(override)", capVal, src)
 	}
 }

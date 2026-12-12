@@ -448,6 +448,7 @@ for step in range(start_step, total_steps):
               <tr><td><code>--acquire-retries</code></td><td><code>20</code></td><td>Max GPU acquisition retry rounds (<code>0</code> = retry indefinitely until stopped).</td></tr>
               <tr><td><code>--acquire-interval</code></td><td><code>30</code></td><td>Base wait seconds between retries (elapsed-aware: short 10–15 s breather after slow 30 s+ rounds; backs off up to <code>120 s</code> on fast errors).</td></tr>
               <tr><td><code>--acquire-parallel</code></td><td><code>false</code></td><td>Race eligible <code>(account, GPU)</code> candidates concurrently (e.g. <code>--gpu auto --accounts auto</code>), skipping at-quota pairs, keeping the highest-priority match and stopping extras.</td></tr>
+              <tr><td><code>--no-account-lock</code></td><td><code>false</code></td><td>Disable cross-session per-account assign serialization lock (<code>_account_locks/&lt;account&gt;.assign.lock</code>).</td></tr>
               <tr><td><code>--bootstrap-timeout</code></td><td><code>600</code></td><td>Max seconds for remote bootstrap/setup <code>colab exec</code> before timing out (retried once on transient drops).</td></tr>
               <tr><td><code>--heartbeat-interval</code></td><td><code>300</code></td><td>Max seconds between Jupyter kernel keep-alive heartbeats.</td></tr>
               <tr><td><code>--sync-interval</code></td><td><code>300</code></td><td>Seconds between VM-side periodic <code>flock</code>-locked <code>rclone sync</code> runs.</td></tr>
@@ -461,7 +462,8 @@ for step in range(start_step, total_steps):
               <tr><td><code>--replace</code></td><td><code>false</code></td><td>If a job is already running on this session, gracefully stop &amp; replace it on the same VM.</td></tr>
               <tr><td><code>--enqueue</code></td><td><code>false</code></td><td>If a job is already running on this session, append this job to the sequential queue.</td></tr>
               <tr><td><code>--keep</code></td><td><code>false</code></td><td>Legacy: leave VM running after exit without watchdog heartbeats (prefer <code>--idle-timeout</code>).</td></tr>
-              <tr><td><code>-d</code>, <code>--detach</code></td><td><code>false</code></td><td>Run watchdog detached in background (logs to <code>~/.local/state/colab-runner/&lt;s&gt;/watchdog.log</code>).</td></tr>
+              <tr><td><code>-d</code>, <code>--detach</code></td><td><code>false</code></td><td>Run watchdog detached in background (logs to <code>~/.local/state/colab-runner/&lt;s&gt;/watchdog.log</code>; scrubs agent-harness env vars).</td></tr>
+              <tr><td><code>--launchd</code>, <code>--supervised</code></td><td><code>false</code></td><td>macOS: run watchdog under a <code>launchd</code> LaunchAgent (survives shell/IDE/agent exits, auto-reattaches on crash; or set <code>COLAB_RUNNER_LAUNCHD=1</code>, or promote anytime with <code>colab-runner supervise -s &lt;s&gt;</code>).</td></tr>
               <tr><td><code>--no-prevent-sleep</code></td><td><code>false</code></td><td>Disable macOS <code>caffeinate -i</code> idle-sleep prevention.</td></tr>
               <tr><td><code>--exclude</code></td><td><em>repeatable</em></td><td>Extra <code>rclone</code> exclude patterns appended to built-in defaults &amp; <code>.colabignore</code>.</td></tr>
               <tr><td><code>--slack-webhook</code></td><td><code>$COLAB_SLACK_WEBHOOK_URL</code></td><td>Slack Incoming Webhook URL.</td></tr>

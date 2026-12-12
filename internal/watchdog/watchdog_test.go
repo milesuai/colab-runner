@@ -2210,9 +2210,10 @@ func TestAcquireVMLearnsCapFromHTTP412AndReportsQuotaReason(t *testing.T) {
 			mu.Lock()
 			defer mu.Unlock()
 			sessionsCalls++
-			// Calls 1 (round 1 inspect), 2 (round 1 412 re-check), 3 (round 2 inspect): A100 still active.
-			// Call 4+ (round 3 inspect): A100 ended!
-			if sessionsCalls >= 4 {
+			// Calls 1 (startup orphan-discovery scan), 2 (round 1 inspect), 3 (round 1 412 re-check),
+			// 4 (round 2 inspect): A100 still active.
+			// Call 5+ (round 3 inspect): A100 ended!
+			if sessionsCalls >= 5 {
 				a100Active = false
 			}
 			if a100Active {
@@ -2697,5 +2698,294 @@ func TestAcquireVM412AtZeroActiveNonHighMemDoesNotFreeze10m(t *testing.T) {
 	}
 	if strings.Contains(logBuf.String(), "HTTP 412 hold") {
 		t.Fatalf("0-active single-candidate 412 should not enter 10m hold:\n%s", logBuf.String())
+	}
+}
+
+func TestSummarizeCLIErrorStripsColabUpdateBanner(t *testing.T) {
+	// Exact production probe failure where colab CLI's unsolicited update banner consumed
+	// all 180 chars of SummarizeCLIError and hid the actual `Session not found` error.
+	raw := strings.Join([]string{
+		"[colab] A new version of Colab CLI is available: 0.8.1 (current: 0.8.0).",
+		"[colab] You can run 'colab update --install' or 'uv tool upgrade google-colab-cli' to update.",
+		"[colab] To silence this check, set \"enable_update_check\": false in /Users/k/.config/colab-cli/settings.json.",
+		"[colab] Session 'vector-draw-v5-t1' not found.",
+	}, "\n")
+
+	got := SummarizeCLIError(raw, 180)
+	if strings.Contains(got, "A new version of Colab CLI") || strings.Contains(got, "enable_update_check") {
+		t.Fatalf("update banner leaked into SummarizeCLIError: %q", got)
+	}
+	if !strings.Contains(got, "Session 'vector-draw-v5-t1' not found.") {
+		t.Fatalf("expected real error preserved in SummarizeCLIError, got: %q", got)
+	}
+}
+
+func TestMatchesRaceSessionNameAndAdoptsOrphanedRaceVM(t *testing.T) {
+	for _, match := range []string{
+		"vector-draw-v5-t2",
+		"vector-draw-v5-t2-a100",
+		"vector-draw-v5-t2-g4",
+		"vector-draw-v5-t2-h100",
+		"vector-draw-v5-t2-a100-2",
+		"vector-draw-v5-t2-v5e1",
+	} {
+		if !MatchesRaceSessionName(match, "vector-draw-v5-t2") {
+			t.Fatalf("expected MatchesRaceSessionName(%q, vector-draw-v5-t2) = true", match)
+		}
+	}
+	for _, nonMatch := range []string{
+		"vector-draw-v5-t1",
+		"vector-draw-v5-t2-extra",
+		"vector-draw-v5-t2-a100-foo",
+		"other-a100",
+	} {
+		if MatchesRaceSessionName(nonMatch, "vector-draw-v5-t2") {
+			t.Fatalf("expected MatchesRaceSessionName(%q, vector-draw-v5-t2) = false", nonMatch)
+		}
+	}
+
+	// Integration: an orphaned race-acquired VM "testjob-a100" is live on account "tr",
+	// while config.json has Account="" and ColabSession="". Both attach and start must
+	// discover and adopt "testjob-a100" on "tr" without calling colab new!
+	defClient := &fakeClient{
+		existsQueue:    []struct{ exists, uncertain bool }{{false, false}},
+		sessionsOutput: "",
+	}
+	trClient := &fakeClient{
+		existsQueue:    []struct{ exists, uncertain bool }{{false, false}},
+		sessionsOutput: "[testjob-a100] gpu-a100-hm-abc123 | Hardware: A100 | Shape: High-RAM | Variant: GPU\n",
+		gpuCheckFn: func(session string) colab.CmdResult {
+			if session != "testjob-a100" {
+				return colab.CmdResult{ExitCode: 1, Stderr: "wrong session " + session}
+			}
+			return colab.CmdResult{ExitCode: 0, Stdout: `COLAB_RUNNER_GPU={"has_gpu":true,"name":"NVIDIA A100-SXM4-80GB","vram_mib":81920}` + "\n"}
+		},
+		execHandlers: []func(string) colab.CmdResult{
+			// 1. Attach initial probe: tmux job is alive!
+			func(string) colab.CmdResult {
+				return probeOK(colab.ProbeResult{Heartbeat: true, JobAlive: true, SyncAlive: true, Restored: true, LogFile: "job-001.log"})
+			},
+			// 2. Main loop probe: job finishes cleanly!
+			func(string) colab.CmdResult {
+				return probeOK(colab.ProbeResult{Heartbeat: true, JobAlive: false, SyncAlive: true, Restored: true, StatusRun: "run-001", ExitCode: intPtr(0)})
+			},
+		},
+	}
+	rootClient := &fakeClient{
+		accountClients: map[string]*fakeClient{
+			"default": defClient,
+			"tr":      trClient,
+		},
+	}
+
+	acctStore, _ := makeTestAccountStore(t, config.AccountProfile{
+		Name:         "tr",
+		Email:        "tr@example.com",
+		AuthProvider: config.AuthProviderADC,
+	})
+	defProf, _ := acctStore.Get("default")
+
+	wd, _, logBuf := makeTestWatchdog(t, rootClient, func(c *config.RunConfig) {
+		c.Account = ""      // intentionally unset (simulating overwritten config.json)
+		c.ColabSession = "" // intentionally unset (simulating orphaned race name)
+		c.GPU = "G4,A100"
+		c.MinVRAMGB = 75
+	})
+	wd.AccountStore = acctStore
+	wd.CandidateAccounts = []*config.AccountProfile{defProf} // even when only default was passed!
+	wd.AttachOnly = true
+
+	rc, err := wd.Run(context.Background())
+	if err != nil || rc != 0 {
+		t.Fatalf("expected attach to adopt orphaned testjob-a100 on tr, got rc=%d err=%v\nlog:\n%s", rc, err, logBuf.String())
+	}
+	if defClient.newCalls != 0 || trClient.newCalls != 0 {
+		t.Fatalf("expected 0 colab new calls when adopting orphan; def=%d tr=%d", defClient.newCalls, trClient.newCalls)
+	}
+	if wd.Cfg.Account != "tr" || wd.Cfg.ColabSession != "testjob-a100" {
+		t.Fatalf("expected adopted cfg Account=tr ColabSession=testjob-a100, got Account=%q ColabSession=%q", wd.Cfg.Account, wd.Cfg.ColabSession)
+	}
+	if len(trClient.probeSessions) == 0 || trClient.probeSessions[0] != "testjob-a100" {
+		t.Fatalf("expected probes routed to trClient/testjob-a100, got %v", trClient.probeSessions)
+	}
+	if !strings.Contains(logBuf.String(), `adopted existing live Colab VM "testjob-a100" on account "tr"`) {
+		t.Fatalf("expected adoption log message, got:\n%s", logBuf.String())
+	}
+}
+
+func TestAcquireVMSerializesSameAccountAcrossWatchdogs(t *testing.T) {
+	// Two watchdogs share the same state lock root and target account "default" (G4 cap=2).
+	// Account starts with 1 active G4. Watchdog 1 acquires the 2nd G4 (taking 150ms).
+	// Watchdog 2 MUST wait on the per-account assign lock (max concurrent NewSession == 1),
+	// then refresh InspectAccounts after lock release, see 2/2 G4 active, and skip without
+	// firing a colliding POST /tun/m/assign!
+	lockRoot := t.TempDir()
+	acctStore, cands := makeTestAccountStore(t)
+
+	var mu sync.Mutex
+	inFlight := 0
+	maxInFlight := 0
+	activeG4s := 1
+	wd1EnteredNew := make(chan struct{})
+	var wd1Once sync.Once
+
+	makeClient := func() *fakeClient {
+		return &fakeClient{
+			sessionsFn: func(_ context.Context) colab.CmdResult {
+				mu.Lock()
+				n := activeG4s
+				mu.Unlock()
+				var lines []string
+				for i := 1; i <= n; i++ {
+					lines = append(lines, fmt.Sprintf("[live-g4-%d] gpu-g4-s-%d | Hardware: G4 | Shape: Standard | Variant: GPU", i, i))
+				}
+				return colab.CmdResult{ExitCode: 0, Stdout: strings.Join(lines, "\n")}
+			},
+			usageOutput: "Current balance: 1500.00 compute units\nUsage rate: 12.35/hr\nActive assignments: 1\n",
+			newSessionFn: func(_ context.Context, session, gpu, _ string, _ bool) colab.CmdResult {
+				mu.Lock()
+				inFlight++
+				if inFlight > maxInFlight {
+					maxInFlight = inFlight
+				}
+				mu.Unlock()
+				wd1Once.Do(func() { close(wd1EnteredNew) })
+				time.Sleep(150 * time.Millisecond)
+				mu.Lock()
+				inFlight--
+				activeG4s++
+				mu.Unlock()
+				return colab.CmdResult{ExitCode: 0, Stdout: "Session READY."}
+			},
+			gpuCheckFn: func(_ string) colab.CmdResult {
+				return colab.CmdResult{ExitCode: 0, Stdout: `COLAB_RUNNER_GPU={"has_gpu":true,"name":"NVIDIA RTX PRO 6000 Blackwell Server Edition","vram_mib":97887}` + "\n"}
+			},
+			execHandlers: []func(string) colab.CmdResult{
+				func(string) colab.CmdResult {
+					return probeOK(colab.ProbeResult{Heartbeat: true, JobAlive: false, Restored: true, StatusRun: "run-001", ExitCode: intPtr(0)})
+				},
+			},
+		}
+	}
+
+	c1 := makeClient()
+	wd1, _, log1 := makeTestWatchdog(t, c1, func(c *config.RunConfig) {
+		c.Session = "sess-one"
+		c.GPU = "G4"
+		c.MinVRAMGB = 75
+		c.AcquireRetries = 2
+	})
+	wd1.AccountStore = acctStore
+	wd1.CandidateAccounts = cands
+	wd1.AccountLockRoot = lockRoot
+
+	c2 := makeClient()
+	wd2, _, log2 := makeTestWatchdog(t, c2, func(c *config.RunConfig) {
+		c.Session = "sess-two"
+		c.GPU = "G4"
+		c.MinVRAMGB = 75
+		c.AcquireRetries = 2
+	})
+	wd2.AccountStore = acctStore
+	wd2.CandidateAccounts = cands
+	wd2.AccountLockRoot = lockRoot
+
+	var wg sync.WaitGroup
+	var err1, err2 error
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		_, err1 = wd1.Run(context.Background())
+	}()
+
+	// Wait until wd1 holds the account assign lock and is inside NewSession, then start wd2!
+	<-wd1EnteredNew
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		_, err2 = wd2.Run(context.Background())
+	}()
+	wg.Wait()
+
+	if err1 != nil {
+		t.Fatalf("wd1 expected clean completion, got: %v\nlog1:\n%s", err1, log1.String())
+	}
+	if err2 == nil {
+		t.Fatalf("wd2 expected quota-blocked error once wd1 took the 2nd G4 slot\nlog2:\n%s", log2.String())
+	}
+	mu.Lock()
+	gotMax := maxInFlight
+	mu.Unlock()
+	if gotMax != 1 {
+		t.Fatalf("expected max concurrent NewSession on same account == 1, got %d", gotMax)
+	}
+	if c1.newCalls != 1 || c2.newCalls != 0 {
+		t.Fatalf("expected c1.newCalls=1 and c2.newCalls=0 (skipped after lock refresh!), got c1=%d c2=%d\nlog2:\n%s", c1.newCalls, c2.newCalls, log2.String())
+	}
+	if !strings.Contains(log2.String(), `waiting for per-account assign lock on "default"`) ||
+		!strings.Contains(log2.String(), `skipping default/G4 after lock refresh`) {
+		t.Fatalf("expected lock wait + post-lock quota skip logs in wd2:\n%s", log2.String())
+	}
+}
+
+func TestEarlyVMLossPreemptionDetectionAndCooldown(t *testing.T) {
+	now := time.Date(2026, 12, 11, 23, 18, 0, 0, time.UTC)
+	var sleeps []time.Duration
+
+	client := &fakeClient{
+		existsQueue: []struct{ exists, uncertain bool }{
+			{false, false}, // initial ProvisionAndLaunch
+			{false, false}, // SessionExists after 2 probe failures -> VM vanished!
+			{false, false}, // recovery ProvisionAndLaunch
+		},
+		gpuCheckFn: func(_ string) colab.CmdResult {
+			return colab.CmdResult{ExitCode: 0, Stdout: `COLAB_RUNNER_GPU={"has_gpu":true,"name":"NVIDIA RTX PRO 6000 Blackwell Server Edition","vram_mib":97887}` + "\n"}
+		},
+		execHandlers: []func(string) colab.CmdResult{
+			// 90s after acquisition: VM disappears (404 / Session not found)!
+			func(string) colab.CmdResult {
+				now = now.Add(90 * time.Second)
+				return colab.CmdResult{ExitCode: 1, Stderr: "[colab] Session 'testjob' not found."}
+			},
+			func(string) colab.CmdResult {
+				return colab.CmdResult{ExitCode: 1, Stderr: "[colab] Session 'testjob' not found."}
+			},
+			// After recovery: completes cleanly!
+			func(string) colab.CmdResult {
+				return probeOK(colab.ProbeResult{Heartbeat: true, JobAlive: false, Restored: true, StatusRun: "run-001", ExitCode: intPtr(0)})
+			},
+		},
+	}
+
+	wd, alerts, logBuf := makeTestWatchdog(t, client, func(c *config.RunConfig) {
+		c.GPU = "G4"
+		c.FailureThreshold = 2
+	})
+	wd.NowFn = func() time.Time { return now }
+	wd.SleepFn = func(_ context.Context, d time.Duration) bool {
+		sleeps = append(sleeps, d)
+		return true
+	}
+
+	rc, err := wd.Run(context.Background())
+	if err != nil || rc != 0 {
+		t.Fatalf("expected recovery after early preemption, got rc=%d err=%v\nlog:\n%s", rc, err, logBuf.String())
+	}
+	logs := logBuf.String()
+	if !strings.Contains(logs, "WARN: early VM loss/preemption detected (lived 1m30s") {
+		t.Fatalf("expected early preemption warning in logs, got:\n%s", logs)
+	}
+	joinedAlerts := strings.Join(*alerts, "\n")
+	if !strings.Contains(joinedAlerts, "Early Preemption") {
+		t.Fatalf("expected Early Preemption notification, got:\n%s", joinedAlerts)
+	}
+	foundCooldown := false
+	for _, d := range sleeps {
+		if d == 30*time.Second {
+			foundCooldown = true
+		}
+	}
+	if !foundCooldown {
+		t.Fatalf("expected 30s early-preemption cooldown sleep, got sleeps=%v", sleeps)
 	}
 }

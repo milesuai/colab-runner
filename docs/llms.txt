@@ -38,9 +38,10 @@ colab-runner account login acct2   # interactive OAuth2 login (stored 0600, no g
 colab-runner account ls
 
 # Start unattended GPU run across accounts (cost order G4 -> A100:high-mem -> H100, quota-aware, 30m warm hold)
+# On macOS (especially inside coding-agent harnesses), prefer --launchd (or export COLAB_RUNNER_LAUNCHD=1) over --detach:
 colab-runner start -s myjob \
   --gpu auto --min-vram-gb 75 --accounts auto --min-balance-cu 100 \
-  --acquire-parallel --idle-timeout 30m --acquire-retries 0 --detach \
+  --acquire-parallel --idle-timeout 30m --acquire-retries 0 --launchd \
   --git-repo . --git-ref HEAD \
   --setup "uv pip install --system -q -r requirements.txt" \
   --cmd "python3 -u train.py"
@@ -52,7 +53,8 @@ colab-runner cancel -s myjob --idle-timeout 20m
 colab-runner queue add -s myjob --name eval --cmd "python3 -u eval.py"
 colab-runner queue ls -s myjob
 colab-runner hold -s myjob --idle-timeout 45m
-colab-runner attach -s myjob --detach   # reattach fresh watchdog to live VM & queue without interrupting job
+colab-runner attach -s myjob --launchd     # reattach fresh watchdog (auto-adopts orphaned "<session>-a100" VMs across accounts)
+colab-runner supervise -s myjob            # macOS: hand off existing/dead session to launchd LaunchAgent without touching VM
 
 # Monitor (uses locked colab exec — never blocks SSH slot; pass --cached for instant offline read)
 colab-runner status -s myjob

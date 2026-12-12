@@ -2518,3 +2518,184 @@ func TestAcquireVMUsesWinningAccountRemotePrefixAndRcloneConfig(t *testing.T) {
 		t.Fatalf("expected upload using rclone2.conf, got %v", acct2Client.rcloneCopyConfs)
 	}
 }
+
+func TestAcquireVMRich503TracebackNotMisclassifiedAs412OnSecondAccount(t *testing.T) {
+	// Reproduces v0.4.0 bug where Rich's 503 traceback included line 170 `except TooManyAssignmentsError:`,
+	// causing colab-runner to falsely classify a 503 capacity error on account "tr" as an HTTP 412 quota hold!
+	rich503 := strings.Join([]string{
+		"╭───────────────────── Traceback (most recent call last) ──────────────────────╮",
+		"│ /Users/k/.local/share/uv/tools/google-colab-cli/.../session.py:167 in new    │",
+		"│ ❱ 167 │   │   res = state.client.assign(uuid.uuid4(), variant=variant)       │",
+		"│   170 │   except TooManyAssignmentsError:                                    │",
+		"╰──────────────────────────────────────────────────────────────────────────────╯",
+		"ColabRequestError: Failed to issue request POST https://colab.research.google.com/tun/m/assign?variant=GPU&accelerator=G4: Service Unavailable",
+	}, "\n")
+
+	attempts := 0
+	trClient := &fakeClient{
+		existsQueue: []struct{ exists, uncertain bool }{{false, false}, {false, false}},
+		usageOutput: "Current balance: 2500.00 compute units\nUsage rate: 0.00/hr\nActive assignments: 0\n",
+		newSessionFn: func(_ context.Context, _, _, _ string, _ bool) colab.CmdResult {
+			attempts++
+			if attempts == 1 {
+				return colab.CmdResult{ExitCode: 1, Stdout: "[colab] Creating session 'testjob'...", Stderr: rich503}
+			}
+			return colab.CmdResult{ExitCode: 0, Stdout: "Session READY."}
+		},
+		gpuCheckFn: func(_ string) colab.CmdResult {
+			return colab.CmdResult{ExitCode: 0, Stdout: `COLAB_RUNNER_GPU={"has_gpu":true,"name":"NVIDIA RTX PRO 6000 Blackwell Server Edition","vram_mib":97887}` + "\n"}
+		},
+		execHandlers: []func(string) colab.CmdResult{
+			func(string) colab.CmdResult {
+				return probeOK(colab.ProbeResult{Heartbeat: true, JobAlive: false, Restored: true, StatusRun: "run-001", ExitCode: intPtr(0)})
+			},
+		},
+	}
+	rootClient := &fakeClient{accountClients: map[string]*fakeClient{"tr": trClient}}
+	acctStore, _ := makeTestAccountStore(t, config.AccountProfile{
+		Name:         "tr",
+		Email:        "tr@example.com",
+		AuthProvider: config.AuthProviderADC,
+	})
+	trProf, _ := acctStore.Get("tr")
+
+	wd, _, logBuf := makeTestWatchdog(t, rootClient, func(c *config.RunConfig) {
+		c.Account = "tr"
+		c.Accounts = []string{"tr"}
+		c.GPU = "G4"
+		c.MinVRAMGB = 75
+		c.AcquireRetries = 3
+	})
+	wd.AccountStore = acctStore
+	wd.CandidateAccounts = []*config.AccountProfile{trProf}
+
+	rc, err := wd.Run(context.Background())
+	if err != nil || rc != 0 {
+		t.Fatalf("expected 503 retry to succeed on attempt 2, got rc=%d err=%v\nlog:\n%s", rc, err, logBuf.String())
+	}
+	if attempts != 2 {
+		t.Fatalf("expected 2 attempts (round 1 503, round 2 READY), got %d", attempts)
+	}
+	logs := logBuf.String()
+	if strings.Contains(logs, "HTTP 412") || strings.Contains(logs, "quota reached") {
+		t.Fatalf("Rich 503 traceback must NOT be logged as HTTP 412 / quota reached:\n%s", logs)
+	}
+	for _, want := range []string{`account="tr"`, `auth=adc`, `variant=GPU accelerator=G4 shape=standard`, `Service Unavailable`} {
+		if !strings.Contains(logs, want) {
+			t.Fatalf("expected diagnostic log to contain %q:\n%s", want, logs)
+		}
+	}
+	lastErrBytes, _ := os.ReadFile(wd.Store.LastErrorLogPath)
+	if !strings.Contains(string(lastErrBytes), "Service Unavailable") {
+		t.Fatalf("expected raw 503 stderr preserved in last_error.log, got:\n%s", string(lastErrBytes))
+	}
+}
+
+func TestAcquireVM412AtZeroActiveHighMemFallsBackToStandardShape(t *testing.T) {
+	// Account "tr" has 0 active VMs, refuses A100:high-mem with a REAL HTTP 412,
+	// and grants standard A100 (80 GiB) immediately via automatic shape fallback!
+	var seenShapes []bool
+	trClient := &fakeClient{
+		existsQueue: []struct{ exists, uncertain bool }{{false, false}, {false, false}},
+		usageOutput: "Current balance: 2500.00 compute units\nUsage rate: 0.00/hr\nActive assignments: 0\n",
+		newSessionFn: func(_ context.Context, _, gpu string, _ string, highMem bool) colab.CmdResult {
+			seenShapes = append(seenShapes, highMem)
+			if highMem {
+				return colab.CmdResult{
+					ExitCode: 1,
+					Stderr:   "[colab] Allocation refused (precondition failed). This can mean too many active sessions, or a temporary usage or capacity limit.",
+				}
+			}
+			return colab.CmdResult{ExitCode: 0, Stdout: "Session READY."}
+		},
+		gpuCheckFn: func(_ string) colab.CmdResult {
+			return colab.CmdResult{ExitCode: 0, Stdout: `COLAB_RUNNER_GPU={"has_gpu":true,"name":"NVIDIA A100-SXM4-80GB","vram_mib":81920}` + "\n"}
+		},
+		execHandlers: []func(string) colab.CmdResult{
+			func(string) colab.CmdResult {
+				return probeOK(colab.ProbeResult{Heartbeat: true, JobAlive: false, Restored: true, StatusRun: "run-001", ExitCode: intPtr(0)})
+			},
+		},
+	}
+	rootClient := &fakeClient{accountClients: map[string]*fakeClient{"tr": trClient}}
+	acctStore, _ := makeTestAccountStore(t, config.AccountProfile{
+		Name:         "tr",
+		AuthProvider: config.AuthProviderADC,
+	})
+	trProf, _ := acctStore.Get("tr")
+
+	wd, _, logBuf := makeTestWatchdog(t, rootClient, func(c *config.RunConfig) {
+		c.Account = "tr"
+		c.Accounts = []string{"tr"}
+		c.GPU = "A100:high-mem"
+		c.MinVRAMGB = 75
+		c.AcquireRetries = 3
+	})
+	wd.AccountStore = acctStore
+	wd.CandidateAccounts = []*config.AccountProfile{trProf}
+
+	rc, err := wd.Run(context.Background())
+	if err != nil || rc != 0 {
+		t.Fatalf("expected standard-shape fallback after High-RAM 412, got rc=%d err=%v\nlog:\n%s", rc, err, logBuf.String())
+	}
+	if len(seenShapes) != 2 || !seenShapes[0] || seenShapes[1] {
+		t.Fatalf("expected [highMem=true, highMem=false], got %v", seenShapes)
+	}
+	if !strings.Contains(logBuf.String(), "falling back to standard shape") {
+		t.Fatalf("expected standard-shape fallback log:\n%s", logBuf.String())
+	}
+}
+
+func TestAcquireVM412AtZeroActiveNonHighMemDoesNotFreeze10m(t *testing.T) {
+	// Single non-high-mem GPU (G4) gets real HTTP 412 at 0 active / 0 total active on attempt 1,
+	// and succeeds on attempt 2 without getting trapped in a 10m hold!
+	attempts := 0
+	trClient := &fakeClient{
+		existsQueue: []struct{ exists, uncertain bool }{{false, false}, {false, false}},
+		usageOutput: "Current balance: 2500.00 compute units\nUsage rate: 0.00/hr\nActive assignments: 0\n",
+		newSessionFn: func(_ context.Context, _, _, _ string, _ bool) colab.CmdResult {
+			attempts++
+			if attempts == 1 {
+				return colab.CmdResult{
+					ExitCode: 1,
+					Stderr:   "[colab] Allocation refused (precondition failed). Temporary usage or capacity limit.",
+				}
+			}
+			return colab.CmdResult{ExitCode: 0, Stdout: "Session READY."}
+		},
+		gpuCheckFn: func(_ string) colab.CmdResult {
+			return colab.CmdResult{ExitCode: 0, Stdout: `COLAB_RUNNER_GPU={"has_gpu":true,"name":"NVIDIA RTX PRO 6000 Blackwell Server Edition","vram_mib":97887}` + "\n"}
+		},
+		execHandlers: []func(string) colab.CmdResult{
+			func(string) colab.CmdResult {
+				return probeOK(colab.ProbeResult{Heartbeat: true, JobAlive: false, Restored: true, StatusRun: "run-001", ExitCode: intPtr(0)})
+			},
+		},
+	}
+	rootClient := &fakeClient{accountClients: map[string]*fakeClient{"tr": trClient}}
+	acctStore, _ := makeTestAccountStore(t, config.AccountProfile{
+		Name:         "tr",
+		AuthProvider: config.AuthProviderADC,
+	})
+	trProf, _ := acctStore.Get("tr")
+
+	wd, _, logBuf := makeTestWatchdog(t, rootClient, func(c *config.RunConfig) {
+		c.Account = "tr"
+		c.Accounts = []string{"tr"}
+		c.GPU = "G4"
+		c.AcquireRetries = 3
+	})
+	wd.AccountStore = acctStore
+	wd.CandidateAccounts = []*config.AccountProfile{trProf}
+
+	rc, err := wd.Run(context.Background())
+	if err != nil || rc != 0 {
+		t.Fatalf("expected attempt 2 retry without 10m freeze, got rc=%d err=%v\nlog:\n%s", rc, err, logBuf.String())
+	}
+	if attempts != 2 {
+		t.Fatalf("expected 2 attempts (no 10m hold freeze), got %d", attempts)
+	}
+	if strings.Contains(logBuf.String(), "HTTP 412 hold") {
+		t.Fatalf("0-active single-candidate 412 should not enter 10m hold:\n%s", logBuf.String())
+	}
+}

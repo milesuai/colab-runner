@@ -76,6 +76,7 @@ var (
 	usageRateRe   = regexp.MustCompile(`(?i)Usage rate:\s*([0-9]+(?:\.[0-9]+)?)/hr`)
 	activeCountRe = regexp.MustCompile(`(?i)Active assignments:\s*([0-9]+)`)
 	whoamiEmailRe = regexp.MustCompile(`(?i)^(?:Email|Logged in as):\s*(\S+)`)
+	ansiStripRe   = regexp.MustCompile(`\x1b\[[0-9;]*[a-zA-Z]`)
 )
 
 // ParseSessionsOutput parses `colab sessions` stdout into structured ActiveAssignment records.
@@ -154,18 +155,102 @@ func ParseWhoamiEmail(raw string) string {
 	return ""
 }
 
+// StripRichTracebackFrames strips ANSI escapes and Python/Rich traceback source-context
+// frames (e.g. `│ 170 │ except TooManyAssignmentsError: │`) while preserving actual CLI
+// messages and final exception lines. This prevents source-code snippets inside a 503
+// traceback from being misclassified as HTTP 412 quota errors.
+func StripRichTracebackFrames(raw string) string {
+	clean := ansiStripRe.ReplaceAllString(raw, "")
+	clean = strings.ReplaceAll(clean, "\r\n", "\n")
+	lines := strings.Split(clean, "\n")
+	out := make([]string, 0, len(lines))
+	inRichBox := false
+	inStdTraceback := false
+	for _, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "╭") || strings.HasPrefix(trimmed, "┌") {
+			inRichBox = true
+			continue
+		}
+		if strings.HasPrefix(trimmed, "╰") || strings.HasPrefix(trimmed, "└") {
+			inRichBox = false
+			continue
+		}
+		if inRichBox || strings.HasPrefix(trimmed, "│") || strings.HasPrefix(trimmed, "┃") || strings.HasPrefix(trimmed, "├") {
+			continue
+		}
+		if strings.HasPrefix(trimmed, "Traceback (most recent call last):") {
+			inStdTraceback = true
+			continue
+		}
+		if inStdTraceback {
+			if trimmed == "" || strings.HasPrefix(line, " ") || strings.HasPrefix(line, "\t") {
+				continue
+			}
+			inStdTraceback = false
+		}
+		out = append(out, line)
+	}
+	return strings.Join(out, "\n")
+}
+
+// DescribeAssignQuery formats the exact /tun/m/assign accelerator & shape parameters
+// corresponding to `colab new --gpu ... --tpu ... [--high-mem]` for diagnostic logging.
+func DescribeAssignQuery(gpu, tpu string, highMem bool) string {
+	g := strings.ToUpper(strings.TrimSpace(gpu))
+	t := strings.ToUpper(strings.TrimSpace(tpu))
+	variant := "DEFAULT"
+	acc := "NONE"
+	if t != "" {
+		variant = "TPU"
+		acc = t
+	} else if g != "" {
+		variant = "GPU"
+		acc = g
+	}
+	shape := "standard"
+	if highMem && acc != "L4" && acc != "V5E1" && acc != "V6E1" {
+		shape = "hm"
+	}
+	return fmt.Sprintf("variant=%s accelerator=%s shape=%s", variant, acc, shape)
+}
+
+// DescribeAccountDebug formats safe (token-free) account auth diagnostics for watchdog logs & last_error.log.
+func DescribeAccountDebug(p *config.AccountProfile) string {
+	if p == nil {
+		return `account="default" auth=oauth2`
+	}
+	auth := p.EffectiveAuthProvider()
+	if auth == config.AuthProviderADC {
+		return fmt.Sprintf(`account=%q auth=%s creds=%q sessions=%q`, p.Name, auth, config.ExpandPath(p.CredentialsFile), config.ExpandPath(p.SessionsFile))
+	}
+	if sf := strings.TrimSpace(p.SessionsFile); sf != "" {
+		return fmt.Sprintf(`account=%q auth=%s sessions=%q`, p.Name, auth, config.ExpandPath(sf))
+	}
+	return fmt.Sprintf(`account=%q auth=%s`, p.Name, auth)
+}
+
 // IsQuotaRefusedError reports whether `colab new` failed due to HTTP 412 (per-GPU/account quota refused).
+// Strips Rich/Python traceback source-context boxes first so `except TooManyAssignmentsError:`
+// inside a 503 traceback frame is never misclassified as HTTP 412.
 func IsQuotaRefusedError(res CmdResult) bool {
-	lower := strings.ToLower(res.Stdout + "\n" + res.Stderr)
+	filtered := StripRichTracebackFrames(res.Stdout + "\n" + res.Stderr)
+	lower := strings.ToLower(filtered)
 	for _, marker := range []string{
 		"allocation refused",
 		"precondition failed",
-		"toomanyassignmentserror",
 		"http 412",
 		"status 412",
 		"412 precondition",
 	} {
 		if strings.Contains(lower, marker) {
+			return true
+		}
+	}
+	for _, line := range strings.Split(lower, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "toomanyassignmentserror") ||
+			strings.HasPrefix(trimmed, "colab_cli.client.toomanyassignmentserror") {
 			return true
 		}
 	}
@@ -175,7 +260,7 @@ func IsQuotaRefusedError(res CmdResult) bool {
 // IsAcceleratorEntitlementError reports whether `colab new` returned HTTP 400 because the account
 // lacks quota/entitlement for the requested accelerator.
 func IsAcceleratorEntitlementError(res CmdResult) bool {
-	lower := strings.ToLower(res.Stdout + "\n" + res.Stderr)
+	lower := strings.ToLower(StripRichTracebackFrames(res.Stdout + "\n" + res.Stderr))
 	for _, marker := range []string{
 		"backend rejected accelerator",
 		"not have quota or entitlement",
@@ -189,7 +274,7 @@ func IsAcceleratorEntitlementError(res CmdResult) bool {
 
 // IsCapacityError reports whether `colab new` failed due to backend capacity / transient 5xx / read timeout.
 func IsCapacityError(res CmdResult) bool {
-	lower := strings.ToLower(res.Stdout + "\n" + res.Stderr)
+	lower := strings.ToLower(StripRichTracebackFrames(res.Stdout + "\n" + res.Stderr))
 	for _, marker := range []string{
 		"service unavailable",
 		"503",

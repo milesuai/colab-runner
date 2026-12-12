@@ -445,6 +445,74 @@ func TestErrorClassifiers412Vs503Vs400(t *testing.T) {
 	}
 }
 
+func TestRichTraceback503WithExceptTooManyAssignmentsIsCapacityNotQuota(t *testing.T) {
+	// Exact Rich traceback emitted by google-colab-cli on HTTP 503 Service Unavailable:
+	// line 170 of colab_cli/commands/session.py (`except TooManyAssignmentsError:`) appears
+	// inside the Rich source-code context frame and MUST NOT trigger IsQuotaRefusedError!
+	rich503 := strings.Join([]string{
+		"[colab] Creating session 'vector-draw-v5-t1'...",
+		"╭───────────────────── Traceback (most recent call last) ──────────────────────╮",
+		"│ /Users/k/.local/share/uv/tools/google-colab-cli/.../session.py:167 in new    │",
+		"│   165 │   typer.echo(f\"[colab] Creating session '{name}'...\")                │",
+		"│   166 │   try:                                                               │",
+		"│ ❱ 167 │   │   res = state.client.assign(uuid.uuid4(), variant=variant)       │",
+		"│   170 │   except TooManyAssignmentsError:                                    │",
+		"│ /Users/k/.local/share/uv/tools/google-colab-cli/.../client.py:297 in assign  │",
+		"│   297 │   │   if status == 412:                                              │",
+		"│   298 │   │   │   raise TooManyAssignmentsError(str(e))                      │",
+		"╰──────────────────────────────────────────────────────────────────────────────╯",
+		"ColabRequestError: Failed to issue request POST",
+		"https://colab.research.google.com/tun/m/assign?nbh=abc&variant=GPU&accelerator=G4: Service Unavailable",
+	}, "\n")
+
+	res := CmdResult{ExitCode: 1, Stderr: rich503}
+	if IsQuotaRefusedError(res) {
+		t.Fatalf("Rich 503 traceback containing 'except TooManyAssignmentsError:' must NOT be classified as HTTP 412 quota refusal")
+	}
+	if !IsCapacityError(res) {
+		t.Fatalf("Rich 503 traceback should be classified as capacity error")
+	}
+	if IsAcceleratorEntitlementError(res) {
+		t.Fatalf("Rich 503 traceback should not be classified as HTTP 400 entitlement error")
+	}
+
+	// Standard (non-Rich) Python traceback with `except TooManyAssignmentsError:` in source context:
+	std503 := "Traceback (most recent call last):\n  File \"session.py\", line 167, in new\n    except TooManyAssignmentsError:\nColabRequestError: Service Unavailable\n"
+	if IsQuotaRefusedError(CmdResult{ExitCode: 1, Stderr: std503}) {
+		t.Fatalf("standard Python 503 traceback must NOT be classified as HTTP 412 quota refusal")
+	}
+
+	// Real 412 message and real standalone TooManyAssignmentsError exception MUST still match:
+	if !IsQuotaRefusedError(CmdResult{ExitCode: 1, Stderr: "[colab] Allocation refused (precondition failed). Run `colab stop`."}) {
+		t.Fatalf("real 412 Allocation refused message must match IsQuotaRefusedError")
+	}
+	if !IsQuotaRefusedError(CmdResult{ExitCode: 1, Stderr: "╰──────╯\nTooManyAssignmentsError: 412 Precondition Failed\n"}) {
+		t.Fatalf("real TooManyAssignmentsError exception line after box must match IsQuotaRefusedError")
+	}
+
+	// Verify assign query & account debug helpers:
+	if got := DescribeAssignQuery("G4", "", false); got != "variant=GPU accelerator=G4 shape=standard" {
+		t.Fatalf("DescribeAssignQuery(G4): got %q", got)
+	}
+	if got := DescribeAssignQuery("a100", "", true); got != "variant=GPU accelerator=A100 shape=hm" {
+		t.Fatalf("DescribeAssignQuery(A100 hm): got %q", got)
+	}
+	if got := DescribeAssignQuery("L4", "", true); got != "variant=GPU accelerator=L4 shape=standard" {
+		t.Fatalf("DescribeAssignQuery(L4 hm->standard): got %q", got)
+	}
+	dbg := DescribeAccountDebug(&config.AccountProfile{
+		Name:            "tr",
+		AuthProvider:    config.AuthProviderADC,
+		CredentialsFile: "/tmp/tr/credentials.json",
+		SessionsFile:    "/tmp/tr/sessions.json",
+	})
+	for _, want := range []string{`account="tr"`, `auth=adc`, `creds="/tmp/tr/credentials.json"`, `sessions="/tmp/tr/sessions.json"`} {
+		if !strings.Contains(dbg, want) {
+			t.Fatalf("DescribeAccountDebug missing %q: %s", want, dbg)
+		}
+	}
+}
+
 func TestExecClientAccountArgsAndEnv(t *testing.T) {
 	// Default OAuth2 account: zero extra flags, no GOOGLE_APPLICATION_CREDENTIALS injection.
 	t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", "")

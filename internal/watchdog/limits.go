@@ -255,19 +255,31 @@ func formatQuotaReachedReason(accountName, gpu string, active, capVal int, capSo
 }
 
 type acquirePair struct {
-	Account *config.AccountProfile
-	GPU     gpuCandidate
-	PairKey string // "<account>|<GPU_KEY>"
-	Rank    int    // 0 = highest priority across all (account, GPU) pairs
+	Account  *config.AccountProfile
+	GPU      gpuCandidate
+	PairKey  string // "<account>|<GPU_KEY>"
+	ShapeKey string // "<account>|<GPU_KEY>|hm" or "<account>|<GPU_KEY>|std"
+	Rank     int    // 0 = highest priority across all (account, GPU) pairs
+}
+
+func makeShapeKey(accountName, gpuKey string, highMem bool) string {
+	shape := "std"
+	if highMem {
+		shape = "hm"
+	}
+	return accountName + "|" + gpuKey + "|" + shape
 }
 
 // buildAcquirePairs constructs the priority-ordered list of (account, GPU) pairs.
 // Ordering is GPU-tier-first (respecting explicit --gpu order unless --gpu auto / --gpu-order cost),
 // and within each GPU tier prefers lower Priority, then higher CU headroom above floor.
+// If standardFallbacks marks an "<account>|<GPU_KEY>" whose High-RAM request hit HTTP 412 at 0 active,
+// a standard-shape fallback candidate for that (account, GPU) is automatically appended if not already present.
 func buildAcquirePairs(
 	gpuCandidates []gpuCandidate,
 	accounts []*config.AccountProfile,
 	snapshots map[string]*AccountSnapshot,
+	standardFallbacks map[string]bool,
 ) []acquirePair {
 	if len(accounts) == 0 {
 		accounts = []*config.AccountProfile{{Name: config.DefaultAccountName, AuthProvider: config.AuthProviderOAuth2}}
@@ -291,17 +303,43 @@ func buildAcquirePairs(
 	})
 
 	pairs := make([]acquirePair, 0, len(gpuCandidates)*len(orderedAccts))
+	seenShape := make(map[string]bool)
 	rank := 0
 	for _, g := range gpuCandidates {
 		gKey := config.NormalizeGPUKey(g.Name)
 		for _, a := range orderedAccts {
+			pk := a.Name + "|" + gKey
+			sk := makeShapeKey(a.Name, gKey, g.HighMem)
+			if seenShape[sk] {
+				continue
+			}
+			seenShape[sk] = true
 			pairs = append(pairs, acquirePair{
-				Account: a,
-				GPU:     g,
-				PairKey: a.Name + "|" + gKey,
-				Rank:    rank,
+				Account:  a,
+				GPU:      g,
+				PairKey:  pk,
+				ShapeKey: sk,
+				Rank:     rank,
 			})
 			rank++
+			// If High-RAM was refused (412 at 0 active) on this (account, GPU), also offer standard shape fallback.
+			if g.HighMem && standardFallbacks != nil && standardFallbacks[pk] {
+				stdKey := makeShapeKey(a.Name, gKey, false)
+				if !seenShape[stdKey] {
+					seenShape[stdKey] = true
+					stdGPU := g
+					stdGPU.HighMem = false
+					stdGPU.Raw = g.Name + ":standard-fallback"
+					pairs = append(pairs, acquirePair{
+						Account:  a,
+						GPU:      stdGPU,
+						PairKey:  pk,
+						ShapeKey: stdKey,
+						Rank:     rank,
+					})
+					rank++
+				}
+			}
 		}
 	}
 	return pairs

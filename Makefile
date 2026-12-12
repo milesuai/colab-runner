@@ -1,6 +1,6 @@
 BINARY := colab-runner
 INSTALL_DIR := $(HOME)/.local/bin
-VERSION ?= $(shell git describe --tags --exact-match 2>/dev/null || echo 0.4.0-dev)
+VERSION ?= $(shell git describe --tags --exact-match 2>/dev/null || echo 0.4.1-dev)
 COMMIT ?= $(shell git rev-parse --short HEAD 2>/dev/null || echo none)
 DATE ?= $(shell date -u +%Y-%m-%dT%H:%M:%SZ)
 LDFLAGS := -s -w -X main.version=$(VERSION) -X main.commit=$(COMMIT) -X main.date=$(DATE)

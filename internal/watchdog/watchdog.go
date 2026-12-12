@@ -517,7 +517,7 @@ func mismatchCooldownSkipRounds(mismatchCount int) int {
 }
 
 func isPermanentProvisionError(combined string) bool {
-	lower := strings.ToLower(combined)
+	lower := strings.ToLower(colab.StripRichTracebackFrames(combined))
 	for _, marker := range []string{
 		"unsupported gpu",
 		"invalid gpu",
@@ -946,13 +946,10 @@ func (w *Watchdog) acquireRoundParallel(
 		go func(p acquirePair, raceSess string) {
 			defer wg.Done()
 			acctClient := w.clientForAccount(p.Account)
-			if multiAccount {
-				w.logf("acquiring VM (parallel attempt %d%s, account=%q gpu=%q session=%q min_vram=%.1fGiB tpu=%q high_mem=%v)...",
-					attempt, formatMaxAttempts(maxAttempts), p.Account.Name, p.GPU.Name, raceSess, w.Cfg.MinVRAMGB, w.Cfg.TPU, p.GPU.HighMem)
-			} else {
-				w.logf("acquiring VM (parallel attempt %d%s, gpu=%q session=%q min_vram=%.1fGiB tpu=%q high_mem=%v)...",
-					attempt, formatMaxAttempts(maxAttempts), p.GPU.Name, raceSess, w.Cfg.MinVRAMGB, w.Cfg.TPU, p.GPU.HighMem)
-			}
+			assignDesc := colab.DescribeAssignQuery(p.GPU.Name, w.Cfg.TPU, p.GPU.HighMem)
+			acctDebug := colab.DescribeAccountDebug(p.Account)
+			w.logf("acquiring VM (parallel attempt %d%s, %s %s session=%q min_vram=%.1fGiB)...",
+				attempt, formatMaxAttempts(maxAttempts), acctDebug, assignDesc, raceSess, w.Cfg.MinVRAMGB)
 			res := acctClient.NewSession(raceCtx, raceSess, p.GPU.Name, w.Cfg.TPU, p.GPU.HighMem)
 			if res.OK() {
 				if ctx.Err() != nil {
@@ -1049,7 +1046,9 @@ func (w *Watchdog) acquireVM(ctx context.Context) (gpu string, reattached bool, 
 	mismatchCount := make(map[string]int)
 	cooldownUntil := make(map[string]int)
 	quota412Hold := make(map[string]quotaHoldEntry)
+	standardFallbacks := make(map[string]bool)
 	entitlementBlocked := make(map[string]bool)
+	hasRealCmdFailure := false
 	var lastErr string
 
 	totalPairsCount := len(gpuCandidates) * len(accounts)
@@ -1060,32 +1059,35 @@ func (w *Watchdog) acquireVM(ctx context.Context) (gpu string, reattached bool, 
 			hintedA100HighMem = true
 			w.logf("hint: Colab assigned Standard A100-40GB; pass --gpu ...,A100:high-mem (or --high-mem) to request Colab's High-RAM A100 shape")
 		}
-		if totalPairsCount <= 1 {
+		if totalPairsCount <= 1 && len(standardFallbacks) == 0 {
 			return
 		}
-		mismatchCount[pair.PairKey]++
-		skipRounds := mismatchCooldownSkipRounds(mismatchCount[pair.PairKey])
-		cooldownUntil[pair.PairKey] = attempt + skipRounds + 1
+		mismatchCount[pair.ShapeKey]++
+		skipRounds := mismatchCooldownSkipRounds(mismatchCount[pair.ShapeKey])
+		cooldownUntil[pair.ShapeKey] = attempt + skipRounds + 1
 		if multiAccount {
 			w.logf("cooling down %s/%s for %d round(s) after %d VRAM/GPU mismatch(es) (next eligible attempt %d)",
-				pair.Account.Name, pair.GPU.Raw, skipRounds, mismatchCount[pair.PairKey], cooldownUntil[pair.PairKey])
+				pair.Account.Name, pair.GPU.Raw, skipRounds, mismatchCount[pair.ShapeKey], cooldownUntil[pair.ShapeKey])
 		} else {
 			w.logf("cooling down gpu=%q for %d round(s) after %d VRAM/GPU mismatch(es) (next eligible attempt %d)",
-				pair.GPU.Raw, skipRounds, mismatchCount[pair.PairKey], cooldownUntil[pair.PairKey])
+				pair.GPU.Raw, skipRounds, mismatchCount[pair.ShapeKey], cooldownUntil[pair.ShapeKey])
 		}
 	}
 
-	classifyNewFailure := func(pair acquirePair, res colab.CmdResult, snap *AccountSnapshot) (isOffline bool, isQuota bool, isCapacity bool, permErr error) {
+	classifyNewFailure := func(pair acquirePair, res colab.CmdResult, snap *AccountSnapshot, candidateCount int) (isOffline bool, isQuota bool, isCapacity bool, unlockedFallback bool, permErr error) {
 		combined := strings.TrimSpace(res.Stdout + "\n" + res.Stderr)
 		summary := summarizeCmdError(res, nil, 500)
 		gpuKey := config.NormalizeGPUKey(pair.GPU.Name)
+		acctDebug := colab.DescribeAccountDebug(pair.Account)
+		assignDesc := colab.DescribeAssignQuery(pair.GPU.Name, w.Cfg.TPU, pair.GPU.HighMem)
+		hasRealCmdFailure = true
 
 		if colab.IsLocalNetworkError(res, nil) {
-			_ = w.Store.SaveLastErrorLog(fmt.Sprintf("colab new (account=%q, gpu=%q)", pair.Account.Name, pair.GPU.Name), res.ExitCode, res.Stdout, res.Stderr, res.Err)
-			lastErr = fmt.Sprintf("local network/DNS offline during colab new (account=%q, gpu=%q): %s", pair.Account.Name, pair.GPU.Name, truncate(summary, 240))
+			_ = w.Store.SaveLastErrorLog(fmt.Sprintf("colab new network offline (%s %s)", acctDebug, assignDesc), res.ExitCode, res.Stdout, res.Stderr, res.Err)
+			lastErr = fmt.Sprintf("local network/DNS offline during colab new (%s %s): %s", acctDebug, assignDesc, truncate(summary, 240))
 			w.recordStateLastError(lastErr)
 			w.logf("%s — pausing before re-checking existing VM...", lastErr)
-			return true, false, false, nil
+			return true, false, false, false, nil
 		}
 
 		if colab.IsQuotaRefusedError(res) {
@@ -1107,7 +1109,8 @@ func (w *Watchdog) acquireVM(ctx context.Context) (gpu string, reattached bool, 
 			}
 
 			var msg string
-			if gpuKey != "" && liveActive > 0 {
+			switch {
+			case gpuKey != "" && liveActive > 0:
 				if pair.Account.LearnedCaps == nil {
 					pair.Account.LearnedCaps = map[string]int{}
 				}
@@ -1119,7 +1122,7 @@ func (w *Watchdog) acquireVM(ctx context.Context) (gpu string, reattached bool, 
 				// If an explicit --cap override is higher (or 0 = uncapped), still pause probes
 				// with quota412Hold so we never hammer HTTP 412 every round.
 				if effCap, _ := pair.Account.EffectiveCap(gpuKey); effCap == 0 || effCap > liveActive {
-					quota412Hold[pair.PairKey] = quotaHoldEntry{
+					quota412Hold[pair.ShapeKey] = quotaHoldEntry{
 						until:              w.now().Add(10 * time.Minute),
 						totalActiveAtBlock: totalActive,
 					}
@@ -1129,44 +1132,59 @@ func (w *Watchdog) acquireVM(ctx context.Context) (gpu string, reattached bool, 
 				} else {
 					msg = fmt.Sprintf("%s quota reached on account %q (%d/%d active; HTTP 412 allocation refused)", gpuKey, pair.Account.Name, liveActive, liveActive)
 				}
-			} else {
-				// 412 with 0 active of this GPU: hold for slow re-probe (10m or until total active drops).
-				quota412Hold[pair.PairKey] = quotaHoldEntry{
-					until:              w.now().Add(10 * time.Minute),
+			case pair.GPU.HighMem:
+				// HTTP 412 at 0 active on High-RAM shape (e.g. plan/shape restriction):
+				// hold High-RAM for 5m and automatically fall back to Standard shape for this (account, GPU).
+				quota412Hold[pair.ShapeKey] = quotaHoldEntry{
+					until:              w.now().Add(5 * time.Minute),
 					totalActiveAtBlock: totalActive,
 				}
-				msg = fmt.Sprintf("%s allocation refused on account %q (HTTP 412 with 0 %s active, %d total active; pausing probes for 10m or until a session ends)",
+				if gpuKey != "" && !standardFallbacks[pair.PairKey] {
+					standardFallbacks[pair.PairKey] = true
+					unlockedFallback = true
+				}
+				msg = fmt.Sprintf("%s High-RAM shape refused on account %q (HTTP 412 with 0 %s active, %d total active; holding shape=hm for 5m and falling back to standard shape)",
 					dashEmpty(gpuKey), pair.Account.Name, dashEmpty(gpuKey), totalActive)
+			case totalActive > 0 || candidateCount > 1:
+				// HTTP 412 at 0 active on non-high-mem while other shapes/GPUs/accounts exist (or other VMs are running):
+				// short 2m hold on this pair so we immediately retry the next shape/GPU/account instead of pausing 10m.
+				quota412Hold[pair.ShapeKey] = quotaHoldEntry{
+					until:              w.now().Add(2 * time.Minute),
+					totalActiveAtBlock: totalActive,
+				}
+				msg = fmt.Sprintf("%s allocation refused on account %q (HTTP 412 with 0 %s active, %d total active; cooling down 2m and trying next shape/GPU/account)",
+					dashEmpty(gpuKey), pair.Account.Name, dashEmpty(gpuKey), totalActive)
+			default:
+				// HTTP 412 at 0 active and 0 total active on the only non-high-mem candidate:
+				// Colab uses 412 for temporary usage/capacity limits too; retry on normal backoff rather than freezing 10m.
+				msg = fmt.Sprintf("%s allocation refused on account %q (HTTP 412 with 0 %s active, 0 total active; temporary usage/capacity refusal — retrying without 10m hold)",
+					dashEmpty(gpuKey), pair.Account.Name, dashEmpty(gpuKey))
 			}
 			lastErr = msg
-			_ = w.Store.SaveLastErrorLog(fmt.Sprintf("colab new quota refused — %s", msg), res.ExitCode, res.Stdout, res.Stderr, res.Err)
+			_ = w.Store.SaveLastErrorLog(fmt.Sprintf("colab new HTTP 412 (%s %s) — %s", acctDebug, assignDesc, msg), res.ExitCode, res.Stdout, res.Stderr, res.Err)
 			w.recordStateLastError(msg)
-			w.logf("quota reached: %s (full output: %s)", msg, w.Store.LastErrorLogPath)
-			return false, true, false, nil
+			w.logf("quota reached: %s [%s %s] (full output: %s)", msg, acctDebug, assignDesc, w.Store.LastErrorLogPath)
+			return false, true, false, unlockedFallback, nil
 		}
 
 		if colab.IsAcceleratorEntitlementError(res) {
 			entitlementBlocked[pair.PairKey] = true
 			msg := fmt.Sprintf("account %q is not entitled to %s (HTTP 400): %s", pair.Account.Name, dashEmpty(gpuKey), truncate(summary, 240))
 			lastErr = msg
-			_ = w.Store.SaveLastErrorLog(fmt.Sprintf("colab new entitlement rejected (account=%q, gpu=%q)", pair.Account.Name, pair.GPU.Name), res.ExitCode, res.Stdout, res.Stderr, res.Err)
+			_ = w.Store.SaveLastErrorLog(fmt.Sprintf("colab new HTTP 400 entitlement rejected (%s %s)", acctDebug, assignDesc), res.ExitCode, res.Stdout, res.Stderr, res.Err)
 			w.recordStateLastError(msg)
-			w.logf("entitlement rejected: %s (skipping %s on %q)", msg, dashEmpty(gpuKey), pair.Account.Name)
-			return false, true, false, nil
+			w.logf("entitlement rejected: %s [%s %s] (skipping %s on %q)", msg, acctDebug, assignDesc, dashEmpty(gpuKey), pair.Account.Name)
+			return false, true, false, false, nil
 		}
 
-		_ = w.Store.SaveLastErrorLog(fmt.Sprintf("colab new (account=%q, gpu=%q)", pair.Account.Name, pair.GPU.Name), res.ExitCode, res.Stdout, res.Stderr, res.Err)
-		if multiAccount {
-			lastErr = fmt.Sprintf("colab new (account=%q, gpu=%q) failed (exit %d): %s", pair.Account.Name, pair.GPU.Name, res.ExitCode, summary)
-		} else {
-			lastErr = fmt.Sprintf("colab new (gpu=%q) failed (exit %d): %s", pair.GPU.Name, res.ExitCode, summary)
-		}
+		_ = w.Store.SaveLastErrorLog(fmt.Sprintf("colab new failed (%s %s)", acctDebug, assignDesc), res.ExitCode, res.Stdout, res.Stderr, res.Err)
+		lastErr = fmt.Sprintf("colab new [%s %s] failed (exit %d): %s", acctDebug, assignDesc, res.ExitCode, summary)
 		w.recordStateLastError(lastErr)
 		w.logf("acquisition failed: %s (full output: %s)", lastErr, w.Store.LastErrorLogPath)
 		if isPermanentProvisionError(combined) {
-			return false, false, false, fmt.Errorf("permanent provisioning error: %s", lastErr)
+			return false, false, false, false, fmt.Errorf("permanent provisioning error: %s", lastErr)
 		}
-		return false, false, colab.IsCapacityError(res) || true, nil
+		return false, false, colab.IsCapacityError(res) || true, false, nil
 	}
 
 	for attempt := 1; maxAttempts == 0 || attempt <= maxAttempts; attempt++ {
@@ -1228,7 +1246,7 @@ func (w *Watchdog) acquireVM(ctx context.Context) (gpu string, reattached bool, 
 			continue
 		}
 
-		allPairs := buildAcquirePairs(gpuCandidates, accounts, snapByName)
+		allPairs := buildAcquirePairs(gpuCandidates, accounts, snapByName, standardFallbacks)
 		now := w.now()
 
 		var eligiblePairs []acquirePair
@@ -1269,7 +1287,7 @@ func (w *Watchdog) acquireVM(ctx context.Context) (gpu string, reattached bool, 
 					continue
 				}
 			}
-			if hold, ok := quota412Hold[pair.PairKey]; ok {
+			if hold, ok := quota412Hold[pair.ShapeKey]; ok {
 				curTotal := 0
 				if snap != nil {
 					curTotal = len(snap.Assignments)
@@ -1280,21 +1298,25 @@ func (w *Watchdog) acquireVM(ctx context.Context) (gpu string, reattached bool, 
 				if now.Before(hold.until) && (hold.totalActiveAtBlock == 0 || curTotal >= hold.totalActiveAtBlock) {
 					waitableBlocked++
 					rem := hold.until.Sub(now).Round(time.Second)
-					reason := fmt.Sprintf("%s HTTP 412 hold on account %q (re-probing in %s or when a session ends)", dashEmpty(gpuKey), pair.Account.Name, rem)
-					w.logf("skipping %s/%s: %s", pair.Account.Name, dashEmpty(gpuKey), reason)
+					shapeLabel := "standard"
+					if pair.GPU.HighMem {
+						shapeLabel = "hm"
+					}
+					reason := fmt.Sprintf("%s (shape=%s) HTTP 412 hold on account %q (re-probing in %s or when a session ends)", dashEmpty(gpuKey), shapeLabel, pair.Account.Name, rem)
+					w.logf("skipping %s/%s: %s", pair.Account.Name, pair.GPU.Raw, reason)
 					blockedReasons = append(blockedReasons, reason)
 					continue
 				}
-				delete(quota412Hold, pair.PairKey)
+				delete(quota412Hold, pair.ShapeKey)
 			}
-			if nextEligible := cooldownUntil[pair.PairKey]; nextEligible > attempt {
+			if nextEligible := cooldownUntil[pair.ShapeKey]; nextEligible > attempt {
 				mismatchCooled = append(mismatchCooled, pair)
 				if multiAccount {
 					w.logf("skipping cooled-down %s/%s (mismatches=%d, next eligible attempt %d)",
-						pair.Account.Name, pair.GPU.Raw, mismatchCount[pair.PairKey], nextEligible)
+						pair.Account.Name, pair.GPU.Raw, mismatchCount[pair.ShapeKey], nextEligible)
 				} else {
 					w.logf("skipping cooled-down gpu=%q (mismatches=%d, next eligible attempt %d)",
-						pair.GPU.Raw, mismatchCount[pair.PairKey], nextEligible)
+						pair.GPU.Raw, mismatchCount[pair.ShapeKey], nextEligible)
 				}
 				continue
 			}
@@ -1303,14 +1325,14 @@ func (w *Watchdog) acquireVM(ctx context.Context) (gpu string, reattached bool, 
 
 		// If every non-blocked pair was only on VRAM-mismatch cooldown, pick the earliest-eligible one(s).
 		if len(eligiblePairs) == 0 && len(mismatchCooled) > 0 {
-			minEligible := cooldownUntil[mismatchCooled[0].PairKey]
+			minEligible := cooldownUntil[mismatchCooled[0].ShapeKey]
 			for _, p := range mismatchCooled[1:] {
-				if e := cooldownUntil[p.PairKey]; e < minEligible {
+				if e := cooldownUntil[p.ShapeKey]; e < minEligible {
 					minEligible = e
 				}
 			}
 			for _, p := range mismatchCooled {
-				if cooldownUntil[p.PairKey] == minEligible {
+				if cooldownUntil[p.ShapeKey] == minEligible {
 					eligiblePairs = append(eligiblePairs, p)
 				}
 			}
@@ -1324,7 +1346,11 @@ func (w *Watchdog) acquireVM(ctx context.Context) (gpu string, reattached bool, 
 			}
 			lastErr = summaryReason
 			w.recordStateLastError(summaryReason)
-			_ = w.Store.SaveLastErrorLog("acquire quota/budget precheck", 1, "", summaryReason, nil)
+			// Only write synthetic precheck summary to last_error.log if we haven't already captured
+			// a real colab new failure output, so `logs --last-error` never loses the raw traceback.
+			if !hasRealCmdFailure {
+				_ = w.Store.SaveLastErrorLog("acquire quota/budget precheck", 1, "", summaryReason, nil)
+			}
 
 			if entitlementBlockedCount > 0 && waitableBlocked == 0 {
 				return "", false, false, fmt.Errorf("permanent provisioning error: %s", summaryReason)
@@ -1355,6 +1381,7 @@ func (w *Watchdog) acquireVM(ctx context.Context) (gpu string, reattached bool, 
 		sawLocalOffline := false
 		sawQuotaFailure := false
 		sawCapacityFailure := false
+		unlockedFallback := false
 
 		if w.Cfg.AcquireParallel && len(eligiblePairs) > 1 {
 			winner, outcomes := w.acquireRoundParallel(ctx, attempt, maxAttempts, eligiblePairs, multiAccount)
@@ -1368,8 +1395,11 @@ func (w *Watchdog) acquireVM(ctx context.Context) (gpu string, reattached bool, 
 				}
 				w.setActiveAccount(winner.pair.Account)
 				w.setColabSession(winner.colabSess)
-				if multiAccount || winner.colabSess != w.Cfg.Session {
-					w.logf("VM acquired (account=%q, gpu=%q, colab_session=%q)", winner.pair.Account.Name, winner.pair.GPU.Name, winner.colabSess)
+				if multiAccount || winner.colabSess != w.Cfg.Session || !winner.pair.Account.IsDefault() {
+					w.logf("VM acquired (%s %s colab_session=%q)",
+						colab.DescribeAccountDebug(winner.pair.Account),
+						colab.DescribeAssignQuery(winner.pair.GPU.Name, w.Cfg.TPU, winner.pair.GPU.HighMem),
+						winner.colabSess)
 				} else {
 					w.logf("VM acquired (gpu=%q)", winner.pair.GPU.Name)
 				}
@@ -1382,7 +1412,7 @@ func (w *Watchdog) acquireVM(ctx context.Context) (gpu string, reattached bool, 
 					recordMismatch(out.pair, attempt, out.mismatchDetail, out.gpuInfo)
 					continue
 				}
-				off, quota, capErr, pErr := classifyNewFailure(out.pair, out.res, snapByName[out.pair.Account.Name])
+				off, quota, capErr, fallbackNew, pErr := classifyNewFailure(out.pair, out.res, snapByName[out.pair.Account.Name], len(allPairs))
 				if off {
 					sawLocalOffline = true
 				}
@@ -1391,6 +1421,9 @@ func (w *Watchdog) acquireVM(ctx context.Context) (gpu string, reattached bool, 
 				}
 				if capErr {
 					sawCapacityFailure = true
+				}
+				if fallbackNew {
+					unlockedFallback = true
 				}
 				if permanentErr == nil && pErr != nil {
 					permanentErr = pErr
@@ -1402,13 +1435,10 @@ func (w *Watchdog) acquireVM(ctx context.Context) (gpu string, reattached bool, 
 		} else {
 			for _, pair := range eligiblePairs {
 				acctClient := w.clientForAccount(pair.Account)
-				if multiAccount {
-					w.logf("acquiring VM (attempt %d%s, account=%q gpu=%q min_vram=%.1fGiB tpu=%q high_mem=%v)...",
-						attempt, formatMaxAttempts(maxAttempts), pair.Account.Name, pair.GPU.Name, w.Cfg.MinVRAMGB, w.Cfg.TPU, pair.GPU.HighMem)
-				} else {
-					w.logf("acquiring VM (attempt %d%s, gpu=%q min_vram=%.1fGiB tpu=%q high_mem=%v)...",
-						attempt, formatMaxAttempts(maxAttempts), pair.GPU.Name, w.Cfg.MinVRAMGB, w.Cfg.TPU, pair.GPU.HighMem)
-				}
+				acctDebug := colab.DescribeAccountDebug(pair.Account)
+				assignDesc := colab.DescribeAssignQuery(pair.GPU.Name, w.Cfg.TPU, pair.GPU.HighMem)
+				w.logf("acquiring VM (attempt %d%s, %s %s min_vram=%.1fGiB)...",
+					attempt, formatMaxAttempts(maxAttempts), acctDebug, assignDesc, w.Cfg.MinVRAMGB)
 				res := acctClient.NewSession(ctx, w.Cfg.Session, pair.GPU.Name, w.Cfg.TPU, pair.GPU.HighMem)
 				if res.OK() {
 					detail, info, ok := w.verifyAcquiredGPUWithClient(ctx, acctClient, w.Cfg.Session, pair.GPU.Name, true)
@@ -1419,15 +1449,15 @@ func (w *Watchdog) acquireVM(ctx context.Context) (gpu string, reattached bool, 
 						}
 						w.setActiveAccount(pair.Account)
 						w.setColabSession(w.Cfg.Session)
-						if multiAccount {
-							w.logf("VM acquired (account=%q, gpu=%q)", pair.Account.Name, pair.GPU.Name)
+						if multiAccount || !pair.Account.IsDefault() {
+							w.logf("VM acquired (%s %s)", acctDebug, assignDesc)
 						} else {
 							w.logf("VM acquired (gpu=%q)", pair.GPU.Name)
 						}
 						return pair.GPU.Name, false, false, nil
 					}
 					lastErr = detail
-					w.logf("rejecting mismatched VM (%s); releasing and retrying...", detail)
+					w.logf("rejecting mismatched VM (%s %s: %s); releasing and retrying...", acctDebug, assignDesc, detail)
 					_ = acctClient.StopSession(ctx, w.Cfg.Session)
 					recordMismatch(pair, attempt, detail, info)
 					continue
@@ -1436,7 +1466,7 @@ func (w *Watchdog) acquireVM(ctx context.Context) (gpu string, reattached bool, 
 					// Clean up any late-arriving assignment if colab new timed out locally.
 					_ = acctClient.StopSession(ctx, w.Cfg.Session)
 				}
-				off, quota, capErr, pErr := classifyNewFailure(pair, res, snapByName[pair.Account.Name])
+				off, quota, capErr, fallbackNew, pErr := classifyNewFailure(pair, res, snapByName[pair.Account.Name], len(allPairs))
 				if pErr != nil {
 					return "", false, false, pErr
 				}
@@ -1449,6 +1479,9 @@ func (w *Watchdog) acquireVM(ctx context.Context) (gpu string, reattached bool, 
 				}
 				if capErr {
 					sawCapacityFailure = true
+				}
+				if fallbackNew {
+					unlockedFallback = true
 				}
 			}
 		}
@@ -1466,6 +1499,12 @@ func (w *Watchdog) acquireVM(ctx context.Context) (gpu string, reattached bool, 
 
 		if maxAttempts > 0 && attempt >= maxAttempts {
 			break
+		}
+
+		// If a High-RAM HTTP 412 just unlocked a standard-shape fallback, try it immediately without waiting.
+		if unlockedFallback {
+			w.logf("retrying immediately with standard shape fallback...")
+			continue
 		}
 
 		if !notifiedWaiting {

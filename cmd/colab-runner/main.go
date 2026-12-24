@@ -23,7 +23,7 @@ import (
 )
 
 var (
-	version = "0.5.0"
+	version = "0.5.1"
 	commit  = ""
 	date    = ""
 )
@@ -2235,7 +2235,13 @@ func cmdStatus(args []string) error {
 			vmState = st.Status
 		}
 		fmt.Printf("VM State     : %s | status=%s (restarts=%d, run_id=%s)\n", vmState, st.Status, st.Restarts, st.RunID)
-		if (st.Status == "bootstrapping" || st.VMState == "bootstrapping") && st.BootstrapPhase != "" {
+		if st.Status == "bootstrap_failed" {
+			detail := ""
+			if st.BootstrapDetail != "" {
+				detail = " | " + truncateLocal(st.BootstrapDetail, 120)
+			}
+			fmt.Printf("Bootstrap    : FAILED (holding live VM warm with heartbeats; fix credentials or run 'colab-runner replace -s %s ...')%s\n", *session, detail)
+		} else if (st.Status == "bootstrapping" || st.VMState == "bootstrapping") && st.BootstrapPhase != "" {
 			detail := ""
 			if st.BootstrapDetail != "" {
 				detail = " | " + truncateLocal(st.BootstrapDetail, 100)
@@ -2292,6 +2298,12 @@ func cmdStatus(args []string) error {
 				fmt.Printf("Idle Hold    : %s (expires=%s%s)\n", config.FormatDurationSec(st.IdleTimeoutSec), st.IdleExpiresAt, remStr)
 			} else {
 				fmt.Printf("Idle Hold    : %s after job exits\n", config.FormatDurationSec(st.IdleTimeoutSec))
+			}
+		} else if st.VMState == "idle" && cfg != nil && cfg.KeepOnExit {
+			if cfg.AllowLongIdle {
+				fmt.Printf("Idle Hold    : indefinite (--keep --allow-long-idle)\n")
+			} else {
+				fmt.Printf("Idle Hold    : --keep\n")
 			}
 		}
 		qLen := st.QueueLen

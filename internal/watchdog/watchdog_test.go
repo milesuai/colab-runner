@@ -4721,3 +4721,1131 @@ func TestProvisionFailsFastBeforeAcquiringVMWhenDriveConfigMissingClientID(t *te
 		t.Fatalf("ProvisionAndLaunch must NOT acquire any Colab VM when Drive config is invalid; newCalls=%d", client.newCalls)
 	}
 }
+
+func TestBootstrapFailureHoldsLiveVMWarmWithHeartbeatsAndAutoRecoversOnConfUpdate(t *testing.T) {
+	confPath := filepath.Join(t.TempDir(), "rclone.conf")
+	writeConf := func(tok string) {
+		t.Helper()
+		content := fmt.Sprintf("[gdrive]\ntype = drive\nclient_id = cid-1\nclient_secret = csec-1\ntoken = {\"access_token\":\"old\",\"refresh_token\":%q}\n", tok)
+		if err := os.WriteFile(confPath, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeConf("revoked-refresh-token")
+
+	var (
+		mu             sync.Mutex
+		uploadContents []string
+		probeCount     int
+		authHealthy    = false
+		bootCount      int
+		now            = time.Date(2026, 12, 24, 14, 47, 50, 0, time.UTC)
+	)
+	var wd *Watchdog
+
+	client := &fakeClient{
+		existsQueue: []struct{ exists, uncertain bool }{
+			{false, false}, // initial findActiveColabSession -> acquire fresh VM
+		},
+		gpuCheckFn: func(_ string) colab.CmdResult {
+			return colab.CmdResult{ExitCode: 0, Stdout: `COLAB_RUNNER_GPU={"has_gpu":true,"name":"NVIDIA RTX PRO 6000 Blackwell Server Edition","vram_mib":97887}` + "\n"}
+		},
+		uploadFn: func(_, localPath, remotePath string) colab.CmdResult {
+			if remotePath == "/content/.colab_runner_drive.conf" {
+				b, _ := os.ReadFile(localPath)
+				mu.Lock()
+				uploadContents = append(uploadContents, string(b))
+				mu.Unlock()
+			}
+			return colab.CmdResult{ExitCode: 0}
+		},
+		bootstrapOpHandlers: []func(string) colab.CmdResult{
+			// Attempt 1: exact Drive invalid_grant error from the 2026-12-24 incident!
+			func(_ string) colab.CmdResult {
+				mu.Lock()
+				bootCount++
+				mu.Unlock()
+				return bootstrapOpOK(colab.BootstrapOpStatus{
+					Phase: "error",
+					Error: `drive remote check failed (rc=1): error: OAuth refresh failed (HTTP 400): {"error":"invalid_grant","error_description":"Token has been expired or revoked."}`,
+				})
+			},
+			// Attempt 2: after user runs `rclone config reconnect gdrive:`, auto-retry succeeds on SAME VM!
+			func(_ string) colab.CmdResult {
+				mu.Lock()
+				bootCount++
+				mu.Unlock()
+				return bootstrapOpOK(colab.BootstrapOpStatus{
+					Phase:     "done",
+					JobAlive:  true,
+					SyncAlive: true,
+					Restored:  true,
+				})
+			},
+		},
+		execHandlers: []func(string) colab.CmdResult{
+			// Probe 1 during bootstrap_failed warm hold: VM alive, no tmux job yet.
+			func(_ string) colab.CmdResult {
+				mu.Lock()
+				probeCount++
+				mu.Unlock()
+				st, _ := wd.Store.LoadState()
+				if st == nil || st.Status != "bootstrap_failed" || st.VMState != "idle" {
+					t.Errorf("expected status=bootstrap_failed vm_state=idle during warm hold, got %+v", st)
+				}
+				// Verify queued job was NOT popped while in bootstrap_failed hold!
+				q, _ := wd.Store.LoadQueue()
+				if q == nil || len(q.Jobs) != 1 {
+					t.Errorf("expected queued job untouched during bootstrap_failed hold, got %+v", q)
+				}
+				// Simulate user running `rclone config reconnect gdrive:` right after probe 1!
+				writeConf("fresh-reconnected-token")
+				mu.Lock()
+				authHealthy = true
+				mu.Unlock()
+				return probeOK(colab.ProbeResult{Heartbeat: true, JobAlive: false, Restored: false})
+			},
+			// Probe 2 after automatic recovery: job is now running and completes exit 0!
+			func(_ string) colab.CmdResult {
+				mu.Lock()
+				probeCount++
+				mu.Unlock()
+				st, _ := wd.Store.LoadState()
+				if st == nil || st.Status != "running" || st.VMState != "running" {
+					t.Errorf("expected status=running vm_state=running after auto-recovery, got %+v", st)
+				}
+				return probeOK(colab.ProbeResult{
+					Heartbeat:  true,
+					JobAlive:   false,
+					Restored:   true,
+					StatusRun:  wd.Cfg.RunID,
+					ExitCode:   intPtr(0),
+					FinishedAt: now.UTC().Format(time.RFC3339),
+				})
+			},
+			// Probe 3 for the queued follow-up job that popped after initial job succeeded!
+			func(_ string) colab.CmdResult {
+				mu.Lock()
+				probeCount++
+				mu.Unlock()
+				return probeOK(colab.ProbeResult{
+					Heartbeat:  true,
+					JobAlive:   false,
+					Restored:   true,
+					StatusRun:  wd.Cfg.RunID,
+					ExitCode:   intPtr(0),
+					FinishedAt: now.UTC().Format(time.RFC3339),
+				})
+			},
+		},
+	}
+
+	wd, alerts, logBuf := makeTestWatchdog(t, client, func(c *config.RunConfig) {
+		c.NoDriveSync = false
+		c.RcloneConfig = confPath
+		c.Remote = "gdrive:colab-work/vector-draw-v6-g4a"
+		c.GPU = "G4"
+		c.MinVRAMGB = 75
+		c.IdleTimeoutSec = 36000 // 10h
+		c.AllowLongIdle = true
+		c.PollInterval = 60
+		c.HeartbeatInterval = 60
+	})
+	wd.DriveConfPollInterval = 30 * time.Second
+	wd.DriveAuthCheckFn = func(_ context.Context, _, _ string) error {
+		mu.Lock()
+		ok := authHealthy
+		mu.Unlock()
+		if !ok {
+			return &colab.DriveAuthError{Remote: "gdrive", Code: "invalid_grant", Detail: "Token has been expired or revoked.", Permanent: true}
+		}
+		return nil
+	}
+	wd.NowFn = func() time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		return now
+	}
+	// Enqueue a follow-up job to prove it is NOT popped during bootstrap_failed, then runs after recovery!
+	if _, err := wd.Store.EnqueueJob(config.JobSpec{ID: "q-next", Cmd: "echo queued-ok"}); err != nil {
+		t.Fatal(err)
+	}
+	sleepCalls := 0
+	wd.SleepFn = func(_ context.Context, d time.Duration) bool {
+		mu.Lock()
+		sleepCalls++
+		now = now.Add(d)
+		// Once both initial job and queued job finished and entered normal idle, advance past 10h TTL to end test cleanly!
+		if sleepCalls >= 8 {
+			now = now.Add(11 * time.Hour)
+		}
+		mu.Unlock()
+		return true
+	}
+
+	rc, err := wd.Run(context.Background())
+	if err != nil || rc != 0 {
+		t.Fatalf("expected Run to auto-recover on same live VM and complete rc=0, got rc=%d err=%v\nlogs:\n%s", rc, err, logBuf.String())
+	}
+	if client.newCalls != 1 {
+		t.Fatalf("CRITICAL: expected exactly 1 VM acquisition (zero reprovisions!), got newCalls=%d", client.newCalls)
+	}
+	mu.Lock()
+	gotUploads := append([]string(nil), uploadContents...)
+	gotProbes := probeCount
+	mu.Unlock()
+	if len(gotUploads) < 2 {
+		t.Fatalf("expected >=2 Drive config uploads (initial revoked + refreshed auto-retry), got %d", len(gotUploads))
+	}
+	if !strings.Contains(gotUploads[0], "revoked-refresh-token") || !strings.Contains(gotUploads[1], "fresh-reconnected-token") {
+		t.Fatalf("expected second upload to push refreshed token; uploads=%v", gotUploads)
+	}
+	if gotProbes < 2 {
+		t.Fatalf("expected live heartbeats during bootstrap_failed warm hold + running phase, got %d probes", gotProbes)
+	}
+	allAlerts := strings.Join(*alerts, "\n")
+	if !strings.Contains(allAlerts, "Drive OAuth Expired") {
+		t.Fatalf("expected immediate Drive OAuth Expired hold notification, got:\n%s", allAlerts)
+	}
+	if !strings.Contains(allAlerts, "Recovered on Same Live VM") {
+		t.Fatalf("expected auto-recovery notification, got:\n%s", allAlerts)
+	}
+}
+
+func TestBootstrapFailureHoldsVMWarmAndAcceptsReplaceWithRefreshedDriveConf(t *testing.T) {
+	confPath := filepath.Join(t.TempDir(), "rclone.conf")
+	writeConf := func(tok string) {
+		t.Helper()
+		content := fmt.Sprintf("[gdrive]\ntype = drive\nclient_id = cid-1\nclient_secret = csec-1\ntoken = {\"access_token\":\"old\",\"refresh_token\":%q}\n", tok)
+		if err := os.WriteFile(confPath, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeConf("revoked-tok")
+
+	var (
+		mu             sync.Mutex
+		uploadContents []string
+		cmdID          string
+		sentReplace    bool
+		now            = time.Date(2026, 12, 24, 15, 0, 0, 0, time.UTC)
+	)
+	var wd *Watchdog
+
+	client := &fakeClient{
+		existsQueue: []struct{ exists, uncertain bool }{
+			{false, false}, // initial findActiveColabSession -> acquire fresh VM
+			{true, false},  // vmVanishedBeforeJobStart confirms VM is STILL LIVE!
+		},
+		gpuCheckFn: func(_ string) colab.CmdResult {
+			return colab.CmdResult{ExitCode: 0, Stdout: `COLAB_RUNNER_GPU={"has_gpu":true,"name":"NVIDIA RTX PRO 6000 Blackwell Server Edition","vram_mib":97887}` + "\n"}
+		},
+		uploadFn: func(_, localPath, remotePath string) colab.CmdResult {
+			if remotePath == "/content/.colab_runner_drive.conf" {
+				b, _ := os.ReadFile(localPath)
+				mu.Lock()
+				uploadContents = append(uploadContents, string(b))
+				mu.Unlock()
+			}
+			return colab.CmdResult{ExitCode: 0}
+		},
+		bootstrapOpHandlers: []func(string) colab.CmdResult{
+			// Initial bootstrap fails with a non-auth setup error (auto-watcher does NOT fire; user uses --replace!)
+			func(_ string) colab.CmdResult {
+				return bootstrapOpOK(colab.BootstrapOpStatus{
+					Phase: "error",
+					Error: "cmd failed (rc=1): pip install broken-pkg",
+				})
+			},
+			// Replacement job succeeds on the SAME live VM!
+			func(_ string) colab.CmdResult {
+				return bootstrapOpOK(colab.BootstrapOpStatus{
+					Phase:     "done",
+					JobAlive:  true,
+					SyncAlive: true,
+					Restored:  true,
+				})
+			},
+		},
+		execHandlers: []func(string) colab.CmdResult{
+			// Probe 1 during bootstrap_failed warm hold: update rclone.conf AND send ActionReplace!
+			func(_ string) colab.CmdResult {
+				mu.Lock()
+				if !sentReplace {
+					sentReplace = true
+					mu.Unlock()
+					writeConf("new-token-before-replace")
+					id := "cmd-replace-bootstrap-hold"
+					err := wd.Store.WriteCommand(&config.ControlCommand{
+						ID:     id,
+						Action: config.ActionReplace,
+						Job: &config.JobSpec{
+							ID:  "j-fix-1",
+							Cmd: "python fixed_train.py",
+						},
+					})
+					if err != nil {
+						t.Errorf("WriteCommand replace: %v", err)
+					}
+					mu.Lock()
+					cmdID = id
+					mu.Unlock()
+				} else {
+					mu.Unlock()
+				}
+				return probeOK(colab.ProbeResult{Heartbeat: true, JobAlive: false, Restored: false})
+			},
+			// Probe 2 after replacement job launched: exits 0!
+			func(_ string) colab.CmdResult {
+				return probeOK(colab.ProbeResult{
+					Heartbeat:  true,
+					JobAlive:   false,
+					Restored:   true,
+					StatusRun:  wd.Cfg.RunID,
+					ExitCode:   intPtr(0),
+					FinishedAt: now.UTC().Format(time.RFC3339),
+				})
+			},
+		},
+	}
+
+	wd, _, logBuf := makeTestWatchdog(t, client, func(c *config.RunConfig) {
+		c.NoDriveSync = false
+		c.RcloneConfig = confPath
+		c.Remote = "gdrive:colab-work/test"
+		c.IdleTimeoutSec = 1800
+	})
+	wd.DriveAuthCheckFn = func(_ context.Context, _, _ string) error { return nil }
+	wd.NowFn = func() time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		return now
+	}
+	ticks := 0
+	wd.SleepFn = func(_ context.Context, d time.Duration) bool {
+		mu.Lock()
+		ticks++
+		now = now.Add(d)
+		if ticks >= 5 {
+			now = now.Add(2 * time.Hour)
+		}
+		mu.Unlock()
+		return true
+	}
+
+	rc, err := wd.Run(context.Background())
+	if err != nil || rc != 0 {
+		t.Fatalf("expected replace on bootstrap_failed warm VM to succeed, got rc=%d err=%v\nlogs:\n%s", rc, err, logBuf.String())
+	}
+	if client.newCalls != 1 {
+		t.Fatalf("expected 1 VM acquisition (same VM reused), got %d", client.newCalls)
+	}
+	mu.Lock()
+	gotUploads := append([]string(nil), uploadContents...)
+	gotCmdID := cmdID
+	mu.Unlock()
+	if len(gotUploads) != 2 || !strings.Contains(gotUploads[1], "new-token-before-replace") {
+		t.Fatalf("expected replace to detect updated rclone.conf and re-upload it, got %d uploads: %v", len(gotUploads), gotUploads)
+	}
+	ack, found, err := wd.Store.ReadAck(gotCmdID)
+	if err != nil || !found || ack == nil || !ack.OK {
+		t.Fatalf("expected OK replace ack, got ack=%+v found=%v err=%v", ack, found, err)
+	}
+}
+
+func TestBootstrapFailureIdleTimeoutExpiresStopsVMCleanlyWithoutSync(t *testing.T) {
+	var (
+		mu       sync.Mutex
+		now      = time.Date(2026, 12, 24, 16, 0, 0, 0, time.UTC)
+		stopSync []bool
+	)
+	client := &fakeClient{
+		existsQueue: []struct{ exists, uncertain bool }{
+			{false, false}, // initial findActiveColabSession -> acquire fresh VM
+			{true, false},  // vmVanishedBeforeJobStart confirms VM is STILL LIVE!
+		},
+		bootstrapOpHandlers: []func(string) colab.CmdResult{
+			func(_ string) colab.CmdResult {
+				return bootstrapOpOK(colab.BootstrapOpStatus{
+					Phase: "error",
+					Error: "setup script exited 1",
+				})
+			},
+		},
+		execHandlers: []func(string) colab.CmdResult{
+			func(_ string) colab.CmdResult {
+				return probeOK(colab.ProbeResult{Heartbeat: true, JobAlive: false, Restored: false})
+			},
+		},
+		stopOpHandlers: []func(code string) colab.CmdResult{
+			func(code string) colab.CmdResult {
+				mu.Lock()
+				stopSync = append(stopSync, strings.Contains(code, `\"do_sync\":true`))
+				mu.Unlock()
+				return stopOpOK(colab.StopOpStatus{Phase: "done", JobAlive: false, SyncAlive: false})
+			},
+		},
+	}
+
+	confPath := filepath.Join(t.TempDir(), "rclone.conf")
+	_ = os.WriteFile(confPath, []byte("[gdrive]\ntype = drive\n"), 0o600)
+
+	wd, _, logBuf := makeTestWatchdog(t, client, func(c *config.RunConfig) {
+		c.NoDriveSync = false
+		c.RcloneConfig = confPath
+		c.IdleTimeoutSec = 600 // 10m
+	})
+	wd.NowFn = func() time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		return now
+	}
+	ticks := 0
+	wd.SleepFn = func(_ context.Context, d time.Duration) bool {
+		mu.Lock()
+		ticks++
+		if ticks >= 2 {
+			now = now.Add(15 * time.Minute)
+		} else {
+			now = now.Add(d)
+		}
+		mu.Unlock()
+		return true
+	}
+
+	rc, err := wd.Run(context.Background())
+	if err != nil || rc != 1 {
+		t.Fatalf("expected rc=1, err=nil after bootstrap_failed idle hold expires and stops VM, got rc=%d err=%v\nlogs:\n%s", rc, err, logBuf.String())
+	}
+	if client.stopCalls != 1 {
+		t.Fatalf("expected StopSession called once when idle hold expired, got %d", client.stopCalls)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(stopSync) > 0 && stopSync[0] {
+		t.Fatalf("expected stopFromIdle to skip outbound Drive sync on un-restored bootstrap_failed VM")
+	}
+}
+
+func TestBootstrapFailureWithoutIdleTimeoutOrKeepStillFailsImmediately(t *testing.T) {
+	client := &fakeClient{
+		existsQueue: []struct{ exists, uncertain bool }{
+			{false, false}, // initial findActiveColabSession -> acquire fresh VM
+			{true, false},  // vmVanishedBeforeJobStart confirms VM is STILL LIVE!
+		},
+		bootstrapOpHandlers: []func(string) colab.CmdResult{
+			func(_ string) colab.CmdResult {
+				return bootstrapOpOK(colab.BootstrapOpStatus{
+					Phase: "error",
+					Error: "setup script exited 1",
+				})
+			},
+		},
+	}
+	wd, _, _ := makeTestWatchdog(t, client, func(c *config.RunConfig) {
+		c.IdleTimeoutSec = 0
+		c.KeepOnExit = false
+	})
+
+	rc, err := wd.Run(context.Background())
+	if err == nil || rc != 1 {
+		t.Fatalf("expected immediate error when IdleTimeoutSec==0 && !KeepOnExit, got rc=%d err=%v", rc, err)
+	}
+	if client.stopCalls != 1 {
+		t.Fatalf("expected StopSession called once to stop billing on live VM when IdleTimeoutSec==0 && !KeepOnExit, got %d", client.stopCalls)
+	}
+}
+
+func TestBootstrapFailureWithKeepHoldsIndefinitelyWithHeartbeats(t *testing.T) {
+	// Subtest 1: bare --keep (without --allow-long-idle) caps bootstrap_failed heartbeat hold at DefaultCancelIdleSec (15m)
+	t.Run("keep_alone_caps_hold_at_default_15m", func(t *testing.T) {
+		var (
+			mu  sync.Mutex
+			now = time.Date(2026, 12, 24, 17, 0, 0, 0, time.UTC)
+		)
+		client := &fakeClient{
+			existsQueue: []struct{ exists, uncertain bool }{
+				{false, false},
+				{true, false},
+			},
+			bootstrapOpHandlers: []func(string) colab.CmdResult{
+				func(_ string) colab.CmdResult {
+					return bootstrapOpOK(colab.BootstrapOpStatus{Phase: "error", Error: "setup script exited 1"})
+				},
+			},
+			execHandlers: []func(string) colab.CmdResult{
+				func(_ string) colab.CmdResult {
+					mu.Lock()
+					now = now.Add(20 * time.Minute) // exceeds 15m cap!
+					mu.Unlock()
+					return probeOK(colab.ProbeResult{Heartbeat: true, JobAlive: false, Restored: false})
+				},
+			},
+		}
+		wd, _, logBuf := makeTestWatchdog(t, client, func(c *config.RunConfig) {
+			c.IdleTimeoutSec = 0
+			c.KeepOnExit = true
+			c.AllowLongIdle = false
+		})
+		wd.NowFn = func() time.Time {
+			mu.Lock()
+			defer mu.Unlock()
+			return now
+		}
+
+		rc, err := wd.Run(context.Background())
+		if err != nil || rc != 1 {
+			t.Fatalf("expected bare --keep cap to expire cleanly (rc=1, err=nil), got rc=%d err=%v\nlogs:\n%s", rc, err, logBuf.String())
+		}
+		if client.stopCalls != 1 {
+			t.Fatalf("expected StopSession called after 15m cap under bare --keep, got %d", client.stopCalls)
+		}
+	})
+
+	// Subtest 2: --keep --allow-long-idle holds indefinitely with heartbeats until explicit `hold --release`
+	t.Run("keep_with_allow_long_idle_holds_until_release", func(t *testing.T) {
+		var (
+			mu         sync.Mutex
+			now        = time.Date(2026, 12, 24, 17, 0, 0, 0, time.UTC)
+			probeCalls int
+		)
+		var wd *Watchdog
+		client := &fakeClient{
+			existsQueue: []struct{ exists, uncertain bool }{
+				{false, false},
+				{true, false},
+			},
+			bootstrapOpHandlers: []func(string) colab.CmdResult{
+				func(_ string) colab.CmdResult {
+					return bootstrapOpOK(colab.BootstrapOpStatus{Phase: "error", Error: "setup script exited 1"})
+				},
+			},
+			execHandlers: []func(string) colab.CmdResult{
+				func(_ string) colab.CmdResult {
+					mu.Lock()
+					probeCalls++
+					now = now.Add(24 * time.Hour)
+					mu.Unlock()
+					return probeOK(colab.ProbeResult{Heartbeat: true, JobAlive: false, Restored: false})
+				},
+				func(_ string) colab.CmdResult {
+					mu.Lock()
+					probeCalls++
+					mu.Unlock()
+					zero := 0
+					_ = wd.Store.WriteCommand(&config.ControlCommand{
+						ID:             "cmd-release-keep-hold",
+						Action:         config.ActionHold,
+						IdleTimeoutSec: &zero,
+					})
+					return probeOK(colab.ProbeResult{Heartbeat: true, JobAlive: false, Restored: false})
+				},
+			},
+		}
+		wd, _, logBuf := makeTestWatchdog(t, client, func(c *config.RunConfig) {
+			c.IdleTimeoutSec = 0
+			c.KeepOnExit = true
+			c.AllowLongIdle = true
+		})
+		wd.NowFn = func() time.Time {
+			mu.Lock()
+			defer mu.Unlock()
+			return now
+		}
+
+		rc, err := wd.Run(context.Background())
+		if err != nil || rc != 1 {
+			t.Fatalf("expected clean release exit (rc=1, err=nil) after --keep --allow-long-idle hold released, got rc=%d err=%v\nlogs:\n%s", rc, err, logBuf.String())
+		}
+		mu.Lock()
+		gotProbes := probeCalls
+		mu.Unlock()
+		if gotProbes != 2 {
+			t.Fatalf("expected 2 heartbeats across 24h without auto-expiry under --keep --allow-long-idle, got %d", gotProbes)
+		}
+		if client.stopCalls != 1 {
+			t.Fatalf("expected StopSession called on explicit hold --release, got %d", client.stopCalls)
+		}
+	})
+}
+
+func TestAcquireVMProactiveDriveAuthCheckAlertsEarlyAndReportsRecovery(t *testing.T) {
+	confPath := filepath.Join(t.TempDir(), "rclone.conf")
+	writeConf := func(tok string) {
+		t.Helper()
+		content := fmt.Sprintf("[gdrive]\ntype = drive\nclient_id = cid\nclient_secret = csec\ntoken = {\"refresh_token\":%q}\n", tok)
+		if err := os.WriteFile(confPath, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeConf("tok-v1")
+
+	var (
+		mu         sync.Mutex
+		now        = time.Date(2026, 12, 24, 0, 0, 0, 0, time.UTC)
+		attemptNum int
+		checkCalls int
+		authState  = "ok" // ok -> transient -> expired -> ok
+	)
+
+	client := &fakeClient{
+		newSessionFn: func(_ context.Context, _, _, _ string, _ bool) colab.CmdResult {
+			mu.Lock()
+			attemptNum++
+			n := attemptNum
+			mu.Unlock()
+			if n < 5 {
+				return colab.CmdResult{ExitCode: 1, Stderr: "Cannot assign GPU: no capacity"}
+			}
+			return colab.CmdResult{ExitCode: 0, Stdout: "Session READY."}
+		},
+		gpuCheckFn: func(_ string) colab.CmdResult {
+			return colab.CmdResult{ExitCode: 0, Stdout: `COLAB_RUNNER_GPU={"has_gpu":true,"name":"NVIDIA RTX PRO 6000","vram_mib":97887}` + "\n"}
+		},
+	}
+
+	wd, alerts, logBuf := makeTestWatchdog(t, client, func(c *config.RunConfig) {
+		c.NoDriveSync = false
+		c.RcloneConfig = confPath
+		c.Remote = "gdrive:colab-work/wait-test"
+		c.GPU = "G4"
+		c.AcquireRetries = 6
+		c.AcquireInterval = 1
+	})
+	wd.DriveAuthCheckInterval = 30 * time.Minute
+	wd.NowFn = func() time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		return now
+	}
+	wd.DriveAuthCheckFn = func(_ context.Context, _, _ string) error {
+		mu.Lock()
+		checkCalls++
+		st := authState
+		mu.Unlock()
+		switch st {
+		case "ok":
+			return nil
+		case "transient":
+			return &colab.DriveAuthError{Remote: "gdrive", Status: 503, Detail: "backend error", Permanent: false}
+		case "expired":
+			return &colab.DriveAuthError{Remote: "gdrive", Code: "invalid_grant", Detail: "Token has been expired or revoked.", Permanent: true}
+		}
+		return nil
+	}
+	wd.SleepFn = func(_ context.Context, _ time.Duration) bool {
+		mu.Lock()
+		n := attemptNum
+		switch n {
+		case 1:
+			// Advance 35m -> trigger transient 503 check (must NOT alert!)
+			now = now.Add(35 * time.Minute)
+			authState = "transient"
+		case 2:
+			// Advance 35m -> trigger permanent invalid_grant (MUST alert once!)
+			now = now.Add(35 * time.Minute)
+			authState = "expired"
+		case 3:
+			// Advance 35m -> still expired within 2h cooldown (must NOT double-alert!)
+			now = now.Add(35 * time.Minute)
+		case 4:
+			// Advance only 1m (before next 30m interval!) AND update rclone.conf -> must re-check early & alert Restored!
+			now = now.Add(1 * time.Minute)
+			authState = "ok"
+			mu.Unlock()
+			writeConf("tok-v2-reconnected")
+			return true
+		}
+		mu.Unlock()
+		return true
+	}
+
+	_, _, _, err := wd.acquireVM(context.Background())
+	if err != nil {
+		t.Fatalf("expected acquireVM to succeed after waiting, got: %v\nlogs:\n%s", err, logBuf.String())
+	}
+
+	mu.Lock()
+	gotChecks := checkCalls
+	mu.Unlock()
+	if gotChecks != 5 {
+		t.Fatalf("expected 5 proactive Drive OAuth checks (attempt 1 + 3 interval checks + 1 early file-change recovery check), got %d\nlogs:\n%s", gotChecks, logBuf.String())
+	}
+
+	expiredAlerts := 0
+	restoredAlerts := 0
+	for _, a := range *alerts {
+		if strings.Contains(a, "Drive OAuth Token Expired (During GPU Wait)") {
+			expiredAlerts++
+		}
+		if strings.Contains(a, "Drive OAuth Restored") {
+			restoredAlerts++
+		}
+	}
+	if expiredAlerts != 1 {
+		t.Fatalf("expected exactly 1 early Drive OAuth Expired alert (no spam on transient 503 or within 2h cooldown), got %d; alerts=%v", expiredAlerts, *alerts)
+	}
+	if restoredAlerts != 1 {
+		t.Fatalf("expected exactly 1 Drive OAuth Restored alert upon rclone.conf update, got %d; alerts=%v", restoredAlerts, *alerts)
+	}
+}
+
+func TestBootstrapFailureNetworkBlipPreservesHoldAndBlocksQueueAndControlCommands(t *testing.T) {
+	var (
+		mu       sync.Mutex
+		now      = time.Date(2026, 12, 24, 18, 0, 0, 0, time.UTC)
+		probeNum int
+	)
+	var wd *Watchdog
+	client := &fakeClient{
+		existsQueue: []struct{ exists, uncertain bool }{
+			{false, false},
+			{true, false},
+		},
+		bootstrapOpHandlers: []func(string) colab.CmdResult{
+			func(_ string) colab.CmdResult {
+				return bootstrapOpOK(colab.BootstrapOpStatus{
+					Phase: "error",
+					Error: `OAuth refresh failed (HTTP 400): {"error":"invalid_grant"}`,
+				})
+			},
+		},
+		execHandlers: []func(string) colab.CmdResult{
+			// Probe 1: local Wi-Fi offline blip!
+			func(_ string) colab.CmdResult {
+				mu.Lock()
+				probeNum++
+				mu.Unlock()
+				return colab.CmdResult{ExitCode: 1, Stderr: "NewConnectionError: Failed to resolve 'colab.research.google.com'"}
+			},
+			// Probe 2: network restored -> status MUST return to "bootstrap_failed" (NOT "idle"),
+			// queued job MUST stay untouched, AND wake/resume-queue/cancel MUST preserve hold!
+			func(_ string) colab.CmdResult {
+				mu.Lock()
+				probeNum++
+				mu.Unlock()
+				return probeOK(colab.ProbeResult{Heartbeat: true, JobAlive: false, Restored: false})
+			},
+			// Probe 3: after wake/resume-queue/cancel commands processed, verify hold state intact & release!
+			func(_ string) colab.CmdResult {
+				mu.Lock()
+				probeNum++
+				mu.Unlock()
+				st, _ := wd.Store.LoadState()
+				if st == nil || st.Status != "bootstrap_failed" || st.VMState != "idle" {
+					t.Errorf("expected status=bootstrap_failed preserved after network blip + control cmds, got %+v", st)
+				}
+				if !strings.Contains(st.LastError, "invalid_grant") {
+					t.Errorf("expected bootstrap error preserved after network restore, got %q", st.LastError)
+				}
+				q, _ := wd.Store.LoadQueue()
+				if q == nil || len(q.Jobs) != 1 {
+					t.Errorf("CRITICAL: queued job must NOT be popped during bootstrap_failed hold (even after network blip, wake, or resume-queue), got %+v", q)
+				}
+				zero := 0
+				_ = wd.Store.WriteCommand(&config.ControlCommand{ID: "cmd-rel", Action: config.ActionHold, IdleTimeoutSec: &zero})
+				return probeOK(colab.ProbeResult{Heartbeat: true, JobAlive: false, Restored: false})
+			},
+		},
+	}
+
+	wd, _, logBuf := makeTestWatchdog(t, client, func(c *config.RunConfig) {
+		c.IdleTimeoutSec = 1800
+	})
+	wd.NowFn = func() time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		return now
+	}
+	if _, err := wd.Store.EnqueueJob(config.JobSpec{ID: "q-hold-1", Cmd: "echo queued"}); err != nil {
+		t.Fatal(err)
+	}
+	wd.SleepFn = func(_ context.Context, d time.Duration) bool {
+		mu.Lock()
+		p := probeNum
+		now = now.Add(d)
+		mu.Unlock()
+		if p == 2 {
+			// Exercise ActionWake, ActionResumeQueue, and ActionCancel(ttl) during bootstrap_failed hold!
+			_ = wd.Store.WriteCommand(&config.ControlCommand{ID: "cmd-wake", Action: config.ActionWake})
+			_ = wd.Store.WriteCommand(&config.ControlCommand{ID: "cmd-resume", Action: config.ActionResumeQueue})
+			ttl := 2400
+			_ = wd.Store.WriteCommand(&config.ControlCommand{ID: "cmd-cancel-ttl", Action: config.ActionCancel, IdleTimeoutSec: &ttl})
+		}
+		return true
+	}
+
+	rc, err := wd.Run(context.Background())
+	if err != nil || rc != 1 {
+		t.Fatalf("expected clean release after hold tests, got rc=%d err=%v\nlogs:\n%s", rc, err, logBuf.String())
+	}
+	for _, cid := range []string{"cmd-wake", "cmd-resume", "cmd-cancel-ttl"} {
+		ack, found, err := wd.Store.ReadAck(cid)
+		if err != nil || !found || ack == nil || !ack.OK {
+			t.Fatalf("expected OK ack for %s, got ack=%+v found=%v err=%v", cid, ack, found, err)
+		}
+	}
+}
+
+func TestBootstrapFailureSupervisedRespawnPreservesExpiryAndAutoRecoversReconnectedConf(t *testing.T) {
+	confPath := filepath.Join(t.TempDir(), "rclone.conf")
+	// User already ran `rclone config reconnect` while the supervised watchdog was down!
+	_ = os.WriteFile(confPath, []byte("[gdrive]\ntype = drive\nclient_id = cid\nclient_secret = csec\ntoken = {\"refresh_token\":\"fresh-while-down\"}\n"), 0o600)
+
+	var (
+		mu             sync.Mutex
+		now            = time.Date(2026, 12, 24, 19, 0, 0, 0, time.UTC)
+		savedExpiry    = now.Add(4 * time.Hour).UTC().Format(time.RFC3339)
+		uploadContents []string
+	)
+	var wd *Watchdog
+
+	client := &fakeClient{
+		existsQueue: []struct{ exists, uncertain bool }{{true, false}},
+		gpuCheckFn: func(_ string) colab.CmdResult {
+			return colab.CmdResult{ExitCode: 0, Stdout: `COLAB_RUNNER_GPU={"has_gpu":true,"name":"NVIDIA RTX PRO 6000","vram_mib":97887}` + "\n"}
+		},
+		uploadFn: func(_, localPath, remotePath string) colab.CmdResult {
+			if remotePath == "/content/.colab_runner_drive.conf" {
+				b, _ := os.ReadFile(localPath)
+				mu.Lock()
+				uploadContents = append(uploadContents, string(b))
+				mu.Unlock()
+			}
+			return colab.CmdResult{ExitCode: 0}
+		},
+		bootstrapOpHandlers: []func(string) colab.CmdResult{
+			// Auto-recovery on very first tick after respawn succeeds on the SAME live VM!
+			func(_ string) colab.CmdResult {
+				return bootstrapOpOK(colab.BootstrapOpStatus{
+					Phase:     "done",
+					JobAlive:  true,
+					SyncAlive: true,
+					Restored:  true,
+				})
+			},
+		},
+		execHandlers: []func(string) colab.CmdResult{
+			// Attach probe: live VM, no tmux job, not restored yet.
+			func(_ string) colab.CmdResult {
+				return probeOK(colab.ProbeResult{Heartbeat: true, JobAlive: false, Restored: false})
+			},
+			// First running probe after auto-recovery: job exited 0!
+			func(_ string) colab.CmdResult {
+				return probeOK(colab.ProbeResult{
+					Heartbeat:  true,
+					JobAlive:   false,
+					Restored:   true,
+					StatusRun:  wd.Cfg.RunID,
+					ExitCode:   intPtr(0),
+					FinishedAt: now.UTC().Format(time.RFC3339),
+				})
+			},
+		},
+	}
+
+	wd, alerts, logBuf := makeTestWatchdog(t, client, func(c *config.RunConfig) {
+		c.NoDriveSync = false
+		c.RcloneConfig = confPath
+		c.Remote = "gdrive:colab-work/respawn-test"
+		c.RunID = "run-respawn-1"
+		c.IdleTimeoutSec = 36000
+		c.AllowLongIdle = true
+	})
+	wd.AttachIfRunning = true
+	wd.DriveAuthCheckFn = func(_ context.Context, _, _ string) error { return nil }
+	wd.NowFn = func() time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		return now
+	}
+	ticks := 0
+	wd.SleepFn = func(_ context.Context, d time.Duration) bool {
+		mu.Lock()
+		ticks++
+		now = now.Add(d)
+		if ticks >= 3 {
+			now = now.Add(11 * time.Hour)
+		}
+		mu.Unlock()
+		return true
+	}
+
+	// Pre-populate state.json as left by the previous watchdog before crash/respawn.
+	if err := wd.Store.SaveState(&config.SessionState{
+		Session:        "testjob",
+		RunID:          "run-respawn-1",
+		Status:         "bootstrap_failed",
+		VMState:        "idle",
+		IdleTimeoutSec: 36000,
+		IdleExpiresAt:  savedExpiry,
+		LastError:      `OAuth refresh failed (HTTP 400): {"error":"invalid_grant"}`,
+		JobSeq:         49,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	rc, err := wd.Run(context.Background())
+	if err != nil || rc != 0 {
+		t.Fatalf("expected supervised respawn to auto-recover reconnected creds on same VM, got rc=%d err=%v\nlogs:\n%s", rc, err, logBuf.String())
+	}
+	if client.newCalls != 0 {
+		t.Fatalf("expected 0 new VM allocations on respawn recovery, got %d", client.newCalls)
+	}
+	mu.Lock()
+	gotUploads := append([]string(nil), uploadContents...)
+	mu.Unlock()
+	if len(gotUploads) != 1 || !strings.Contains(gotUploads[0], "fresh-while-down") {
+		t.Fatalf("expected fresh credentials uploaded immediately on respawn recovery, got %v", gotUploads)
+	}
+	allAlerts := strings.Join(*alerts, "\n")
+	if strings.Contains(allAlerts, "Drive OAuth Expired") {
+		t.Fatalf("supervisor respawn must NOT re-send duplicate Drive OAuth Expired alert, got:\n%s", allAlerts)
+	}
+	if !strings.Contains(allAlerts, "Recovered on Same Live VM") {
+		t.Fatalf("expected Recovered on Same Live VM alert after respawn auto-recovery, got:\n%s", allAlerts)
+	}
+}
+
+func TestBootstrapFailureAutoRetryTransientErrorKeepsWatcherAlive(t *testing.T) {
+	confPath := filepath.Join(t.TempDir(), "rclone.conf")
+	writeConf := func(tok string) {
+		t.Helper()
+		_ = os.WriteFile(confPath, []byte(fmt.Sprintf("[gdrive]\ntype = drive\nclient_id = cid\nclient_secret = csec\ntoken = {\"refresh_token\":%q}\n", tok)), 0o600)
+	}
+	writeConf("revoked-v1")
+
+	var (
+		mu          sync.Mutex
+		now         = time.Date(2026, 12, 24, 20, 0, 0, 0, time.UTC)
+		authHealthy = false
+		uploadTry   int
+	)
+	var wd *Watchdog
+
+	client := &fakeClient{
+		existsQueue: []struct{ exists, uncertain bool }{{false, false}},
+		uploadFn: func(_, _, remotePath string) colab.CmdResult {
+			if remotePath == "/content/.colab_runner_drive.conf" {
+				mu.Lock()
+				uploadTry++
+				try := uploadTry
+				mu.Unlock()
+				if try == 2 {
+					// First auto-retry hits transient ErrExecLockBusy!
+					return colab.CmdResult{ExitCode: 1, Err: colab.ErrExecLockBusy, Stderr: "exec lock busy"}
+				}
+			}
+			return colab.CmdResult{ExitCode: 0}
+		},
+		bootstrapOpHandlers: []func(string) colab.CmdResult{
+			func(_ string) colab.CmdResult {
+				return bootstrapOpOK(colab.BootstrapOpStatus{
+					Phase: "error",
+					Error: `OAuth refresh failed (HTTP 400): {"error":"invalid_grant"}`,
+				})
+			},
+			func(_ string) colab.CmdResult {
+				return bootstrapOpOK(colab.BootstrapOpStatus{
+					Phase:     "done",
+					JobAlive:  true,
+					SyncAlive: true,
+					Restored:  true,
+				})
+			},
+		},
+		execHandlers: []func(string) colab.CmdResult{
+			// Probe 1: user reconnects rclone.conf -> next tick hits ErrExecLockBusy, MUST keep watcher alive!
+			func(_ string) colab.CmdResult {
+				writeConf("fresh-v2")
+				mu.Lock()
+				authHealthy = true
+				mu.Unlock()
+				return probeOK(colab.ProbeResult{Heartbeat: true, JobAlive: false, Restored: false})
+			},
+			// Probe 2 during hold after transient ErrExecLockBusy -> next tick retries upload & succeeds!
+			func(_ string) colab.CmdResult {
+				return probeOK(colab.ProbeResult{Heartbeat: true, JobAlive: false, Restored: false})
+			},
+			// Probe 3 after recovery: job completed exit 0!
+			func(_ string) colab.CmdResult {
+				return probeOK(colab.ProbeResult{
+					Heartbeat:  true,
+					JobAlive:   false,
+					Restored:   true,
+					StatusRun:  wd.Cfg.RunID,
+					ExitCode:   intPtr(0),
+					FinishedAt: now.UTC().Format(time.RFC3339),
+				})
+			},
+		},
+	}
+
+	wd, alerts, logBuf := makeTestWatchdog(t, client, func(c *config.RunConfig) {
+		c.NoDriveSync = false
+		c.RcloneConfig = confPath
+		c.Remote = "gdrive:colab-work/transient-retry"
+		c.IdleTimeoutSec = 3600
+	})
+	wd.DriveConfPollInterval = 1 * time.Second
+	wd.DriveAuthCheckFn = func(_ context.Context, _, _ string) error {
+		mu.Lock()
+		ok := authHealthy
+		mu.Unlock()
+		if !ok {
+			return &colab.DriveAuthError{Remote: "gdrive", Code: "invalid_grant", Permanent: true}
+		}
+		return nil
+	}
+	wd.NowFn = func() time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		return now
+	}
+	ticks := 0
+	wd.SleepFn = func(_ context.Context, d time.Duration) bool {
+		mu.Lock()
+		ticks++
+		now = now.Add(max(d, 2*time.Second))
+		if ticks >= 8 {
+			now = now.Add(2 * time.Hour)
+		}
+		mu.Unlock()
+		return true
+	}
+
+	rc, err := wd.Run(context.Background())
+	if err != nil || rc != 0 {
+		t.Fatalf("expected watcher to survive transient ErrExecLockBusy and auto-recover, got rc=%d err=%v\nlogs:\n%s", rc, err, logBuf.String())
+	}
+	allAlerts := strings.Join(*alerts, "\n")
+	if strings.Contains(allAlerts, "Auto-Retry Bootstrap Failed") {
+		t.Fatalf("transient ErrExecLockBusy must NOT fire misleading Auto-Retry Bootstrap Failed alert:\n%s", allAlerts)
+	}
+	if !strings.Contains(allAlerts, "Recovered on Same Live VM") {
+		t.Fatalf("expected successful auto-recovery after transient error:\n%s", allAlerts)
+	}
+}
+
+func TestBootstrapFailureVMReclaimedDuringHoldAndDuringAutoRetry(t *testing.T) {
+	t.Run("reclaimed_during_hold_notifies_error_not_idle_info", func(t *testing.T) {
+		client := &fakeClient{
+			existsQueue: []struct{ exists, uncertain bool }{
+				{false, false}, // initial acquire
+				{true, false},  // vmVanishedBeforeJobStart confirms VM live -> enters hold
+				{false, false}, // SessionExists after probe failures confirms VM reclaimed!
+			},
+			bootstrapOpHandlers: []func(string) colab.CmdResult{
+				func(_ string) colab.CmdResult {
+					return bootstrapOpOK(colab.BootstrapOpStatus{Phase: "error", Error: "setup failed"})
+				},
+			},
+			execHandlers: []func(string) colab.CmdResult{
+				func(_ string) colab.CmdResult { return colab.CmdResult{ExitCode: 1, Stderr: "Session not found"} },
+				func(_ string) colab.CmdResult { return colab.CmdResult{ExitCode: 1, Stderr: "Session not found"} },
+			},
+		}
+		wd, alerts, logBuf := makeTestWatchdog(t, client, func(c *config.RunConfig) {
+			c.IdleTimeoutSec = 1800
+		})
+		rc, err := wd.Run(context.Background())
+		if err != nil || rc != 1 {
+			t.Fatalf("expected rc=1, err=nil when held VM reclaimed, got rc=%d err=%v\nlogs:\n%s", rc, err, logBuf.String())
+		}
+		st, _ := wd.Store.LoadState()
+		if st == nil || st.Status != "failed" || st.VMState != "stopped" {
+			t.Fatalf("expected status=failed vm_state=stopped after held VM lost, got %+v", st)
+		}
+		allAlerts := strings.Join(*alerts, "\n")
+		if !strings.Contains(allAlerts, "Held VM Lost During Bootstrap Failure") || strings.Contains(allAlerts, "Idle VM Ended") {
+			t.Fatalf("expected error-level Held VM Lost During Bootstrap Failure alert (not Idle VM Ended), got:\n%s", allAlerts)
+		}
+	})
+
+	t.Run("reclaimed_during_auto_retry_exits_cleanly_with_error_alert", func(t *testing.T) {
+		confPath := filepath.Join(t.TempDir(), "rclone.conf")
+		writeConf := func(tok string) {
+			t.Helper()
+			_ = os.WriteFile(confPath, []byte(fmt.Sprintf("[gdrive]\ntype = drive\nclient_id = cid\nclient_secret = csec\ntoken = {\"refresh_token\":%q}\n", tok)), 0o600)
+		}
+		writeConf("revoked-v1")
+
+		var (
+			mu          sync.Mutex
+			now         = time.Date(2026, 12, 24, 21, 0, 0, 0, time.UTC)
+			authHealthy = false
+			uploadTry   int
+		)
+		client := &fakeClient{
+			existsQueue: []struct{ exists, uncertain bool }{
+				{false, false}, // initial acquire
+				{false, false}, // SessionExists during auto-retry upload failure -> VM vanished!
+			},
+			uploadFn: func(_, _, remotePath string) colab.CmdResult {
+				if remotePath == "/content/.colab_runner_drive.conf" {
+					mu.Lock()
+					uploadTry++
+					try := uploadTry
+					mu.Unlock()
+					if try == 2 {
+						return colab.CmdResult{ExitCode: 1, Stderr: "[colab] Session 'testjob' not found."}
+					}
+				}
+				return colab.CmdResult{ExitCode: 0}
+			},
+			bootstrapOpHandlers: []func(string) colab.CmdResult{
+				func(_ string) colab.CmdResult {
+					return bootstrapOpOK(colab.BootstrapOpStatus{
+						Phase: "error",
+						Error: `OAuth refresh failed (HTTP 400): {"error":"invalid_grant"}`,
+					})
+				},
+			},
+			execHandlers: []func(string) colab.CmdResult{
+				func(_ string) colab.CmdResult {
+					writeConf("fresh-v2")
+					mu.Lock()
+					authHealthy = true
+					mu.Unlock()
+					return probeOK(colab.ProbeResult{Heartbeat: true, JobAlive: false, Restored: false})
+				},
+			},
+		}
+		wd, alerts, logBuf := makeTestWatchdog(t, client, func(c *config.RunConfig) {
+			c.NoDriveSync = false
+			c.RcloneConfig = confPath
+			c.Remote = "gdrive:colab-work/vanish-retry"
+			c.IdleTimeoutSec = 1800
+		})
+		wd.DriveConfPollInterval = 1 * time.Second
+		wd.DriveAuthCheckFn = func(_ context.Context, _, _ string) error {
+			mu.Lock()
+			ok := authHealthy
+			mu.Unlock()
+			if !ok {
+				return &colab.DriveAuthError{Remote: "gdrive", Code: "invalid_grant", Permanent: true}
+			}
+			return nil
+		}
+		wd.NowFn = func() time.Time {
+			mu.Lock()
+			defer mu.Unlock()
+			return now
+		}
+		wd.SleepFn = func(_ context.Context, d time.Duration) bool {
+			mu.Lock()
+			now = now.Add(max(d, 2*time.Second))
+			mu.Unlock()
+			return true
+		}
+
+		rc, err := wd.Run(context.Background())
+		if err != nil || rc != 1 {
+			t.Fatalf("expected immediate clean exit (rc=1, err=nil) when VM vanishes during auto-retry, got rc=%d err=%v\nlogs:\n%s", rc, err, logBuf.String())
+		}
+		allAlerts := strings.Join(*alerts, "\n")
+		if !strings.Contains(allAlerts, "Held VM Lost During Bootstrap Failure") {
+			t.Fatalf("expected Held VM Lost During Bootstrap Failure alert, got:\n%s", allAlerts)
+		}
+	})
+}

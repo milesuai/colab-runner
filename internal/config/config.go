@@ -324,7 +324,7 @@ type SessionState struct {
 	ColabSession      string             `json:"colab_session,omitempty"`
 	Account           string             `json:"account,omitempty"`
 	RunID             string             `json:"run_id"`
-	Status            string             `json:"status"`             // starting, running, idle, replacing, cancelling, recovering, completed, failed, stopped, detached, cancelled
+	Status            string             `json:"status"`             // starting, bootstrapping, bootstrap_failed, running, idle, replacing, cancelling, recovering, completed, failed, stopped, detached, cancelled
 	VMState           string             `json:"vm_state,omitempty"` // starting, running, idle, replacing, cancelling, recovering, stopping, stopped
 	ControlVersion    int                `json:"control_version,omitempty"`
 	GPUName           string             `json:"gpu_name,omitempty"`

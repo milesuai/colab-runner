@@ -8,6 +8,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"mime"
@@ -1517,5 +1518,171 @@ func TestValidateDriveConfig(t *testing.T) {
 	// Missing file fails cleanly
 	if err := ValidateDriveConfig(filepath.Join(tmp, "nope.conf"), "gdrive:x"); err == nil || !strings.Contains(err.Error(), "drive config not found") {
 		t.Fatalf("expected missing file error, got: %v", err)
+	}
+}
+
+func TestCheckDriveOAuthHealth(t *testing.T) {
+	var (
+		mu        sync.Mutex
+		mode      = "ok"
+		callCount int
+		lastForm  string
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		callCount++
+		lastForm = string(body)
+		curMode := mode
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		switch curMode {
+		case "ok":
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"access_token":"fresh-access","expires_in":3599,"token_type":"Bearer"}`))
+		case "invalid_grant":
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"error":"invalid_grant","error_description":"Token has been expired or revoked."}`))
+		case "503":
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(`{"error":"temporarily_unavailable"}`))
+		case "401":
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte(`{"error":"invalid_client","error_description":"Unauthorized"}`))
+		case "403":
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(`non-json forbidden body from proxy`))
+		case "429":
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = w.Write([]byte(`{"error":"rate_limit"}`))
+		case "200_no_token":
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"token_type":"Bearer"}`))
+		}
+	}))
+	defer srv.Close()
+
+	t.Setenv("COLAB_RUNNER_DRIVE_TOKEN_URL", srv.URL)
+	tmp := t.TempDir()
+
+	// 1. Healthy INI config returns nil and does NOT mutate the file.
+	okConf := filepath.Join(tmp, "ok.conf")
+	okRaw := "[gdrive]\ntype = drive\nclient_id = cid-1\nclient_secret = csec-1\ntoken = {\"access_token\":\"old\",\"refresh_token\":\"rtok-1\"}\n"
+	if err := os.WriteFile(okConf, []byte(okRaw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := CheckDriveOAuthHealth(t.Context(), okConf, "gdrive:colab-work/s1"); err != nil {
+		t.Fatalf("expected healthy OAuth check, got: %v", err)
+	}
+	afterRaw, _ := os.ReadFile(okConf)
+	if string(afterRaw) != okRaw {
+		t.Fatalf("CheckDriveOAuthHealth must be read-only and never mutate confPath")
+	}
+	mu.Lock()
+	gotForm := lastForm
+	mu.Unlock()
+	if !strings.Contains(gotForm, "grant_type=refresh_token") || !strings.Contains(gotForm, "client_id=cid-1") || !strings.Contains(gotForm, "refresh_token=rtok-1") {
+		t.Fatalf("unexpected OAuth refresh form: %q", gotForm)
+	}
+
+	// 2. HTTP 400 invalid_grant returns permanent DriveAuthError matching ErrDriveAuthExpired.
+	mu.Lock()
+	mode = "invalid_grant"
+	mu.Unlock()
+	err := CheckDriveOAuthHealth(t.Context(), okConf, "gdrive:colab-work/s1")
+	if err == nil || !errors.Is(err, ErrDriveAuthExpired) {
+		t.Fatalf("expected ErrDriveAuthExpired on invalid_grant, got: %v", err)
+	}
+	var authErr *DriveAuthError
+	if !errors.As(err, &authErr) || !authErr.Permanent || !strings.Contains(err.Error(), "rclone config reconnect gdrive:") {
+		t.Fatalf("expected permanent DriveAuthError with reconnect guidance, got: %#v (%v)", authErr, err)
+	}
+
+	// 3. HTTP 503 returns non-permanent DriveAuthError (NOT ErrDriveAuthExpired).
+	mu.Lock()
+	mode = "503"
+	mu.Unlock()
+	err = CheckDriveOAuthHealth(t.Context(), okConf, "gdrive:colab-work/s1")
+	if err == nil {
+		t.Fatalf("expected transient error on HTTP 503")
+	}
+	if errors.Is(err, ErrDriveAuthExpired) {
+		t.Fatalf("HTTP 503 must NOT match ErrDriveAuthExpired, got: %v", err)
+	}
+	var transErr *DriveAuthError
+	if !errors.As(err, &transErr) || transErr.Permanent {
+		t.Fatalf("expected non-permanent DriveAuthError on HTTP 503, got: %#v", transErr)
+	}
+
+	// 4. Stub config without refresh_token and non-drive (s3) config return nil without calling server.
+	mu.Lock()
+	beforeCalls := callCount
+	mu.Unlock()
+	stubConf := filepath.Join(tmp, "stub.conf")
+	_ = os.WriteFile(stubConf, []byte("[gdrive]\ntype = drive\n"), 0o600)
+	if err := CheckDriveOAuthHealth(t.Context(), stubConf, "gdrive:x"); err != nil {
+		t.Fatalf("stub config without refresh_token should return nil, got: %v", err)
+	}
+	s3Conf := filepath.Join(tmp, "s3.conf")
+	_ = os.WriteFile(s3Conf, []byte("[r2]\ntype = s3\n"), 0o600)
+	if err := CheckDriveOAuthHealth(t.Context(), s3Conf, "r2:bucket/path"); err != nil {
+		t.Fatalf("non-drive config should return nil, got: %v", err)
+	}
+	mu.Lock()
+	afterCalls := callCount
+	mu.Unlock()
+	if afterCalls != beforeCalls {
+		t.Fatalf("expected 0 HTTP calls for stub/non-drive configs, got %d", afterCalls-beforeCalls)
+	}
+
+	// 5. Missing client_id returns permanent DriveAuthError with accurate `rclone config update` fix (NOT `reconnect`),
+	//    and missing file returns accurate `drive config not found` error (no secrets leaked!).
+	noCidConf := filepath.Join(tmp, "nocid.conf")
+	_ = os.WriteFile(noCidConf, []byte("[gdrive]\ntype = drive\ntoken = {\"refresh_token\":\"rt-secret-999\"}\n"), 0o600)
+	err = CheckDriveOAuthHealth(t.Context(), noCidConf, "gdrive:x")
+	if err == nil || !errors.Is(err, ErrDriveAuthExpired) {
+		t.Fatalf("expected permanent ErrDriveAuthExpired for missing client_id, got: %v", err)
+	}
+	if !strings.Contains(err.Error(), "rclone config update gdrive") || strings.Contains(err.Error(), "rclone config reconnect") {
+		t.Fatalf("missing_client_id error must direct user to `rclone config update`, got: %v", err)
+	}
+	if strings.Contains(err.Error(), "rt-secret-999") {
+		t.Fatalf("secret leaked in missing_client_id error: %v", err)
+	}
+	err = CheckDriveOAuthHealth(t.Context(), filepath.Join(tmp, "missing.conf"), "gdrive:x")
+	if err == nil || !errors.Is(err, ErrDriveAuthExpired) || !strings.Contains(err.Error(), "drive config not found") {
+		t.Fatalf("expected accurate missing-file error, got: %v", err)
+	}
+
+	// 6. Classification of 401 (permanent), 403 non-JSON (permanent, no secret leak), 429 (transient), 200 without access_token (transient).
+	for _, tc := range []struct {
+		mode      string
+		permanent bool
+	}{
+		{"401", true},
+		{"403", true},
+		{"429", false},
+		{"200_no_token", false},
+	} {
+		mu.Lock()
+		mode = tc.mode
+		mu.Unlock()
+		err := CheckDriveOAuthHealth(t.Context(), okConf, "gdrive:colab-work/s1")
+		if err == nil {
+			t.Fatalf("mode %s: expected error", tc.mode)
+		}
+		if errors.Is(err, ErrDriveAuthExpired) != tc.permanent {
+			t.Fatalf("mode %s: errors.Is(ErrDriveAuthExpired)=%v want %v (err=%v)", tc.mode, errors.Is(err, ErrDriveAuthExpired), tc.permanent, err)
+		}
+		if strings.Contains(err.Error(), "rtok-1") || strings.Contains(err.Error(), "csec-1") {
+			t.Fatalf("mode %s: secret leaked in error text: %v", tc.mode, err)
+		}
+	}
+
+	// 7. Reject non-HTTPS non-loopback COLAB_RUNNER_DRIVE_TOKEN_URL before sending secrets over cleartext HTTP.
+	t.Setenv("COLAB_RUNNER_DRIVE_TOKEN_URL", "http://example.com/token")
+	err = CheckDriveOAuthHealth(t.Context(), okConf, "gdrive:x")
+	if err == nil || !strings.Contains(err.Error(), "refusing non-HTTPS") {
+		t.Fatalf("expected non-HTTPS non-loopback URL rejection, got: %v", err)
 	}
 }

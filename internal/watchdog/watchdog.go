@@ -2,6 +2,8 @@ package watchdog
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -19,7 +21,10 @@ import (
 	"github.com/milesuai/colab-runner/internal/notify"
 )
 
-const maxJobHistory = 50
+const (
+	maxJobHistory        = 50
+	unknownDriveConfHash = "unknown" // sentinel on attached/respawned VMs so first replace/retry always pushes fresh local credentials
+)
 
 // ErrLocalNetworkOffline indicates the local machine cannot reach the Colab API / DNS
 // (e.g. Wi-Fi still reconnecting at macOS login/wake). Supervisors treat this as retryable.
@@ -29,6 +34,29 @@ var errLocalNetworkOffline = ErrLocalNetworkOffline
 
 // errVMVanished indicates a remote Colab VM session was explicitly confirmed gone via SessionExists.
 var errVMVanished = errors.New("Colab VM session is no longer active")
+
+// bootstrapFailedVMAliveError indicates that a live, GPU-verified Colab VM is still running,
+// but remote bootstrap or deferred Drive seeding failed. When --idle-timeout > 0 or --keep
+// is configured, Run() holds the VM warm with heartbeats instead of abandoning it.
+type bootstrapFailedVMAliveError struct {
+	err       error
+	warmReuse bool
+	needsSeed bool
+}
+
+func (e *bootstrapFailedVMAliveError) Error() string {
+	if e == nil || e.err == nil {
+		return "bootstrap failed on live VM"
+	}
+	return e.err.Error()
+}
+
+func (e *bootstrapFailedVMAliveError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.err
+}
 
 // Watchdog supervises a single Colab session: provisioning, Drive restore,
 // kernel heartbeat keep-alive, crash recovery, warm-idle holding, sequential
@@ -41,43 +69,57 @@ type Watchdog struct {
 	Client                  colab.Client
 	Notifier                *notify.Notifier
 	Out                     io.Writer
-	SleepFn                 func(context.Context, time.Duration) bool // overridable for fast unit tests
-	NowFn                   func() time.Time                          // overridable for deterministic idle TTL tests
-	ReplaceExistingOnAttach bool                                      // if attaching to an already-running VM without a watchdog, stop its tmux job first
-	ReplaceNoSyncOnAttach   bool                                      // skip Drive sync when stopping existing job on attach
-	ReplaceForceOnAttach    bool                                      // force-kill existing job on attach without waiting for SIGTERM
-	AttachOnly              bool                                      // attach to an already-running Colab VM without seeding, provisioning, or restarting tmux job
-	AttachIfRunning         bool                                      // if starting without a local watchdog while remote tmux job is already running, attach seamlessly
-	StopPollInterval        time.Duration                             // poll interval while a detached remote stop/sync op is running (default 3s)
-	BootstrapPollInterval   time.Duration                             // poll interval while a detached remote bootstrap op is running (default 10s)
-	RaceStagger             time.Duration                             // stagger delay between parallel GPU racers (default 2s; 0 when SleepFn is overridden)
-	RaceDrainTimeout        time.Duration                             // max time to let in-flight parallel racers finish after a winner is found (default 45s)
-	AccountLockRoot         string                                    // optional override for per-account assign lock dir (defaults to parent of Store.Dir)
-	OnBeforeExit            func(rc int, err error)                   // optional callback invoked BEFORE ClearPID & watchdog.lock release (eliminates exit-ordering races)
+	SleepFn                 func(context.Context, time.Duration) bool                    // overridable for fast unit tests
+	NowFn                   func() time.Time                                             // overridable for deterministic idle TTL tests
+	ReplaceExistingOnAttach bool                                                         // if attaching to an already-running VM without a watchdog, stop its tmux job first
+	ReplaceNoSyncOnAttach   bool                                                         // skip Drive sync when stopping existing job on attach
+	ReplaceForceOnAttach    bool                                                         // force-kill existing job on attach without waiting for SIGTERM
+	AttachOnly              bool                                                         // attach to an already-running Colab VM without seeding, provisioning, or restarting tmux job
+	AttachIfRunning         bool                                                         // if starting without a local watchdog while remote tmux job is already running, attach seamlessly
+	StopPollInterval        time.Duration                                                // poll interval while a detached remote stop/sync op is running (default 3s)
+	BootstrapPollInterval   time.Duration                                                // poll interval while a detached remote bootstrap op is running (default 10s)
+	DriveAuthCheckInterval  time.Duration                                                // proactive Drive OAuth health check cadence during acquisition waits (default 30m)
+	DriveConfPollInterval   time.Duration                                                // local rclone.conf watch cadence while holding a VM after a Drive auth bootstrap failure (default 30s)
+	DriveAuthCheckFn        func(ctx context.Context, confPath, remoteSpec string) error // overridable for deterministic unit tests (defaults to colab.CheckDriveOAuthHealth)
+	RaceStagger             time.Duration                                                // stagger delay between parallel GPU racers (default 2s; 0 when SleepFn is overridden)
+	RaceDrainTimeout        time.Duration                                                // max time to let in-flight parallel racers finish after a winner is found (default 45s)
+	AccountLockRoot         string                                                       // optional override for per-account assign lock dir (defaults to parent of Store.Dir)
+	OnBeforeExit            func(rc int, err error)                                      // optional callback invoked BEFORE ClearPID & watchdog.lock release (eliminates exit-ordering races)
 
-	logMu                  sync.Mutex
-	activeAccount          *config.AccountProfile
-	seededRemote           string // Drive remote path where code.tar.gz was last uploaded
-	localArchivePath       string // cached local code.tar.gz path (for --no-drive-sync or cross-account remote switch)
-	hasNewCode             bool   // true when a fresh code archive was prepared for the current launch
-	rcloneUploaded         bool   // true once rclone.conf has been uploaded to the current VM
-	reattachedToRunningJob bool   // true when ProvisionAndLaunch/acquireVM reattached to an already-running tmux job
-	networkOffline         bool   // true while paused waiting for local DNS/network connectivity
-	lastOfflineLog         time.Time
-	vmAcquiredAt           time.Time         // timestamp when current VM was acquired (for early-preemption detection)
-	earlyLossCount         int               // consecutive early (<5m) VM losses/preemptions
-	earlyLossCleared       bool              // true once current VM passed >=5m healthy mark
-	earlyPreemptSlept      map[string]string // account -> last CooldownUntil timestamp this watchdog already slept through
-	lowDiskNotified        bool              // throttles low-disk warning to once per job
-	gpuName                string
-	vramGB                 float64
-	lastKnownRestored      *bool // latest observed remote .colab-runner/restored.ok state on current VM
-	lastKnownSetupDone     *bool // latest observed remote /tmp/colab_runner_setup.sha256 state on current VM
-	jobSeq                 int
-	idleSince              time.Time
-	idleExpiresAt          time.Time
-	lastTransitionLog      time.Time
-	lastTransitionPhase    string
+	logMu                      sync.Mutex
+	activeAccount              *config.AccountProfile
+	seededRemote               string // Drive remote path where code.tar.gz was last uploaded
+	localArchivePath           string // cached local code.tar.gz path (for --no-drive-sync or cross-account remote switch)
+	hasNewCode                 bool   // true when a fresh code archive was prepared for the current launch
+	rcloneUploaded             bool   // true once rclone.conf has been uploaded to the current VM
+	rcloneUploadedHash         string // SHA-256 hex of the local Drive config last uploaded to the current VM
+	reattachedToRunningJob     bool   // true when ProvisionAndLaunch/acquireVM reattached to an already-running tmux job
+	networkOffline             bool   // true while paused waiting for local DNS/network connectivity
+	lastOfflineLog             time.Time
+	vmAcquiredAt               time.Time         // timestamp when current VM was acquired (for early-preemption detection)
+	earlyLossCount             int               // consecutive early (<5m) VM losses/preemptions
+	earlyLossCleared           bool              // true once current VM passed >=5m healthy mark
+	earlyPreemptSlept          map[string]string // account -> last CooldownUntil timestamp this watchdog already slept through
+	lowDiskNotified            bool              // throttles low-disk warning to once per job
+	gpuName                    string
+	vramGB                     float64
+	lastKnownRestored          *bool // latest observed remote .colab-runner/restored.ok state on current VM
+	lastKnownSetupDone         *bool // latest observed remote /tmp/colab_runner_setup.sha256 state on current VM
+	jobSeq                     int
+	idleSince                  time.Time
+	idleExpiresAt              time.Time
+	bootstrapHold              bool      // true while holding a live GPU-verified VM warm after a bootstrap/seed error
+	bootstrapHoldWarmReuse     bool      // warmReuse flag to pass when auto-retrying bootstrap
+	bootstrapHoldNeedsSeed     bool      // true if deferred code seeding also needs to run before bootstrap retry
+	bootstrapHoldAuthErr       bool      // true when bootstrap failed due to a Drive OAuth/credential error
+	bootstrapHoldConfHash      string    // SHA-256 hex of local rclone.conf at failure / last failed check
+	bootstrapHoldNextConfCheck time.Time // next time to stat/hash local rclone.conf during bootstrap hold
+	bootstrapHoldErr           string    // last bootstrap failure error summary
+	acquireDriveAuthLastCheck  time.Time
+	acquireDriveAuthBroken     map[string]time.Time // confKey -> last notification timestamp
+	acquireDriveAuthBrokenHash map[string]string    // confKey -> local rclone.conf SHA-256 when broken check ran
+	lastTransitionLog          time.Time
+	lastTransitionPhase        string
 }
 
 // StopOptions configures remote job stop and Drive sync behavior for full VM shutdown (`stop`).
@@ -952,12 +994,19 @@ func (w *Watchdog) clearNetworkOffline(st *config.SessionState, contextMsg strin
 		return
 	}
 	w.networkOffline = false
-	if st.VMState != "" {
-		st.Status = st.VMState
+	if w.bootstrapHold {
+		st.Status = "bootstrap_failed"
+		st.BootstrapPhase = "error"
+		st.BootstrapDetail = truncate(w.bootstrapHoldErr, 240)
+		st.LastError = truncate(w.bootstrapHoldErr, 500)
 	} else {
-		st.Status = "running"
+		if st.VMState != "" {
+			st.Status = st.VMState
+		} else {
+			st.Status = "running"
+		}
+		st.LastError = ""
 	}
-	st.LastError = ""
 	w.logf("network connectivity restored; %s", contextMsg)
 }
 
@@ -996,6 +1045,11 @@ func (w *Watchdog) tryReattachExistingVM(ctx context.Context) (reattached bool, 
 	}
 	w.setVMMarkers(probe.Restored, probe.SetupDone)
 	w.rcloneUploaded = !w.Cfg.NoDriveSync && probe.Restored
+	if w.rcloneUploaded {
+		w.rcloneUploadedHash = unknownDriveConfHash
+	} else {
+		w.rcloneUploadedHash = ""
+	}
 	if probe.JobAlive {
 		w.reattachedToRunningJob = true
 		return true, false, nil
@@ -1408,6 +1462,12 @@ func (w *Watchdog) acquireVM(ctx context.Context) (gpu string, reattached bool, 
 			}
 			attempt--
 			continue
+		}
+
+		// Proactively verify Drive OAuth refresh tokens at startup and every ~30m during long
+		// acquisition waits so expired/revoked credentials alert early — before winning a rare GPU.
+		if !w.Cfg.NoDriveSync {
+			w.maybeCheckDriveAuthDuringAcquire(ctx, accounts)
 		}
 
 		// Reuse the freshly fetched assignments from InspectAccounts to detect & adopt any
@@ -1994,7 +2054,10 @@ func isRetryableBootstrapWorkerError(st *colab.BootstrapOpStatus) bool {
 	if strings.Contains(lower, "tmux session 'job' is already running") ||
 		strings.Contains(lower, "rclone config missing") ||
 		strings.Contains(lower, "drive config missing") ||
-		strings.Contains(lower, "missing client_id") {
+		strings.Contains(lower, "missing client_id") ||
+		strings.Contains(lower, "invalid_grant") ||
+		strings.Contains(lower, "oauth refresh failed") ||
+		strings.Contains(lower, "token has been expired or revoked") {
 		return false
 	}
 	for _, marker := range []string{
@@ -2547,6 +2610,7 @@ func (w *Watchdog) ProvisionAndLaunch(ctx context.Context, forceNew bool) error 
 			w.gpuName = ""
 			w.vramGB = 0
 			w.rcloneUploaded = false
+			w.rcloneUploadedHash = ""
 			w.clearVMMarkers()
 		}
 	}
@@ -2611,6 +2675,7 @@ func (w *Watchdog) ProvisionAndLaunch(ctx context.Context, forceNew bool) error 
 		w.gpuName = ""
 		w.vramGB = 0
 		w.rcloneUploaded = false
+		w.rcloneUploadedHash = ""
 		w.clearVMMarkers()
 		w.vmAcquiredAt = time.Time{}
 		return nil
@@ -2621,6 +2686,7 @@ func (w *Watchdog) ProvisionAndLaunch(ctx context.Context, forceNew bool) error 
 		acquiredFresh := false
 		if !exists {
 			w.rcloneUploaded = false
+			w.rcloneUploadedHash = ""
 			w.clearVMMarkers()
 			_, reatt, reusedExisting, err := w.acquireVM(ctx)
 			if err != nil {
@@ -2675,6 +2741,7 @@ func (w *Watchdog) ProvisionAndLaunch(ctx context.Context, forceNew bool) error 
 				w.gpuName = ""
 				w.vramGB = 0
 				w.rcloneUploaded = false
+				w.rcloneUploadedHash = ""
 				w.clearVMMarkers()
 				_, reatt, reusedExisting, acqErr := w.acquireVM(ctx)
 				if acqErr != nil {
@@ -2708,8 +2775,24 @@ func (w *Watchdog) ProvisionAndLaunch(ctx context.Context, forceNew bool) error 
 			}
 		}
 
-		if err := w.ensureCodeSeededForActiveRemote(ctx); err != nil {
-			return err
+		if seedErr := w.ensureCodeSeededForActiveRemote(ctx); seedErr != nil {
+			if errors.Is(seedErr, context.Canceled) || ctx.Err() != nil {
+				return seedErr
+			}
+			if errors.Is(seedErr, errLocalNetworkOffline) || errors.Is(seedErr, colab.ErrExecLockBusy) {
+				return seedErr
+			}
+			vanished, uncertainVanish := w.vmVanishedBeforeJobStart(ctx, seedErr)
+			if vanished {
+				if retryErr := handlePreStartVMLoss(seedErr, "code archive seed", uncertainVanish, acquiredFresh); retryErr != nil {
+					return retryErr
+				}
+				continue
+			}
+			if uncertainVanish {
+				return fmt.Errorf("%w: %w", seedErr, errLocalNetworkOffline)
+			}
+			return &bootstrapFailedVMAliveError{err: seedErr, warmReuse: warmReuse, needsSeed: true}
 		}
 		bootErr := w.bootstrapAndStartJob(ctx, warmReuse, true)
 		if bootErr == nil {
@@ -2736,7 +2819,7 @@ func (w *Watchdog) ProvisionAndLaunch(ctx context.Context, forceNew bool) error 
 		if uncertainVanish {
 			return fmt.Errorf("%w: %w", bootErr, errLocalNetworkOffline)
 		}
-		return bootErr
+		return &bootstrapFailedVMAliveError{err: bootErr, warmReuse: warmReuse, needsSeed: false}
 	}
 }
 
@@ -2764,7 +2847,8 @@ func (w *Watchdog) vmVanishedBeforeJobStart(ctx context.Context, bootErr error) 
 	if strings.Contains(lower, "rclone config not found at ") ||
 		strings.Contains(lower, "drive config not found at ") ||
 		strings.Contains(lower, "drive config missing") ||
-		strings.Contains(lower, "missing client_id") {
+		strings.Contains(lower, "missing client_id") ||
+		isDriveAuthError(bootErr) {
 		return false, false
 	}
 	exists, unc := w.activeClient().SessionExists(ctx, w.colabSession())
@@ -2805,14 +2889,435 @@ func isDriveConfigMissingErr(err error) bool {
 	return strings.Contains(lower, "drive config missing") || strings.Contains(lower, "rclone config missing")
 }
 
+func isDriveAuthError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, colab.ErrDriveAuthExpired) {
+		return true
+	}
+	lower := strings.ToLower(err.Error())
+	for _, marker := range []string{
+		"invalid_grant",
+		"token has been expired or revoked",
+		"token has been revoked",
+		"oauth refresh failed",
+		"oauth access token expired",
+		"invalid_client",
+		"unauthorized_client",
+		"deleted_client",
+		"couldn't fetch token",
+		"failed to refresh token",
+		"drive config missing",
+		"drive config not found at ",
+		"rclone config missing",
+		"rclone config not found at ",
+		"invalid oauth token json",
+		"missing client_id",
+		"could not determine client id",
+	} {
+		if strings.Contains(lower, marker) {
+			return true
+		}
+	}
+	return strings.Contains(lower, "drive api") && strings.Contains(lower, "http 401")
+}
+
+func hashFileSHA256(path string) (string, error) {
+	if strings.TrimSpace(path) == "" {
+		return "", os.ErrNotExist
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:]), nil
+}
+
+func (w *Watchdog) driveAuthCheckInterval() time.Duration {
+	if w.DriveAuthCheckInterval > 0 {
+		return w.DriveAuthCheckInterval
+	}
+	return 30 * time.Minute
+}
+
+func (w *Watchdog) driveConfPollInterval() time.Duration {
+	if w.DriveConfPollInterval > 0 {
+		return w.DriveConfPollInterval
+	}
+	return 30 * time.Second
+}
+
+func (w *Watchdog) checkDriveOAuthHealth(ctx context.Context, confPath, remoteSpec string) error {
+	if w.DriveAuthCheckFn != nil {
+		return w.DriveAuthCheckFn(ctx, confPath, remoteSpec)
+	}
+	return colab.CheckDriveOAuthHealth(ctx, confPath, remoteSpec)
+}
+
+func (w *Watchdog) shouldHoldOnBootstrapFailure() bool {
+	return w.Cfg.IdleTimeoutSec > 0 || w.Cfg.KeepOnExit
+}
+
+func (w *Watchdog) clearBootstrapFailedHold() {
+	w.bootstrapHold = false
+	w.bootstrapHoldWarmReuse = false
+	w.bootstrapHoldNeedsSeed = false
+	w.bootstrapHoldAuthErr = false
+	w.bootstrapHoldConfHash = ""
+	w.bootstrapHoldNextConfCheck = time.Time{}
+	w.bootstrapHoldErr = ""
+}
+
+func isTransientBootstrapRetryError(err error) bool {
+	if err == nil {
+		return false
+	}
+	return errors.Is(err, errLocalNetworkOffline) || errors.Is(err, colab.ErrExecLockBusy)
+}
+
+func (w *Watchdog) enterBootstrapFailedHold(ctx context.Context, st *config.SessionState, bfErr *bootstrapFailedVMAliveError, notifyUser bool) {
+	now := w.now()
+	w.bootstrapHold = true
+	w.bootstrapHoldWarmReuse = bfErr.warmReuse
+	w.bootstrapHoldNeedsSeed = bfErr.needsSeed
+	w.bootstrapHoldErr = bfErr.Error()
+	w.bootstrapHoldAuthErr = isDriveAuthError(bfErr)
+
+	// Baseline against the exact local Drive config hash that failed (preferring the hash
+	// uploaded to the VM so an update made mid-bootstrap is detected immediately on the next tick).
+	if w.rcloneUploadedHash != "" && w.rcloneUploadedHash != unknownDriveConfHash {
+		w.bootstrapHoldConfHash = w.rcloneUploadedHash
+	} else {
+		w.bootstrapHoldConfHash, _ = hashFileSHA256(w.Cfg.RcloneConfig)
+	}
+	w.bootstrapHoldNextConfCheck = now.Add(w.driveConfPollInterval())
+
+	w.idleSince = now
+	keepCapped := false
+	if w.Cfg.IdleTimeoutSec > 0 {
+		w.idleExpiresAt = now.Add(time.Duration(w.Cfg.IdleTimeoutSec) * time.Second)
+		st.IdleTimeoutSec = w.Cfg.IdleTimeoutSec
+		st.IdleExpiresAt = w.idleExpiresAt.UTC().Format(time.RFC3339)
+	} else if w.Cfg.KeepOnExit && w.Cfg.AllowLongIdle {
+		// --keep with explicit --allow-long-idle: hold warm with heartbeats indefinitely until user acts.
+		w.idleExpiresAt = time.Time{}
+		st.IdleTimeoutSec = 0
+		st.IdleExpiresAt = ""
+	} else {
+		// Cap heartbeat hold at DefaultCancelIdleSec (15m) for bare --keep (without --allow-long-idle)
+		// or defensive fallback so a forgotten VM cannot bill forever.
+		ttl := config.DefaultCancelIdleSec
+		w.idleExpiresAt = now.Add(time.Duration(ttl) * time.Second)
+		st.IdleTimeoutSec = ttl
+		st.IdleExpiresAt = w.idleExpiresAt.UTC().Format(time.RFC3339)
+		keepCapped = w.Cfg.KeepOnExit
+	}
+	st.Account = w.Cfg.Account
+	st.ColabSession = w.Cfg.ColabSession
+	st.GPUName = w.gpuName
+	st.VRAMGB = w.vramGB
+	st.Status = "bootstrap_failed"
+	st.VMState = "idle"
+	st.BootstrapPhase = "error"
+	st.BootstrapDetail = truncate(bfErr.Error(), 240)
+	st.LastError = truncate(bfErr.Error(), 500)
+	st.IdleSince = now.UTC().Format(time.RFC3339)
+	st.LastHeartbeatAt = now.Format(time.RFC3339)
+	st.CurrentJob = nil
+	w.refreshQueueMeta(st)
+	w.refreshCURate(ctx, st)
+	_ = w.Store.SaveState(st)
+
+	holdDesc := "indefinitely (--keep --allow-long-idle)"
+	if !w.idleExpiresAt.IsZero() {
+		holdDesc = fmt.Sprintf("for %s (expires %s)", config.FormatDurationSec(st.IdleTimeoutSec), w.idleExpiresAt.Format("15:04:05"))
+		if keepCapped {
+			holdDesc += " [capped under --keep without --allow-long-idle; extend with `colab-runner hold`]"
+		}
+	}
+	remoteName := colab.DriveRemoteName(w.Cfg.Remote)
+	if !notifyUser {
+		w.logf("reattached to live %s VM in bootstrap_failed warm hold %s (auto_retry_auth=%v, last_error=%s)",
+			dashEmpty(st.GPUName), holdDesc, w.bootstrapHoldAuthErr && !w.Cfg.NoDriveSync, truncate(bfErr.Error(), 200))
+		return
+	}
+	if w.bootstrapHoldAuthErr && !w.Cfg.NoDriveSync {
+		w.logf("ERROR: bootstrap failed due to Drive OAuth/config error (%s) — keeping live %s VM warm with heartbeats %s (watching %s every %s for fresh credentials to auto-retry; or run `colab-runner replace -s %s ...`)",
+			truncate(bfErr.Error(), 240), dashEmpty(st.GPUName), holdDesc, w.Cfg.RcloneConfig, w.driveConfPollInterval().Round(time.Second), w.Cfg.Session)
+		w.notify(
+			"Drive OAuth Expired — Holding Live VM Warm",
+			fmt.Sprintf("Session %q acquired %s but bootstrap failed: %s\nHolding VM warm with heartbeats %s.\nRun `rclone config reconnect %s:` — colab-runner will auto-upload fresh credentials and retry bootstrap on this same VM (or run `colab-runner replace -s %s ...`).",
+				w.Cfg.Session, dashEmpty(st.GPUName), truncate(bfErr.Error(), 220), holdDesc, remoteName, w.Cfg.Session),
+			notify.LevelError,
+		)
+	} else {
+		w.logf("ERROR: bootstrap failed (%s) — keeping live %s VM warm with heartbeats %s (fix and run `colab-runner replace -s %s ...`, or `colab-runner stop -s %s` to release)",
+			truncate(bfErr.Error(), 240), dashEmpty(st.GPUName), holdDesc, w.Cfg.Session, w.Cfg.Session)
+		w.notify(
+			"Bootstrap Failed — Holding Live VM Warm",
+			fmt.Sprintf("Session %q acquired %s but bootstrap failed: %s\nHolding VM warm with heartbeats %s.\nInspect via `colab-runner ssh -s %s` or run `colab-runner replace -s %s ...` on the same VM.",
+				w.Cfg.Session, dashEmpty(st.GPUName), truncate(bfErr.Error(), 220), holdDesc, w.Cfg.Session, w.Cfg.Session),
+			notify.LevelError,
+		)
+	}
+}
+
+func (w *Watchdog) maybeCheckDriveAuthDuringAcquire(ctx context.Context, accounts []*config.AccountProfile) {
+	if w.Cfg.NoDriveSync {
+		return
+	}
+	now := w.now()
+	interval := w.driveAuthCheckInterval()
+
+	type confPair struct {
+		confPath   string
+		remoteSpec string
+	}
+	var pairs []confPair
+	seen := make(map[string]bool)
+	addPair := func(confPath, remSpec string) {
+		if strings.TrimSpace(confPath) == "" {
+			confPath = w.Cfg.RcloneConfig
+		}
+		confPath = config.ExpandPath(confPath)
+		if strings.TrimSpace(remSpec) == "" {
+			remSpec = w.Cfg.Remote
+		}
+		if confPath == "" {
+			return
+		}
+		key := confPath + "\x00" + colab.DriveRemoteName(remSpec)
+		if seen[key] {
+			return
+		}
+		seen[key] = true
+		pairs = append(pairs, confPair{confPath: confPath, remoteSpec: remSpec})
+	}
+
+	if len(accounts) > 0 {
+		for _, acct := range accounts {
+			if acct == nil {
+				continue
+			}
+			cPath := w.Cfg.RcloneConfig
+			if !w.Cfg.RcloneConfigExplicit && strings.TrimSpace(acct.RcloneConfig) != "" {
+				cPath = acct.RcloneConfig
+			}
+			rSpec := w.Cfg.Remote
+			if !w.Cfg.RemoteExplicit && strings.TrimSpace(acct.RemotePrefix) != "" {
+				rSpec = strings.TrimRight(strings.TrimSpace(acct.RemotePrefix), "/") + "/" + w.Cfg.Session
+			}
+			addPair(cPath, rSpec)
+		}
+	} else {
+		addPair(w.Cfg.RcloneConfig, w.Cfg.Remote)
+	}
+	if len(pairs) == 0 {
+		return
+	}
+
+	dueByInterval := w.acquireDriveAuthLastCheck.IsZero() || now.Sub(w.acquireDriveAuthLastCheck) >= interval
+	// Also re-check early if a previously broken rclone.conf was updated by the user.
+	changedWhileBroken := false
+	if !dueByInterval && len(w.acquireDriveAuthBroken) > 0 {
+		for _, p := range pairs {
+			key := p.confPath + "\x00" + colab.DriveRemoteName(p.remoteSpec)
+			if _, broken := w.acquireDriveAuthBroken[key]; broken {
+				if curHash, err := hashFileSHA256(p.confPath); err == nil && curHash != "" && curHash != w.acquireDriveAuthBrokenHash[key] {
+					changedWhileBroken = true
+					break
+				}
+			}
+		}
+	}
+	if !dueByInterval && !changedWhileBroken {
+		return
+	}
+
+	if dueByInterval {
+		w.acquireDriveAuthLastCheck = now
+	}
+	if w.acquireDriveAuthBroken == nil {
+		w.acquireDriveAuthBroken = make(map[string]time.Time)
+	}
+	if w.acquireDriveAuthBrokenHash == nil {
+		w.acquireDriveAuthBrokenHash = make(map[string]string)
+	}
+
+	const reminderInterval = 2 * time.Hour
+	for _, p := range pairs {
+		remoteName := colab.DriveRemoteName(p.remoteSpec)
+		key := p.confPath + "\x00" + remoteName
+		err := w.checkDriveOAuthHealth(ctx, p.confPath, p.remoteSpec)
+		if err == nil {
+			if _, wasBroken := w.acquireDriveAuthBroken[key]; wasBroken {
+				delete(w.acquireDriveAuthBroken, key)
+				delete(w.acquireDriveAuthBrokenHash, key)
+				w.logf("proactive Drive OAuth health check RECOVERED for remote %q (%s) — ready for VM bootstrap", remoteName, p.confPath)
+				w.notify("Drive OAuth Restored", fmt.Sprintf("Session %q: Drive OAuth token for remote %q is healthy again; acquisition continues.", w.Cfg.Session, remoteName), notify.LevelInfo)
+			}
+			continue
+		}
+
+		var authErr *colab.DriveAuthError
+		if errors.As(err, &authErr) && !authErr.Permanent {
+			// Transient network/5xx/429 blip during health check — do not fire false auth alerts.
+			continue
+		}
+
+		curHash, _ := hashFileSHA256(p.confPath)
+		w.acquireDriveAuthBrokenHash[key] = curHash
+		lastNotified, alreadyBroken := w.acquireDriveAuthBroken[key]
+		w.logf("WARN: proactive Drive OAuth health check failed while waiting for GPU (%s, remote=%q): %v", p.confPath, remoteName, err)
+		if !alreadyBroken || now.Sub(lastNotified) >= reminderInterval {
+			w.acquireDriveAuthBroken[key] = now
+			w.notify(
+				"Drive OAuth Token Expired (During GPU Wait)",
+				fmt.Sprintf("Session %q is still waiting for a GPU, but Drive OAuth for remote %q failed: %s\nRun `rclone config reconnect %s:` now so bootstrap succeeds immediately once a GPU is acquired.",
+					w.Cfg.Session, remoteName, truncate(err.Error(), 220), remoteName),
+				notify.LevelWarning,
+			)
+		}
+	}
+}
+
+func (w *Watchdog) maybeRetryBootstrapFromRefreshedDriveConf(ctx context.Context, st *config.SessionState) (recovered bool, vmDied bool) {
+	if !w.bootstrapHold || !w.bootstrapHoldAuthErr || w.Cfg.NoDriveSync || w.networkOffline {
+		return false, false
+	}
+	now := w.now()
+	if !w.bootstrapHoldNextConfCheck.IsZero() && now.Before(w.bootstrapHoldNextConfCheck) {
+		return false, false
+	}
+	w.bootstrapHoldNextConfCheck = now.Add(w.driveConfPollInterval())
+
+	curHash, err := hashFileSHA256(w.Cfg.RcloneConfig)
+	if err != nil || curHash == "" || curHash == w.bootstrapHoldConfHash {
+		return false, false
+	}
+
+	if valErr := colab.ValidateDriveConfig(w.Cfg.RcloneConfig, w.Cfg.Remote); valErr != nil {
+		// Record non-empty invalid file hash so we don't log the exact same error every 30s;
+		// leave empty (0-byte) files unrecorded in case an editor is mid-save.
+		if fi, statErr := os.Stat(w.Cfg.RcloneConfig); statErr == nil && fi.Size() > 0 {
+			w.bootstrapHoldConfHash = curHash
+		}
+		w.logf("local Drive config %s changed, but validation still fails (%v); continuing warm VM hold", w.Cfg.RcloneConfig, valErr)
+		return false, false
+	}
+
+	if healthErr := w.checkDriveOAuthHealth(ctx, w.Cfg.RcloneConfig, w.Cfg.Remote); healthErr != nil {
+		var authErr *colab.DriveAuthError
+		if errors.As(healthErr, &authErr) && !authErr.Permanent {
+			// Transient network/429/5xx error while verifying refreshed config: keep old hash so we retry next tick.
+			w.logf("local Drive config %s changed, but OAuth health check hit transient error (%v); will re-check in %s",
+				w.Cfg.RcloneConfig, healthErr, w.driveConfPollInterval().Round(time.Second))
+			return false, false
+		}
+		// Still permanently failing for this exact file content — record hash to avoid hammering Google every 30s.
+		w.bootstrapHoldConfHash = curHash
+		w.logf("local Drive config %s changed, but OAuth refresh for remote %q is still failing (%v); continuing warm VM hold",
+			w.Cfg.RcloneConfig, colab.DriveRemoteName(w.Cfg.Remote), healthErr)
+		return false, false
+	}
+
+	prevConfHash := w.bootstrapHoldConfHash
+	w.bootstrapHoldConfHash = curHash
+	w.logf("detected refreshed local Drive credentials (%s); re-uploading and automatically retrying bootstrap on live warm %s VM...",
+		w.Cfg.RcloneConfig, dashEmpty(st.GPUName))
+
+	handleRetryErr := func(stage string, retryErr error) (bool, bool) {
+		if isTransientBootstrapRetryError(retryErr) {
+			// Keep watcher enabled & roll back hash so we automatically retry once offline/lock clears!
+			w.bootstrapHoldConfHash = prevConfHash
+			w.bootstrapHoldAuthErr = true
+			if errors.Is(retryErr, errLocalNetworkOffline) {
+				w.markNetworkOffline(st, retryErr.Error())
+			} else {
+				w.logf("auto-retry %s hit transient error (%v); will retry on next poll", stage, retryErr)
+			}
+			return false, false
+		}
+		vanished, uncertain := w.vmVanishedBeforeJobStart(ctx, retryErr)
+		if uncertain {
+			w.bootstrapHoldConfHash = prevConfHash
+			w.bootstrapHoldAuthErr = true
+			w.markNetworkOffline(st, retryErr.Error())
+			return false, false
+		}
+		if vanished {
+			w.logf("held VM vanished during auto-retry %s: %v", stage, retryErr)
+			return false, true
+		}
+		w.logf("auto-retry %s failed on live warm VM: %v — continuing warm VM hold", stage, retryErr)
+		w.bootstrapHoldErr = retryErr.Error()
+		w.bootstrapHoldAuthErr = isDriveAuthError(retryErr)
+		st.Status = "bootstrap_failed"
+		st.VMState = "idle"
+		st.BootstrapPhase = "error"
+		st.BootstrapDetail = truncate(retryErr.Error(), 240)
+		st.LastError = truncate(retryErr.Error(), 500)
+		_ = w.Store.SaveState(st)
+		w.notify(
+			"Auto-Retry Bootstrap Failed — Still Holding VM Warm",
+			fmt.Sprintf("Session %q detected refreshed Drive credentials and retried on %s, but %s failed: %s\nContinuing warm VM hold.",
+				w.Cfg.Session, dashEmpty(st.GPUName), stage, truncate(retryErr.Error(), 220)),
+			notify.LevelError,
+		)
+		return false, false
+	}
+
+	if w.bootstrapHoldNeedsSeed || (!w.Cfg.NoDriveSync && w.hasNewCode && w.localArchivePath != "" && w.seededRemote != w.Cfg.Remote) {
+		if seedErr := w.ensureCodeSeededForActiveRemote(ctx); seedErr != nil {
+			return handleRetryErr("code archive seed", seedErr)
+		}
+		w.bootstrapHoldNeedsSeed = false
+	}
+
+	// Force re-upload of fresh local Drive config on retry.
+	if bootErr := w.bootstrapAndStartJob(ctx, w.bootstrapHoldWarmReuse, true); bootErr != nil {
+		return handleRetryErr("bootstrap", bootErr)
+	}
+
+	w.clearBootstrapFailedHold()
+	w.idleSince = time.Time{}
+	w.idleExpiresAt = time.Time{}
+	w.lowDiskNotified = false
+	st.Account = w.Cfg.Account
+	st.ColabSession = w.Cfg.ColabSession
+	st.GPUName = w.gpuName
+	st.VRAMGB = w.vramGB
+	w.startNewJobRecord(st, fmt.Sprintf("job-%03d", w.jobSeq), w.Cfg.JobName)
+	st.LastHeartbeatAt = w.now().Format(time.RFC3339)
+	w.refreshCURate(ctx, st)
+	w.refreshQueueMeta(st)
+	_ = w.Store.SaveState(st)
+	w.logf("auto-recovery succeeded on same live %s VM (run_id=%s, log=%s)", dashEmpty(st.GPUName), w.Cfg.RunID, st.CurrentJob.LogFile)
+	w.notify(
+		"Recovered on Same Live VM — Job Started",
+		fmt.Sprintf("Session %q detected fresh Drive credentials and started %s on the held warm %s VM without reprovisioning.",
+			w.Cfg.Session, st.CurrentJob.ID, dashEmpty(st.GPUName)),
+		notify.LevelSuccess,
+	)
+	return true, false
+}
+
 func (w *Watchdog) bootstrapAndStartJob(ctx context.Context, warmReuse bool, uploadRclone bool) error {
 	rcloneUploaded := false
 	if !w.Cfg.NoDriveSync {
 		if err := colab.ValidateDriveConfig(w.Cfg.RcloneConfig, w.Cfg.Remote); err != nil {
 			return err
 		}
-		if uploadRclone || !w.rcloneUploaded {
-			w.logf("uploading Drive credentials...")
+		curConfHash, _ := hashFileSHA256(w.Cfg.RcloneConfig)
+		confChanged := curConfHash != "" && w.rcloneUploadedHash != "" && curConfHash != w.rcloneUploadedHash
+		if uploadRclone || !w.rcloneUploaded || confChanged {
+			if confChanged && !uploadRclone && w.rcloneUploaded {
+				w.logf("local Drive credentials changed; uploading refreshed Drive config to VM...")
+			} else {
+				w.logf("uploading Drive credentials...")
+			}
 			up := w.activeClient().Upload(ctx, w.colabSession(), w.Cfg.RcloneConfig, "/content/.colab_runner_drive.conf")
 			if !up.OK() {
 				_ = w.Store.SaveLastErrorLog("upload drive.conf", up.ExitCode, up.Stdout, up.Stderr, up.Err)
@@ -2820,6 +3325,7 @@ func (w *Watchdog) bootstrapAndStartJob(ctx context.Context, warmReuse bool, upl
 			}
 			rcloneUploaded = true
 			w.rcloneUploaded = true
+			w.rcloneUploadedHash = curConfHash
 		}
 	}
 
@@ -2870,14 +3376,17 @@ func (w *Watchdog) bootstrapAndStartJob(ctx context.Context, warmReuse bool, upl
 	err := w.runDetachedBootstrapWithRecovery(ctx, opts)
 	if err != nil && !w.Cfg.NoDriveSync && isDriveConfigMissingErr(err) {
 		w.rcloneUploaded = false
+		w.rcloneUploadedHash = ""
 		if !rcloneUploaded {
 			w.logf("remote VM is missing Drive credentials; uploading Drive config and retrying bootstrap...")
+			curConfHash, _ := hashFileSHA256(w.Cfg.RcloneConfig)
 			up := w.activeClient().Upload(ctx, w.colabSession(), w.Cfg.RcloneConfig, "/content/.colab_runner_drive.conf")
 			if !up.OK() {
 				_ = w.Store.SaveLastErrorLog("upload drive.conf", up.ExitCode, up.Stdout, up.Stderr, up.Err)
 				return w.classifyUploadError(ctx, "upload drive.conf", up)
 			}
 			w.rcloneUploaded = true
+			w.rcloneUploadedHash = curConfHash
 			opts.RcloneConfUploaded = true
 			return w.runDetachedBootstrapWithRecovery(ctx, opts)
 		}
@@ -3072,17 +3581,60 @@ func (w *Watchdog) launchJobOnWarmVM(ctx context.Context, job *config.JobSpec, s
 
 	newRunID, err := w.prepareJobConfigAndArchive(ctx, job, st)
 	if err != nil {
+		if w.bootstrapHold {
+			w.bootstrapHoldErr = err.Error()
+			if !isTransientBootstrapRetryError(err) {
+				w.bootstrapHoldAuthErr = isDriveAuthError(err)
+			}
+			st.Status = "bootstrap_failed"
+			st.VMState = "idle"
+			st.BootstrapPhase = "error"
+			st.BootstrapDetail = truncate(err.Error(), 240)
+			st.LastError = truncate(err.Error(), 500)
+			_ = w.Store.SaveState(st)
+		}
 		return err
+	}
+	if job.ArchivePath == "" && w.bootstrapHoldNeedsSeed && !w.Cfg.NoDriveSync && w.localArchivePath != "" {
+		if err := w.ensureCodeSeededForActiveRemote(ctx); err != nil {
+			w.bootstrapHoldErr = err.Error()
+			if !isTransientBootstrapRetryError(err) {
+				w.bootstrapHoldAuthErr = isDriveAuthError(err)
+			}
+			st.Status = "bootstrap_failed"
+			st.VMState = "idle"
+			st.BootstrapPhase = "error"
+			st.BootstrapDetail = truncate(err.Error(), 240)
+			st.LastError = truncate(err.Error(), 500)
+			_ = w.Store.SaveState(st)
+			return err
+		}
+		w.bootstrapHoldNeedsSeed = false
 	}
 
 	if err := w.bootstrapAndStartJob(ctx, true, false); err != nil {
-		st.BootstrapPhase = ""
-		st.BootstrapDetail = ""
+		if w.bootstrapHold {
+			w.bootstrapHoldErr = err.Error()
+			if !isTransientBootstrapRetryError(err) {
+				w.bootstrapHoldAuthErr = isDriveAuthError(err)
+				if w.rcloneUploadedHash != "" && w.rcloneUploadedHash != unknownDriveConfHash {
+					w.bootstrapHoldConfHash = w.rcloneUploadedHash
+				}
+			}
+			st.Status = "bootstrap_failed"
+			st.VMState = "idle"
+			st.BootstrapPhase = "error"
+			st.BootstrapDetail = truncate(err.Error(), 240)
+		} else {
+			st.BootstrapPhase = ""
+			st.BootstrapDetail = ""
+		}
 		st.LastError = err.Error()
 		_ = w.Store.SaveState(st)
 		return err
 	}
 
+	w.clearBootstrapFailedHold()
 	w.idleSince = time.Time{}
 	w.idleExpiresAt = time.Time{}
 	w.lowDiskNotified = false
@@ -3392,6 +3944,17 @@ func (w *Watchdog) handleVMLostDuringTransition(ctx context.Context, st *config.
 		return true, 1, prepErr
 	}
 	if err := w.ProvisionAndLaunch(ctx, true); err != nil {
+		var bfErr *bootstrapFailedVMAliveError
+		if errors.As(err, &bfErr) && w.shouldHoldOnBootstrapFailure() {
+			w.enterBootstrapFailedHold(ctx, st, bfErr, true)
+			if lastExitCode != nil {
+				*lastExitCode = 1
+			}
+			if tr.CommandID != "" {
+				_ = w.Store.WriteAck(&config.ControlAck{ID: tr.CommandID, OK: false, Error: bfErr.Error(), VMState: st.VMState})
+			}
+			return false, 0, nil
+		}
 		st.Status = "failed"
 		st.VMState = "stopped"
 		st.LastError = err.Error()
@@ -3578,7 +4141,7 @@ func (w *Watchdog) processControlCommands(ctx context.Context, st *config.Sessio
 			st.QueuePaused = false
 			st.QueuePauseReason = ""
 			_ = w.Store.SaveState(st)
-			if st.VMState == "idle" && len(q.Jobs) > 0 {
+			if st.VMState == "idle" && !w.bootstrapHold && len(q.Jobs) > 0 {
 				launched, err := w.tryPopAndLaunchQueued(ctx, st)
 				if err != nil {
 					ack.OK = false
@@ -3591,6 +4154,8 @@ func (w *Watchdog) processControlCommands(ctx context.Context, st *config.Sessio
 					ack.RunID = st.RunID
 					ack.Message = fmt.Sprintf("resumed queue and started %s on warm VM", st.CurrentJob.ID)
 				}
+			} else if w.bootstrapHold {
+				ack.Message = fmt.Sprintf("queue resumed (%d job(s) pending; held while VM is in bootstrap_failed warm hold)", len(q.Jobs))
 			} else {
 				ack.Message = fmt.Sprintf("queue resumed (%d job(s) pending)", len(q.Jobs))
 			}
@@ -3600,7 +4165,7 @@ func (w *Watchdog) processControlCommands(ctx context.Context, st *config.Sessio
 
 		case config.ActionWake:
 			w.refreshQueueMeta(st)
-			if st.VMState == "idle" && !st.QueuePaused && st.QueueLen > 0 {
+			if st.VMState == "idle" && !w.bootstrapHold && !st.QueuePaused && st.QueueLen > 0 {
 				launched, err := w.tryPopAndLaunchQueued(ctx, st)
 				if err != nil {
 					w.logf("failed to start queued job: %v", err)
@@ -3614,6 +4179,9 @@ func (w *Watchdog) processControlCommands(ctx context.Context, st *config.Sessio
 					ack.RunID = st.RunID
 					ack.Message = fmt.Sprintf("started queued job %s on warm VM", st.CurrentJob.ID)
 				}
+			} else if w.bootstrapHold {
+				_ = w.Store.SaveState(st)
+				ack.Message = fmt.Sprintf("queue updated (%d job(s) pending; held while VM is in bootstrap_failed warm hold)", st.QueueLen)
 			} else if st.PendingTransition != nil {
 				_ = w.Store.SaveState(st)
 				ack.Message = fmt.Sprintf("transition in progress (%s: %s); queue has %d job(s)", st.PendingTransition.Action, st.PendingTransition.Phase, st.QueueLen)
@@ -3657,7 +4225,15 @@ func (w *Watchdog) processControlCommands(ctx context.Context, st *config.Sessio
 					_, _ = w.Store.ClearQueue()
 				}
 				if cmd.IdleTimeoutSec != nil && *cmd.IdleTimeoutSec > 0 {
-					w.enterIdle(ctx, st, "idle timeout updated on cancel")
+					if w.bootstrapHold {
+						ttl := *cmd.IdleTimeoutSec
+						w.idleExpiresAt = w.now().Add(time.Duration(ttl) * time.Second)
+						st.IdleTimeoutSec = ttl
+						st.IdleExpiresAt = w.idleExpiresAt.UTC().Format(time.RFC3339)
+						w.logf("updated bootstrap_failed warm hold to %s (new expiry %s)", config.FormatDurationSec(ttl), w.idleExpiresAt.Format("15:04:05"))
+					} else {
+						w.enterIdle(ctx, st, "idle timeout updated on cancel")
+					}
 				}
 				w.refreshQueueMeta(st)
 				_ = w.Store.SaveState(st)
@@ -3895,6 +4471,11 @@ func (w *Watchdog) attachToLiveVM(ctx context.Context, prevState *config.Session
 	now := w.now()
 	w.setVMMarkers(probe.Restored, probe.SetupDone)
 	w.rcloneUploaded = !w.Cfg.NoDriveSync && probe.Restored
+	if w.rcloneUploaded {
+		w.rcloneUploadedHash = unknownDriveConfHash
+	} else {
+		w.rcloneUploadedHash = ""
+	}
 	st.JobSeq = w.jobSeq
 	st.RunID = w.Cfg.RunID
 	st.Account = w.Cfg.Account
@@ -3980,8 +4561,42 @@ func (w *Watchdog) attachToLiveVM(ctx context.Context, prevState *config.Session
 		return true, true, nil
 	}
 
-	// AttachOnly on a warm idle VM (no active tmux job).
+	// AttachOnly / supervised respawn on a warm idle VM (no active tmux job).
 	st.CurrentJob = nil
+	prevBootstrapFailed := prevState != nil && (prevState.Status == "bootstrap_failed" ||
+		(prevState.Status == "network_offline" && prevState.BootstrapPhase == "error" && prevState.CurrentJob == nil))
+	if prevBootstrapFailed {
+		prevErr := prevState.LastError
+		if prevState.Status == "network_offline" && prevState.BootstrapDetail != "" {
+			prevErr = prevState.BootstrapDetail
+		}
+		if prevErr == "" {
+			prevErr = prevState.BootstrapDetail
+		}
+		if prevErr == "" {
+			prevErr = "previous bootstrap failed"
+		}
+		// Never assume the VM has the current local rclone.conf after a watchdog respawn.
+		w.rcloneUploaded = false
+		w.rcloneUploadedHash = ""
+		w.enterBootstrapFailedHold(ctx, st, &bootstrapFailedVMAliveError{
+			err:       errors.New(prevErr),
+			warmReuse: probe.Restored,
+		}, false)
+		// Force an immediate OAuth health probe on the first tick so credentials reconnected
+		// while the watchdog was down auto-recover right away!
+		w.bootstrapHoldConfHash = ""
+		w.bootstrapHoldNextConfCheck = now
+		// Preserve remaining idle hold window from before respawn if still present.
+		if prevState.IdleExpiresAt != "" {
+			if exp, parseErr := time.Parse(time.RFC3339, prevState.IdleExpiresAt); parseErr == nil {
+				w.idleExpiresAt = exp
+				st.IdleExpiresAt = prevState.IdleExpiresAt
+				_ = w.Store.SaveState(st)
+			}
+		}
+		return true, false, nil
+	}
 	if q, qErr := w.Store.LoadQueue(); qErr == nil && q != nil && !q.Paused && len(q.Jobs) > 0 {
 		st.Status = "idle"
 		st.VMState = "idle"
@@ -4059,6 +4674,7 @@ func (w *Watchdog) Run(ctx context.Context) (finalRC int, finalErr error) {
 
 	attached := false
 	skipInitialWait := false
+	lastExitCode := 0
 	if w.AttachOnly || w.AttachIfRunning {
 		var attachErr error
 		attached, skipInitialWait, attachErr = w.attachToLiveVM(ctx, prevState, st)
@@ -4080,6 +4696,9 @@ func (w *Watchdog) Run(ctx context.Context) (finalRC int, finalErr error) {
 			st.LastError = attachErr.Error()
 			_ = w.Store.SaveState(st)
 			return 1, attachErr
+		}
+		if attached && st.Status == "bootstrap_failed" {
+			lastExitCode = 1
 		}
 	}
 
@@ -4115,24 +4734,34 @@ func (w *Watchdog) Run(ctx context.Context) (finalRC int, finalErr error) {
 				_ = w.Store.SaveState(st)
 				return 1, err
 			}
-			st.Status = "failed"
-			st.VMState = "stopped"
-			st.LastError = err.Error()
+			var bfErr *bootstrapFailedVMAliveError
+			if errors.As(err, &bfErr) && w.shouldHoldOnBootstrapFailure() {
+				w.enterBootstrapFailedHold(ctx, st, bfErr, true)
+				lastExitCode = 1
+			} else {
+				if errors.As(err, &bfErr) && w.colabSession() != "" {
+					w.logf("bootstrap failed without --idle-timeout/--keep; stopping live VM %s to avoid idle billing...", w.colabSession())
+					_ = w.activeClient().StopSession(ctx, w.colabSession())
+				}
+				st.Status = "failed"
+				st.VMState = "stopped"
+				st.LastError = err.Error()
+				_ = w.Store.SaveState(st)
+				w.notify("Startup Failed", err.Error(), notify.LevelError)
+				return 1, err
+			}
+		} else {
+			st.Account = w.Cfg.Account
+			st.ColabSession = w.Cfg.ColabSession
+			st.GPUName = w.gpuName
+			st.VRAMGB = w.vramGB
+			w.startNewJobRecord(st, fmt.Sprintf("job-%03d", w.jobSeq), w.Cfg.JobName)
+			st.LastHeartbeatAt = w.now().Format(time.RFC3339)
+			w.refreshCURate(ctx, st)
+			w.refreshQueueMeta(st)
 			_ = w.Store.SaveState(st)
-			w.notify("Startup Failed", err.Error(), notify.LevelError)
-			return 1, err
+			w.notify("Started", fmt.Sprintf("Session %q running (run_id=%s, sync=%s)", w.Cfg.Session, w.Cfg.RunID, remoteLabel(w.Cfg)), notify.LevelInfo)
 		}
-
-		st.Account = w.Cfg.Account
-		st.ColabSession = w.Cfg.ColabSession
-		st.GPUName = w.gpuName
-		st.VRAMGB = w.vramGB
-		w.startNewJobRecord(st, fmt.Sprintf("job-%03d", w.jobSeq), w.Cfg.JobName)
-		st.LastHeartbeatAt = w.now().Format(time.RFC3339)
-		w.refreshCURate(ctx, st)
-		w.refreshQueueMeta(st)
-		_ = w.Store.SaveState(st)
-		w.notify("Started", fmt.Sprintf("Session %q running (run_id=%s, sync=%s)", w.Cfg.Session, w.Cfg.RunID, remoteLabel(w.Cfg)), notify.LevelInfo)
 	}
 
 	// Tick at min(poll_interval, heartbeat_interval) so every probe also refreshes Colab's Jupyter kernel liveness.
@@ -4147,12 +4776,18 @@ func (w *Watchdog) Run(ctx context.Context) (finalRC int, finalErr error) {
 	consecutiveFailures := 0
 	lastLogTail := ""
 	lastProbeTime := w.now()
-	lastExitCode := 0
 
 	for {
 		// Handle any queued control commands immediately before waiting.
+		prevStateBeforeCmd := st.VMState
 		if w.processControlCommands(ctx, st) {
 			return w.stopFromIdle(ctx, st, lastExitCode, "idle hold released")
+		}
+		if prevStateBeforeCmd != "running" && st.VMState == "running" {
+			consecutiveFailures = 0
+			lastLogTail = ""
+			lastProbeTime = w.now()
+			lastExitCode = 0
 		}
 
 		// If a non-blocking replace or cancel transition is in progress, poll it at short
@@ -4197,8 +4832,24 @@ func (w *Watchdog) Run(ctx context.Context) (finalRC int, finalErr error) {
 			continue
 		}
 
-		// If idle and an unpaused queued job exists (and we have connectivity), launch it immediately.
-		if st.VMState == "idle" && !w.networkOffline {
+		// While holding a live VM after a Drive auth bootstrap failure, watch local rclone.conf
+		// and automatically re-upload fresh credentials + retry bootstrap once updated.
+		if w.bootstrapHold && w.bootstrapHoldAuthErr && !w.Cfg.NoDriveSync && !w.networkOffline {
+			recovered, vmDied := w.maybeRetryBootstrapFromRefreshedDriveConf(ctx, st)
+			if vmDied {
+				return w.handleIdleVMLost(ctx, st, lastExitCode)
+			}
+			if recovered {
+				consecutiveFailures = 0
+				lastLogTail = ""
+				lastProbeTime = w.now()
+				lastExitCode = 0
+				continue
+			}
+		}
+
+		// If idle (and not held after a failed bootstrap) and an unpaused queued job exists, launch it immediately.
+		if st.VMState == "idle" && !w.bootstrapHold && !w.networkOffline {
 			launched, err := w.tryPopAndLaunchQueued(ctx, st)
 			if err != nil {
 				w.logf("failed to launch queued job: %v", err)
@@ -4237,8 +4888,16 @@ func (w *Watchdog) Run(ctx context.Context) (finalRC int, finalErr error) {
 					waitDur = rem
 				}
 			}
+			cappedForConfCheck := false
+			if w.bootstrapHold && w.bootstrapHoldAuthErr && !w.Cfg.NoDriveSync && !w.networkOffline && !w.bootstrapHoldNextConfCheck.IsZero() {
+				confRem := w.bootstrapHoldNextConfCheck.Sub(w.now())
+				if confRem > 0 && confRem < waitDur {
+					waitDur = confRem
+					cappedForConfCheck = true
+				}
+			}
 
-			woken, ok := w.waitForTick(ctx, waitDur, wakeCh, st.VMState == "idle")
+			woken, ok := w.waitForTick(ctx, waitDur, wakeCh, st.VMState == "idle" && !w.bootstrapHold)
 			if !ok {
 				w.logf("watchdog interrupted locally (VM left intact unless stopped via `colab-runner stop`)")
 				st.Status = "detached"
@@ -4247,8 +4906,15 @@ func (w *Watchdog) Run(ctx context.Context) (finalRC int, finalErr error) {
 			}
 
 			// Process any control commands that woke us up.
+			prevStateAfterWake := st.VMState
 			if w.processControlCommands(ctx, st) {
 				return w.stopFromIdle(ctx, st, lastExitCode, "idle hold released")
+			}
+			if prevStateAfterWake != "running" && st.VMState == "running" {
+				consecutiveFailures = 0
+				lastLogTail = ""
+				lastProbeTime = w.now()
+				lastExitCode = 0
 			}
 
 			// If a control command just started a non-blocking replace/cancel transition,
@@ -4257,9 +4923,24 @@ func (w *Watchdog) Run(ctx context.Context) (finalRC int, finalErr error) {
 				continue
 			}
 
-			// If woken early (e.g., by `hold` or `queue add`), don't spam probes unless a tick elapsed
-			// or we transitioned from idle to running and want to resume normal cadence.
-			if woken && w.SleepFn == nil && w.now().Sub(lastProbeTime) < time.Duration(tickSec)*time.Second {
+			// Re-check local rclone.conf immediately after waking from the watch timer.
+			if w.bootstrapHold && w.bootstrapHoldAuthErr && !w.Cfg.NoDriveSync && !w.networkOffline {
+				recovered, vmDied := w.maybeRetryBootstrapFromRefreshedDriveConf(ctx, st)
+				if vmDied {
+					return w.handleIdleVMLost(ctx, st, lastExitCode)
+				}
+				if recovered {
+					consecutiveFailures = 0
+					lastLogTail = ""
+					lastProbeTime = w.now()
+					lastExitCode = 0
+					continue
+				}
+			}
+
+			// If woken early (e.g., by `hold`, `queue add`, or the 30s rclone.conf watch tick),
+			// don't spam remote probes faster than tickSec.
+			if (woken || cappedForConfCheck) && w.SleepFn == nil && w.now().Sub(lastProbeTime) < time.Duration(tickSec)*time.Second {
 				continue
 			}
 
@@ -4308,18 +4989,7 @@ func (w *Watchdog) Run(ctx context.Context) (finalRC int, finalErr error) {
 
 			// If VM died/was preempted while IDLE with no runnable work, do NOT reprovision a new VM just to sit idle!
 			if st.VMState == "idle" {
-				w.logf("idle VM disconnected/terminated by Colab; exiting cleanly without reprovisioning.")
-				usageRes := w.activeClient().UsageRaw(ctx)
-				summary := compactUsage(usageRes.Stdout)
-				w.logf("final usage | %s", summary)
-				st.Status = "stopped"
-				st.VMState = "stopped"
-				st.IdleSince = ""
-				st.IdleExpiresAt = ""
-				st.CURate = colab.ParseUsageRate(usageRes.Stdout)
-				_ = w.Store.SaveState(st)
-				w.notify("Idle VM Ended", fmt.Sprintf("Warm VM %q was released by Colab while idle. %s", w.Cfg.Session, summary), notify.LevelInfo)
-				return lastExitCode, nil
+				return w.handleIdleVMLost(ctx, st, lastExitCode)
 			}
 
 			// Record early (<5m) Colab preemption on the account even if MaxRestarts is already
@@ -4396,6 +5066,14 @@ func (w *Watchdog) Run(ctx context.Context) (finalRC int, finalErr error) {
 					w.markNetworkOffline(st, "local network offline during recovery; pausing without reprovision")
 					continue
 				}
+				var bfErr *bootstrapFailedVMAliveError
+				if errors.As(err, &bfErr) && w.shouldHoldOnBootstrapFailure() {
+					w.enterBootstrapFailedHold(ctx, st, bfErr, true)
+					consecutiveFailures = 0
+					w.networkOffline = false
+					lastExitCode = 1
+					continue
+				}
 				w.logf("recovery attempt %d failed: %v", st.Restarts, err)
 				st.LastError = err.Error()
 				_ = w.Store.SaveState(st)
@@ -4467,22 +5145,29 @@ func (w *Watchdog) Run(ctx context.Context) (finalRC int, finalErr error) {
 		}, probe.LogTail)
 		w.refreshQueueMeta(st)
 
-		// In idle mode, heartbeat keeps the VM alive until new work arrives or idle TTL expires.
+		// In idle mode (including bootstrap_failed warm hold), heartbeat keeps the VM alive until
+		// credentials refresh, new work arrives via replace/queue, or idle TTL expires.
 		if st.VMState == "idle" {
 			_ = w.Store.SaveState(st)
-			rem := time.Duration(0)
+			remStr := "indefinite (--keep)"
 			if !w.idleExpiresAt.IsZero() {
-				rem = w.idleExpiresAt.Sub(w.now()).Round(time.Second)
+				rem := w.idleExpiresAt.Sub(w.now()).Round(time.Second)
 				if rem < 0 {
 					rem = 0
 				}
+				remStr = rem.String()
 			}
 			diskSuffix := ""
 			if probe.DiskTotalGB > 0 {
 				diskSuffix = fmt.Sprintf(" disk_free=%.1fGiB", probe.DiskFreeGB)
 			}
-			w.logf("idle heartbeat ok | vm=warm remaining=%s queue=%d (paused=%v) last_sync=%s%s",
-				rem, st.QueueLen, st.QueuePaused, dashEmpty(st.LastSyncAt), diskSuffix)
+			if w.bootstrapHold {
+				w.logf("bootstrap-failed warm hold heartbeat ok | vm=warm remaining=%s auto_retry_auth=%v queue=%d%s | err: %s",
+					remStr, w.bootstrapHoldAuthErr && !w.Cfg.NoDriveSync, st.QueueLen, diskSuffix, truncate(w.bootstrapHoldErr, 120))
+			} else {
+				w.logf("idle heartbeat ok | vm=warm remaining=%s queue=%d (paused=%v) last_sync=%s%s",
+					remStr, st.QueueLen, st.QueuePaused, dashEmpty(st.LastSyncAt), diskSuffix)
+			}
 			continue
 		}
 
@@ -4553,7 +5238,15 @@ func (w *Watchdog) Run(ctx context.Context) (finalRC int, finalErr error) {
 					w.logf("job exited %d with --retry-nonzero enabled; relaunching (attempt %d/%d)...", rc, st.Restarts, w.Cfg.MaxRestarts)
 					w.notify("Job Failed — Retrying", fmt.Sprintf("Exit %d; retrying (%d/%d). Tail: %s", rc, st.Restarts, w.Cfg.MaxRestarts, truncate(lastLine(lastLogTail), 140)), notify.LevelWarning)
 					if err := w.ProvisionAndLaunch(ctx, false); err != nil {
-						w.logf("retry relaunch failed: %v", err)
+						var bfErr *bootstrapFailedVMAliveError
+						if errors.As(err, &bfErr) && w.shouldHoldOnBootstrapFailure() {
+							archiveJob(st, "failed", &rc, finishedAt)
+							w.enterBootstrapFailedHold(ctx, st, bfErr, true)
+							consecutiveFailures = 0
+							lastExitCode = 1
+						} else {
+							w.logf("retry relaunch failed: %v", err)
+						}
 					} else {
 						st.Account = w.Cfg.Account
 						st.ColabSession = w.Cfg.ColabSession
@@ -4634,7 +5327,15 @@ func (w *Watchdog) Run(ctx context.Context) (finalRC int, finalErr error) {
 			_ = w.Store.SaveState(st)
 			w.notify("Job Crashed — Relaunching", fmt.Sprintf("tmux job vanished unexpectedly; relaunching (%d/%d)", st.Restarts, w.Cfg.MaxRestarts), notify.LevelWarning)
 			if err := w.ProvisionAndLaunch(ctx, false); err != nil {
-				w.logf("relaunch failed: %v", err)
+				var bfErr *bootstrapFailedVMAliveError
+				if errors.As(err, &bfErr) && w.shouldHoldOnBootstrapFailure() {
+					archiveJob(st, "crashed", nil, w.now().UTC().Format(time.RFC3339))
+					w.enterBootstrapFailedHold(ctx, st, bfErr, true)
+					consecutiveFailures = 0
+					lastExitCode = 1
+				} else {
+					w.logf("relaunch failed: %v", err)
+				}
 			} else {
 				st.Account = w.Cfg.Account
 				st.ColabSession = w.Cfg.ColabSession
@@ -4657,13 +5358,54 @@ func (w *Watchdog) Run(ctx context.Context) (finalRC int, finalErr error) {
 	}
 }
 
+func (w *Watchdog) handleIdleVMLost(ctx context.Context, st *config.SessionState, lastExitCode int) (int, error) {
+	wasBootstrapHold := w.bootstrapHold
+	holdErr := w.bootstrapHoldErr
+	w.clearBootstrapFailedHold()
+
+	usageRes := w.activeClient().UsageRaw(ctx)
+	summary := compactUsage(usageRes.Stdout)
+	w.logf("final usage | %s", summary)
+	st.VMState = "stopped"
+	st.IdleSince = ""
+	st.IdleExpiresAt = ""
+	st.CURate = colab.ParseUsageRate(usageRes.Stdout)
+
+	if wasBootstrapHold {
+		w.logf("held VM disconnected/terminated by Colab during bootstrap_failed warm hold (last_error=%s); exiting.", truncate(holdErr, 200))
+		st.Status = "failed"
+		st.LastError = truncate(holdErr, 500)
+		_ = w.Store.SaveState(st)
+		w.notify(
+			"Held VM Lost During Bootstrap Failure",
+			fmt.Sprintf("Warm VM %q was reclaimed by Colab while waiting for bootstrap recovery (%s). %s", w.Cfg.Session, truncate(holdErr, 180), summary),
+			notify.LevelError,
+		)
+		return 1, nil
+	}
+
+	w.logf("idle VM disconnected/terminated by Colab; exiting cleanly without reprovisioning.")
+	st.Status = "stopped"
+	_ = w.Store.SaveState(st)
+	w.notify("Idle VM Ended", fmt.Sprintf("Warm VM %q was released by Colab while idle. %s", w.Cfg.Session, summary), notify.LevelInfo)
+	return lastExitCode, nil
+}
+
 func (w *Watchdog) stopFromIdle(ctx context.Context, st *config.SessionState, exitCode int, reason string) (int, error) {
-	w.logf("%s; running final Drive sync and stopping VM %s to verify 0.00/hr...", reason, w.Cfg.Session)
+	doSync := !w.Cfg.NoDriveSync
+	if w.bootstrapHold && (w.lastKnownRestored == nil || !*w.lastKnownRestored) {
+		doSync = false
+	}
+	w.clearBootstrapFailedHold()
+	if doSync {
+		w.logf("%s; running final Drive sync and stopping VM %s to verify 0.00/hr...", reason, w.Cfg.Session)
+	} else {
+		w.logf("%s; stopping VM %s to verify 0.00/hr...", reason, w.Cfg.Session)
+	}
 	st.VMState = "stopping"
 	st.PendingTransition = nil
 	_ = w.Store.SaveState(st)
 
-	doSync := !w.Cfg.NoDriveSync
 	lastPhase := ""
 	var lastProg time.Time
 	_, stopErr := RunDetachedStopOp(ctx, w.activeClient(), w.colabSession(), colab.StopOpOptions{

@@ -78,6 +78,7 @@ type Watchdog struct {
 	AttachIfRunning         bool                                                         // if starting without a local watchdog while remote tmux job is already running, attach seamlessly
 	StopPollInterval        time.Duration                                                // poll interval while a detached remote stop/sync op is running (default 3s)
 	BootstrapPollInterval   time.Duration                                                // poll interval while a detached remote bootstrap op is running (default 10s)
+	StandbyPollInterval     time.Duration                                                // optional override for standby acquire/bootstrap poll cadence in tests
 	DriveAuthCheckInterval  time.Duration                                                // proactive Drive OAuth health check cadence during acquisition waits (default 30m)
 	DriveConfPollInterval   time.Duration                                                // local rclone.conf watch cadence while holding a VM after a Drive auth bootstrap failure (default 30s)
 	DriveAuthCheckFn        func(ctx context.Context, confPath, remoteSpec string) error // overridable for deterministic unit tests (defaults to colab.CheckDriveOAuthHealth)
@@ -96,7 +97,8 @@ type Watchdog struct {
 	reattachedToRunningJob     bool   // true when ProvisionAndLaunch/acquireVM reattached to an already-running tmux job
 	networkOffline             bool   // true while paused waiting for local DNS/network connectivity
 	lastOfflineLog             time.Time
-	vmAcquiredAt               time.Time         // timestamp when current VM was acquired (for early-preemption detection)
+	vmAcquiredAt               time.Time         // timestamp when current VM was acquired (for VM age, rotation & early-preemption detection)
+	vmAcquiredAtEstimated      bool              // true when attached to a legacy VM with no persisted vm_acquired_at
 	earlyLossCount             int               // consecutive early (<5m) VM losses/preemptions
 	earlyLossCleared           bool              // true once current VM passed >=5m healthy mark
 	earlyPreemptSlept          map[string]string // account -> last CooldownUntil timestamp this watchdog already slept through
@@ -120,14 +122,28 @@ type Watchdog struct {
 	acquireDriveAuthBrokenHash map[string]string    // confKey -> local rclone.conf SHA-256 when broken check ran
 	lastTransitionLog          time.Time
 	lastTransitionPhase        string
+	pendingCutoverDeltaRestore bool // true after promoting a standby into idle so the first warm launch pulls Drive delta
+	standby                    *standbyRuntime
+	standbyNextRetryAt         time.Time
+	standbyPermanentBlocked    bool
+	standbyRotateSyncFails     int    // consecutive rotation aborts caused by primary Drive sync errors
+	standbyRotateSyncFailAt    string // st.LastSyncAt observed when last sync-fail abort occurred
+	standbyMu                  sync.Mutex
+	standbyAcqCancel           context.CancelFunc
+	standbyAcqDone             chan standbyAcquireResult
+	standbyAcqWG               sync.WaitGroup
+	standbyAcqAttempt          int
+	standbyAcqLastErr          string
+	standbyWakeCh              chan struct{}
 }
 
 // StopOptions configures remote job stop and Drive sync behavior for full VM shutdown (`stop`).
 type StopOptions struct {
-	DoSync   bool
-	Force    bool
-	GraceSec int
-	Timeout  time.Duration
+	DoSync       bool
+	Force        bool
+	GraceSec     int
+	Timeout      time.Duration
+	AccountStore *config.AccountStore // optional: allows stopping a standby VM residing on another Colab account
 }
 
 func New(cfg *config.RunConfig, store *config.SessionStore, client colab.Client, notifier *notify.Notifier, out io.Writer) *Watchdog {
@@ -135,11 +151,12 @@ func New(cfg *config.RunConfig, store *config.SessionStore, client colab.Client,
 		out = os.Stdout
 	}
 	return &Watchdog{
-		Cfg:      cfg,
-		Store:    store,
-		Client:   client,
-		Notifier: notifier,
-		Out:      out,
+		Cfg:           cfg,
+		Store:         store,
+		Client:        client,
+		Notifier:      notifier,
+		Out:           out,
+		standbyWakeCh: make(chan struct{}, 1),
 	}
 }
 
@@ -209,6 +226,8 @@ func (w *Watchdog) waitForTick(ctx context.Context, d time.Duration, wakeCh <-ch
 			return false, false
 		case <-wakeCh:
 			return true, true
+		case <-w.standbyWakeCh:
+			return true, true
 		case <-deadline.C:
 			return false, true
 		case <-checkTicker.C:
@@ -223,6 +242,9 @@ func (w *Watchdog) waitForTick(ctx context.Context, d time.Duration, wakeCh <-ch
 }
 
 func (w *Watchdog) hasPendingWork(isIdle bool) bool {
+	if w.standbyAcqReady() {
+		return true
+	}
 	if cmds, err := w.Store.ListCommands(); err == nil && len(cmds) > 0 {
 		return true
 	}
@@ -1849,8 +1871,13 @@ func (w *Watchdog) acquireVM(ctx context.Context) (gpu string, reattached bool, 
 					w.gpuName = winner.gpuInfo.Name
 					w.vramGB = winner.gpuInfo.VRAMMiB / 1024.0
 				}
-				w.vmAcquiredAt = w.now()
+				w.vmAcquiredAt = w.now().UTC()
+				w.vmAcquiredAtEstimated = false
 				w.earlyLossCleared = false
+				w.standbyPermanentBlocked = false
+				w.standbyRotateSyncFails = 0
+				w.standbyRotateSyncFailAt = ""
+				w.standbyNextRetryAt = time.Time{}
 				w.setActiveAccount(winner.pair.Account)
 				w.setColabSession(winner.colabSess)
 				if multiAccount || winner.colabSess != w.Cfg.Session || !winner.pair.Account.IsDefault() {
@@ -1908,8 +1935,13 @@ func (w *Watchdog) acquireVM(ctx context.Context) (gpu string, reattached bool, 
 							w.gpuName = info.Name
 							w.vramGB = info.VRAMMiB / 1024.0
 						}
-						w.vmAcquiredAt = w.now()
+						w.vmAcquiredAt = w.now().UTC()
+						w.vmAcquiredAtEstimated = false
 						w.earlyLossCleared = false
+						w.standbyPermanentBlocked = false
+						w.standbyRotateSyncFails = 0
+						w.standbyRotateSyncFailAt = ""
+						w.standbyNextRetryAt = time.Time{}
 						w.setActiveAccount(pair.Account)
 						w.setColabSession(w.Cfg.Session)
 						if multiAccount || !pair.Account.IsDefault() {
@@ -2628,7 +2660,7 @@ func (w *Watchdog) ProvisionAndLaunch(ctx context.Context, forceNew bool) error 
 		// Older warm VMs (e.g. a 12h runtime reclaimed during --retry-nonzero / crash relaunch)
 		// still re-acquire cleanly without falsely penalizing sibling sessions on the account.
 		isEarlyLoss := acquiredFresh ||
-			(!w.vmAcquiredAt.IsZero() && w.now().Sub(w.vmAcquiredAt) < 5*time.Minute) ||
+			(!w.vmAcquiredAt.IsZero() && !w.vmAcquiredAtEstimated && w.now().Sub(w.vmAcquiredAt) < 5*time.Minute) ||
 			(w.lastKnownRestored != nil && !*w.lastKnownRestored)
 
 		if isEarlyLoss {
@@ -2678,6 +2710,7 @@ func (w *Watchdog) ProvisionAndLaunch(ctx context.Context, forceNew bool) error 
 		w.rcloneUploadedHash = ""
 		w.clearVMMarkers()
 		w.vmAcquiredAt = time.Time{}
+		w.vmAcquiredAtEstimated = false
 		return nil
 	}
 
@@ -2978,6 +3011,7 @@ func isTransientBootstrapRetryError(err error) bool {
 }
 
 func (w *Watchdog) enterBootstrapFailedHold(ctx context.Context, st *config.SessionState, bfErr *bootstrapFailedVMAliveError, notifyUser bool) {
+	w.cleanupStandby(ctx, st, "entering bootstrap_failed warm hold")
 	now := w.now()
 	w.bootstrapHold = true
 	w.bootstrapHoldWarmReuse = bfErr.warmReuse
@@ -3018,6 +3052,10 @@ func (w *Watchdog) enterBootstrapFailedHold(ctx context.Context, st *config.Sess
 	st.ColabSession = w.Cfg.ColabSession
 	st.GPUName = w.gpuName
 	st.VRAMGB = w.vramGB
+	if acq := w.vmAcquiredAtRFC3339(); acq != "" {
+		st.VMAcquiredAt = acq
+	}
+	st.NeedsDeltaRestore = w.pendingCutoverDeltaRestore
 	st.Status = "bootstrap_failed"
 	st.VMState = "idle"
 	st.BootstrapPhase = "error"
@@ -3289,6 +3327,7 @@ func (w *Watchdog) maybeRetryBootstrapFromRefreshedDriveConf(ctx context.Context
 	st.ColabSession = w.Cfg.ColabSession
 	st.GPUName = w.gpuName
 	st.VRAMGB = w.vramGB
+	st.NeedsDeltaRestore = false
 	w.startNewJobRecord(st, fmt.Sprintf("job-%03d", w.jobSeq), w.Cfg.JobName)
 	st.LastHeartbeatAt = w.now().Format(time.RFC3339)
 	w.refreshCURate(ctx, st)
@@ -3305,6 +3344,15 @@ func (w *Watchdog) maybeRetryBootstrapFromRefreshedDriveConf(ctx context.Context
 }
 
 func (w *Watchdog) bootstrapAndStartJob(ctx context.Context, warmReuse bool, uploadRclone bool) error {
+	forceDelta := warmReuse && w.pendingCutoverDeltaRestore && !w.Cfg.NoDriveSync
+	err := w.bootstrapAndStartJobWithOptions(ctx, warmReuse, uploadRclone, forceDelta)
+	if err == nil && (forceDelta || !warmReuse) {
+		w.pendingCutoverDeltaRestore = false
+	}
+	return err
+}
+
+func (w *Watchdog) bootstrapAndStartJobWithOptions(ctx context.Context, warmReuse bool, uploadRclone bool, forceDriveRestore bool) error {
 	rcloneUploaded := false
 	if !w.Cfg.NoDriveSync {
 		if err := colab.ValidateDriveConfig(w.Cfg.RcloneConfig, w.Cfg.Remote); err != nil {
@@ -3346,7 +3394,7 @@ func (w *Watchdog) bootstrapAndStartJob(ctx context.Context, warmReuse bool, upl
 	effectiveWarm := warmReuse
 	effectiveRerunSetup := w.Cfg.RerunSetup
 	if effectiveWarm {
-		if w.lastKnownRestored != nil && !*w.lastKnownRestored {
+		if !forceDriveRestore && w.lastKnownRestored != nil && !*w.lastKnownRestored {
 			w.logf("adopted VM is missing restore marker (.colab-runner/restored.ok); running full bootstrap & Drive restore")
 			effectiveWarm = false
 		}
@@ -3371,6 +3419,7 @@ func (w *Watchdog) bootstrapAndStartJob(ctx context.Context, warmReuse bool, upl
 		WarmReuse:          effectiveWarm,
 		HasNewCode:         w.hasNewCode,
 		RerunSetup:         effectiveRerunSetup,
+		ForceDriveRestore:  forceDriveRestore && !w.Cfg.NoDriveSync,
 		JobLogFile:         jobLogFile,
 	}
 	err := w.runDetachedBootstrapWithRecovery(ctx, opts)
@@ -3497,6 +3546,22 @@ func (w *Watchdog) prepareJobConfigAndArchive(ctx context.Context, job *config.J
 		if st != nil {
 			st.IdleTimeoutSec = *job.IdleTimeoutSec
 		}
+	}
+	if job.PreAcquireAfterSec != nil {
+		w.Cfg.PreAcquireAfterSec = *job.PreAcquireAfterSec
+		w.standbyPermanentBlocked = false
+		w.standbyRotateSyncFails = 0
+		w.standbyRotateSyncFailAt = ""
+		w.standbyNextRetryAt = time.Time{}
+		if *job.PreAcquireAfterSec <= 0 && (st == nil || st.PendingTransition == nil) && w.standby != nil {
+			w.cleanupStandby(ctx, st, "pre-acquire disabled on replace")
+		}
+	}
+	if job.PreAcquireCutover != "" {
+		w.Cfg.PreAcquireCutover = job.PreAcquireCutover
+	}
+	if job.RotateGraceSec != nil && *job.RotateGraceSec > 0 {
+		w.Cfg.RotateGraceSec = *job.RotateGraceSec
 	}
 	// Apply per-job excludes on top of session baseline excludes (never bleeds into subsequent jobs).
 	if len(w.Cfg.BaseExcludes) == 0 {
@@ -3638,6 +3703,7 @@ func (w *Watchdog) launchJobOnWarmVM(ctx context.Context, job *config.JobSpec, s
 	w.idleSince = time.Time{}
 	w.idleExpiresAt = time.Time{}
 	w.lowDiskNotified = false
+	st.NeedsDeltaRestore = false
 	w.startNewJobRecord(st, job.ID, job.Name)
 	w.refreshQueueMeta(st)
 	st.LastHeartbeatAt = w.now().Format(time.RFC3339)
@@ -3703,10 +3769,14 @@ func (w *Watchdog) beginPendingTransition(ctx context.Context, st *config.Sessio
 	if tr.StartedAt == "" {
 		tr.StartedAt = w.now().UTC().Format(time.RFC3339)
 	}
-	if tr.Action == config.ActionReplace {
+	switch tr.Action {
+	case config.ActionReplace:
 		st.VMState = "replacing"
 		st.Status = "replacing"
-	} else {
+	case config.ActionRotate:
+		st.VMState = "rotating"
+		st.Status = "rotating"
+	default:
 		st.VMState = "cancelling"
 		st.Status = "cancelling"
 	}
@@ -3737,7 +3807,7 @@ func (w *Watchdog) stepPendingTransition(ctx context.Context, st *config.Session
 			Kind:         "stop",
 			Workdir:      w.Cfg.Workdir,
 			StopJob:      true,
-			StopSyncLoop: false,
+			StopSyncLoop: tr.Action == config.ActionRotate,
 			DoSync:       doSync,
 			Force:        tr.Force,
 			GraceSec:     tr.GraceSec,
@@ -3820,15 +3890,21 @@ func (w *Watchdog) stepPendingTransition(ctx context.Context, st *config.Session
 	if tr.Phase != w.lastTransitionPhase || now.Sub(w.lastTransitionLog) >= 30*time.Second {
 		w.lastTransitionPhase = tr.Phase
 		w.lastTransitionLog = now
-		if tr.Action == config.ActionReplace {
+		switch tr.Action {
+		case config.ActionReplace:
 			w.logf("replace transition (%s): phase=%s | %s", jobLabel(tr.TargetJob), tr.Phase, dashEmpty(truncate(tr.Detail, 140)))
-		} else {
+		case config.ActionRotate:
+			w.logf("rotate transition: phase=%s | %s", tr.Phase, dashEmpty(truncate(tr.Detail, 140)))
+		default:
 			w.logf("cancel transition: phase=%s | %s", tr.Phase, dashEmpty(truncate(tr.Detail, 140)))
 		}
 	}
 
 	switch stopRes.Phase {
 	case "done":
+		if tr.Action == config.ActionRotate {
+			return w.completeRotateTransition(ctx, st, tr, false)
+		}
 		w.completePendingTransition(ctx, st, tr)
 	case "error":
 		errMsg := stopRes.Error
@@ -3836,6 +3912,142 @@ func (w *Watchdog) stepPendingTransition(ctx context.Context, st *config.Session
 			errMsg = fmt.Sprintf("remote %s stop/sync failed (rc=%d)", tr.Action, stopRes.ExitCode)
 		}
 		w.logf("remote %s stop/sync failed: %s (job_alive=%v)", tr.Action, errMsg, stopRes.JobAlive)
+		if tr.Action == config.ActionRotate {
+			// Only cut over on stop error if sync was explicitly NOT requested (--no-sync) and the job stopped.
+			// When final Drive sync was requested (doSync=true) and FAILED, NEVER destroy the old primary VM
+			// (which still holds unsynced local checkpoints on NVMe!) — abort rotation, release standby,
+			// alert loudly, and preserve/resume on the live primary VM!
+			if !doSync && !stopRes.JobAlive {
+				return w.completeRotateTransition(ctx, st, tr, false)
+			}
+			st.PendingTransition = nil
+			w.cleanupStandby(ctx, st, "aborted rotation: primary final Drive sync failed — preserving primary VM")
+			w.standbyRotateSyncFails++
+			w.standbyRotateSyncFailAt = st.LastSyncAt
+			backoff := 10 * time.Minute
+			if w.standbyRotateSyncFails == 2 {
+				backoff = 30 * time.Minute
+			} else if w.standbyRotateSyncFails >= 3 {
+				backoff = 60 * time.Minute
+				w.logf("WARN: [rotate] pausing further automatic VM rotations for this VM after %d consecutive Drive sync failures (will auto-resume once Drive sync succeeds or updated via `colab-runner hold`)", w.standbyRotateSyncFails)
+			}
+			w.standbyNextRetryAt = w.now().Add(backoff)
+			st.LastError = errMsg
+			w.notify(
+				"VM Rotation Aborted — Primary Preserved",
+				fmt.Sprintf("Session %q aborted proactive VM rotation because primary stop/Drive sync failed (%s; failure #%d). Released standby and kept live primary VM %q intact to protect unsynced outputs.",
+					w.Cfg.Session, truncate(errMsg, 180), w.standbyRotateSyncFails, w.colabSession()),
+				notify.LevelError,
+			)
+			if stopRes.JobAlive {
+				st.VMState = "running"
+				st.Status = "running"
+				_ = w.Store.SaveState(st)
+				if tr.CommandID != "" {
+					_ = w.Store.WriteAck(&config.ControlAck{ID: tr.CommandID, OK: false, Error: errMsg, VMState: st.VMState})
+				}
+				return false, 0, nil
+			}
+			// Primary job already stopped, sync failed -> preserve live primary VM without destroying it!
+			if tr.TargetJob != nil {
+				archiveJob(st, "replaced", nil, w.now().UTC().Format(time.RFC3339))
+				if tr.ClearQueue {
+					_, _ = w.Store.ClearQueue()
+				}
+				if err := w.launchJobOnWarmVM(ctx, tr.TargetJob, st, false, false); err != nil {
+					if !w.bootstrapHold {
+						if w.Cfg.IdleTimeoutSec <= 0 {
+							w.Cfg.IdleTimeoutSec = config.DefaultCancelIdleSec
+							_ = w.Store.SaveConfig(w.Cfg)
+						}
+						w.enterIdle(ctx, st, "rotation aborted after primary sync failure; holding primary VM warm")
+					}
+					if tr.CommandID != "" {
+						_ = w.Store.WriteAck(&config.ControlAck{ID: tr.CommandID, OK: false, Error: err.Error(), VMState: st.VMState})
+					}
+					return false, 0, nil
+				}
+				if tr.CommandID != "" {
+					ack := &config.ControlAck{ID: tr.CommandID, OK: true, RunID: st.RunID, VMState: st.VMState, Message: fmt.Sprintf("rotation aborted (sync error); launched %s on preserved primary VM", jobLabel(tr.TargetJob))}
+					if st.CurrentJob != nil {
+						ack.JobID = st.CurrentJob.ID
+					}
+					_ = w.Store.WriteAck(ack)
+				}
+				return false, 0, nil
+			}
+			if tr.CancelAfterRotate {
+				archiveJob(st, "cancelled", nil, w.now().UTC().Format(time.RFC3339))
+				if tr.ClearQueue {
+					_, _ = w.Store.ClearQueue()
+				}
+				if tr.AdvanceNext {
+					_, _ = w.Store.SetQueuePaused(false, "")
+					launched, qErr := w.tryPopAndLaunchQueued(ctx, st)
+					if qErr != nil {
+						if !w.bootstrapHold {
+							if w.Cfg.IdleTimeoutSec <= 0 {
+								w.Cfg.IdleTimeoutSec = config.DefaultCancelIdleSec
+								_ = w.Store.SaveConfig(w.Cfg)
+							}
+							w.enterIdle(ctx, st, "next queued job failed after rotation cancel")
+						}
+						if tr.CommandID != "" {
+							_ = w.Store.WriteAck(&config.ControlAck{ID: tr.CommandID, OK: false, Error: qErr.Error(), VMState: st.VMState})
+						}
+						return false, 0, nil
+					}
+					if launched && st.CurrentJob != nil {
+						if tr.CommandID != "" {
+							_ = w.Store.WriteAck(&config.ControlAck{ID: tr.CommandID, OK: true, JobID: st.CurrentJob.ID, RunID: st.RunID, VMState: st.VMState, Message: fmt.Sprintf("rotation aborted (sync error); cancelled previous job and started queued job %s on preserved primary VM", st.CurrentJob.ID)})
+						}
+						return false, 0, nil
+					}
+				} else if q, qErr := w.Store.LoadQueue(); qErr == nil && len(q.Jobs) > 0 {
+					_, _ = w.Store.SetQueuePaused(true, "paused after manual cancel during aborted rotation")
+				}
+				if w.Cfg.IdleTimeoutSec <= 0 {
+					w.Cfg.IdleTimeoutSec = config.DefaultCancelIdleSec
+					_ = w.Store.SaveConfig(w.Cfg)
+				}
+				w.enterIdle(ctx, st, "rotation aborted after primary sync failure; holding primary VM warm")
+				if tr.CommandID != "" {
+					_ = w.Store.WriteAck(&config.ControlAck{ID: tr.CommandID, OK: true, VMState: st.VMState, Message: "job cancelled; rotation aborted due to sync error, primary VM held warm"})
+				}
+				return false, 0, nil
+			}
+			// Relaunch the interrupted job on the preserved primary VM (WarmReuse=true keeps all NVMe checkpoints!).
+			if isDriveAuthError(errors.New(errMsg)) && w.shouldHoldOnBootstrapFailure() {
+				archiveJob(st, "interrupted", nil, w.now().UTC().Format(time.RFC3339))
+				w.enterBootstrapFailedHold(ctx, st, &bootstrapFailedVMAliveError{err: errors.New(errMsg), warmReuse: true}, true)
+				return false, 0, nil
+			}
+			w.Cfg.RunID = config.NewRunID()
+			_ = w.Store.SaveConfig(w.Cfg)
+			if err := w.bootstrapAndStartJob(ctx, true, false); err != nil {
+				w.logf("WARN: [rotate] failed to relaunch on preserved primary after sync error: %v", err)
+				if w.shouldHoldOnBootstrapFailure() {
+					w.enterBootstrapFailedHold(ctx, st, &bootstrapFailedVMAliveError{err: err, warmReuse: true}, true)
+				} else {
+					st.VMState = "running"
+					st.Status = "running"
+					st.LastError = err.Error()
+					_ = w.Store.SaveState(st)
+				}
+				return false, 0, nil
+			}
+			st.RunID = w.Cfg.RunID
+			if st.CurrentJob != nil {
+				st.CurrentJob.RunID = w.Cfg.RunID
+				st.CurrentJob.Status = "running"
+			}
+			st.VMState = "running"
+			st.Status = "running"
+			st.LastHeartbeatAt = w.now().Format(time.RFC3339)
+			_ = w.Store.SaveState(st)
+			w.logf("[rotate] aborted rotation after sync error and resumed job on preserved primary VM %q (run_id=%s; next standby retry in 10m)", w.colabSession(), w.Cfg.RunID)
+			return false, 0, nil
+		}
 		st.PendingTransition = nil
 		if tr.TargetJob != nil && tr.TargetJob.ArchivePath != "" {
 			_ = os.Remove(tr.TargetJob.ArchivePath)
@@ -3871,6 +4083,10 @@ func (w *Watchdog) stepPendingTransition(ctx context.Context, st *config.Session
 }
 
 func (w *Watchdog) handleVMLostDuringTransition(ctx context.Context, st *config.SessionState, tr *config.PendingTransition, errDetail string, lastExitCode *int) (bool, int, error) {
+	if tr.Action == config.ActionRotate {
+		w.logf("[rotate] primary VM disconnected mid-cutover (%s); promoting ready standby immediately...", truncate(errDetail, 160))
+		return w.completeRotateTransition(ctx, st, tr, true)
+	}
 	rc := 0
 	if lastExitCode != nil {
 		rc = *lastExitCode
@@ -3904,6 +4120,62 @@ func (w *Watchdog) handleVMLostDuringTransition(ctx context.Context, st *config.
 	}
 
 	// ActionReplace: VM disappeared while stopping the old job — recover directly onto TargetJob (NEVER the old job!).
+	// H2: If a standby VM is ready/bootstrapping, promote it directly onto TargetJob instead of reprovisioning a 3rd VM!
+	if tr.TargetJob != nil && w.standby != nil {
+		if w.standby.State == standbyStateBootstrapping {
+			if !w.waitStandbyBootstrapDone(ctx, st) {
+				w.cleanupStandby(ctx, st, "standby unavailable during mid-replace primary loss")
+			}
+		} else if w.standby.State == standbyStateAcquiring {
+			won := w.cancelStandbyAcquire(false)
+			w.standby = nil
+			st.Standby = nil
+			if won != nil {
+				w.standby = &standbyRuntime{
+					Account:      won.Account,
+					ColabSession: won.ColabSession,
+					GPUName:      won.GPUName,
+					VRAMGB:       won.VRAMGB,
+					State:        standbyStateReady,
+					AcquiredAt:   won.AcquiredAt,
+				}
+			}
+		}
+		if w.standby != nil && w.standby.State == standbyStateReady {
+			if alive, unc := w.verifyStandbyLiveForCutover(ctx); alive || unc {
+				oldClient := w.activeClient()
+				oldSess := w.colabSession()
+				oldAcct := w.Cfg.EffectiveAccount()
+				sbAcct := config.DefaultAccountName
+				if w.standby.Account != nil && w.standby.Account.Name != "" {
+					sbAcct = w.standby.Account.Name
+				}
+				w.stopOldPrimaryBestEffort(ctx, oldClient, oldSess, oldAcct, w.standby.ColabSession, sbAcct, "primary lost mid-replace before promoting standby")
+				_, promotedSess := w.promoteStandbyToPrimary(st)
+				if err := w.launchJobOnWarmVM(ctx, tr.TargetJob, st, false, false); err == nil {
+					if tr.CommandID != "" {
+						_ = w.Store.WriteAck(&config.ControlAck{
+							ID:      tr.CommandID,
+							OK:      true,
+							JobID:   st.CurrentJob.ID,
+							RunID:   st.RunID,
+							VMState: st.VMState,
+							Message: fmt.Sprintf("primary VM lost mid-replace; promoted standby %q and started %s (log=%s)", promotedSess, jobLabel(tr.TargetJob), st.CurrentJob.LogFile),
+						})
+					}
+					w.notify("Replaced on Promoted Standby", fmt.Sprintf("Session %q promoted standby %q onto replacement %s.", w.Cfg.Session, promotedSess, jobLabel(tr.TargetJob)), notify.LevelInfo)
+					return false, 0, nil
+				}
+			} else {
+				w.standby = nil
+				st.Standby = nil
+			}
+		}
+	}
+	if w.standby != nil {
+		w.cleanupStandby(ctx, st, "cleaning up standby before fresh replace reprovision")
+	}
+
 	if tr.TargetJob == nil || st.Restarts >= w.Cfg.MaxRestarts {
 		msg := fmt.Sprintf("VM lost during replace transition (%s)", truncate(errDetail, 180))
 		w.logf("FATAL: %s", msg)
@@ -3969,6 +4241,9 @@ func (w *Watchdog) handleVMLostDuringTransition(ctx context.Context, st *config.
 	st.ColabSession = w.Cfg.ColabSession
 	st.GPUName = w.gpuName
 	st.VRAMGB = w.vramGB
+	if acq := w.vmAcquiredAtRFC3339(); acq != "" {
+		st.VMAcquiredAt = acq
+	}
 	w.lowDiskNotified = false
 	w.startNewJobRecord(st, tr.TargetJob.ID, tr.TargetJob.Name)
 	st.LastHeartbeatAt = w.now().Format(time.RFC3339)
@@ -3997,6 +4272,11 @@ func (w *Watchdog) completePendingTransition(ctx context.Context, st *config.Ses
 		archiveJob(st, "replaced", nil, w.now().UTC().Format(time.RFC3339))
 		if tr.ClearQueue {
 			_, _ = w.Store.ClearQueue()
+		}
+		// L6: If a ready standby exists (e.g. on-job-end mode) and the old job synced to Drive
+		// (not --no-sync relying on unsynced local workdir), use this job boundary to rotate now!
+		if doSync && w.standby != nil && w.standby.State == standbyStateReady {
+			w.cutoverStandbyAfterJobExit(ctx, st)
 		}
 		tr.Phase = "launching"
 		tr.Detail = fmt.Sprintf("launching %s on warm VM", jobLabel(tr.TargetJob))
@@ -4036,6 +4316,13 @@ func (w *Watchdog) completePendingTransition(ctx context.Context, st *config.Ses
 	st.PendingTransition = nil
 	if tr.ClearQueue {
 		_, _ = w.Store.ClearQueue()
+	}
+	// L6 + M1: Use cancel job boundary to cut over a ready standby (ending double-CU overlap before
+	// entering idle or starting next job), or stop background acquisition if entering idle.
+	if w.standby != nil && w.standby.State == standbyStateReady && (!tr.NoSync || w.Cfg.NoDriveSync) {
+		w.cutoverStandbyAfterJobExit(ctx, st)
+	} else if !tr.AdvanceNext && w.standby != nil && w.standby.State == standbyStateAcquiring {
+		w.cleanupStandby(ctx, st, "active job cancelled; entering idle")
 	}
 	if tr.AdvanceNext {
 		_, _ = w.Store.SetQueuePaused(false, "")
@@ -4092,41 +4379,77 @@ func (w *Watchdog) processControlCommands(ctx context.Context, st *config.Sessio
 
 		switch cmd.Action {
 		case config.ActionHold:
-			if cmd.IdleTimeoutSec == nil {
+			hasPreAcquireUpdate := cmd.PreAcquireAfterSec != nil || cmd.PreAcquireCutover != "" || cmd.RotateGraceSec != nil
+			if cmd.IdleTimeoutSec == nil && !hasPreAcquireUpdate {
 				ack.OK = false
-				ack.Error = "missing idle_timeout_sec"
+				ack.Error = "missing idle_timeout_sec or pre-acquire configuration"
 				_ = w.Store.WriteAck(ack)
 				continue
 			}
-			ttl := *cmd.IdleTimeoutSec
-			w.Cfg.IdleTimeoutSec = ttl
-			w.Cfg.AllowLongIdle = cmd.AllowLongIdle
-			st.IdleTimeoutSec = ttl
-			_ = w.Store.SaveConfig(w.Cfg)
 
-			if st.VMState == "idle" {
-				if ttl == 0 {
-					w.idleExpiresAt = w.now()
-					st.IdleExpiresAt = w.idleExpiresAt.UTC().Format(time.RFC3339)
-					_ = w.Store.SaveState(st)
-					ack.OK = true
-					ack.VMState = "stopping"
-					ack.Message = "idle hold released; stopping VM"
-					_ = w.Store.WriteAck(ack)
-					return true
+			var updates []string
+			if cmd.PreAcquireAfterSec != nil {
+				sec := *cmd.PreAcquireAfterSec
+				if sec < 0 {
+					sec = 0
 				}
-				w.idleExpiresAt = w.now().Add(time.Duration(ttl) * time.Second)
-				st.IdleExpiresAt = w.idleExpiresAt.UTC().Format(time.RFC3339)
-				_ = w.Store.SaveState(st)
-				w.logf("updated idle hold to %s (new expiry %s)", config.FormatDurationSec(ttl), w.idleExpiresAt.Format("15:04:05"))
-				ack.Message = fmt.Sprintf("idle hold updated to %s (expires %s)", config.FormatDurationSec(ttl), w.idleExpiresAt.Format("15:04:05"))
-			} else {
-				_ = w.Store.SaveState(st)
-				w.logf("updated post-job idle timeout to %s", config.FormatDurationSec(ttl))
-				ack.Message = fmt.Sprintf("post-job idle timeout set to %s", config.FormatDurationSec(ttl))
+				w.Cfg.PreAcquireAfterSec = sec
+				w.standbyPermanentBlocked = false
+				w.standbyRotateSyncFails = 0
+				w.standbyRotateSyncFailAt = ""
+				w.standbyNextRetryAt = time.Time{}
+				if sec == 0 {
+					if st.PendingTransition == nil || st.PendingTransition.Action != config.ActionRotate {
+						w.cleanupStandby(ctx, st, "pre-acquire disabled via hold")
+					}
+					updates = append(updates, "pre-acquire disabled")
+				} else {
+					updates = append(updates, fmt.Sprintf("pre-acquire after %s", config.FormatDurationSec(sec)))
+				}
 			}
+			if cmd.PreAcquireCutover != "" {
+				w.Cfg.PreAcquireCutover = cmd.PreAcquireCutover
+				updates = append(updates, fmt.Sprintf("cutover=%s", w.Cfg.EffectivePreAcquireCutover()))
+			}
+			if cmd.RotateGraceSec != nil && *cmd.RotateGraceSec > 0 {
+				w.Cfg.RotateGraceSec = *cmd.RotateGraceSec
+				updates = append(updates, fmt.Sprintf("rotate-grace=%s", config.FormatDurationSec(w.Cfg.EffectiveRotateGraceSec())))
+			}
+
+			if cmd.IdleTimeoutSec != nil {
+				ttl := *cmd.IdleTimeoutSec
+				w.Cfg.IdleTimeoutSec = ttl
+				w.Cfg.AllowLongIdle = cmd.AllowLongIdle
+				st.IdleTimeoutSec = ttl
+				_ = w.Store.SaveConfig(w.Cfg)
+
+				if st.VMState == "idle" {
+					if ttl == 0 {
+						w.idleExpiresAt = w.now()
+						st.IdleExpiresAt = w.idleExpiresAt.UTC().Format(time.RFC3339)
+						_ = w.Store.SaveState(st)
+						ack.OK = true
+						ack.VMState = "stopping"
+						ack.Message = "idle hold released; stopping VM"
+						_ = w.Store.WriteAck(ack)
+						return true
+					}
+					w.idleExpiresAt = w.now().Add(time.Duration(ttl) * time.Second)
+					st.IdleExpiresAt = w.idleExpiresAt.UTC().Format(time.RFC3339)
+					updates = append(updates, fmt.Sprintf("idle hold=%s (expires %s)", config.FormatDurationSec(ttl), w.idleExpiresAt.Format("15:04:05")))
+				} else {
+					updates = append(updates, fmt.Sprintf("post-job idle timeout=%s", config.FormatDurationSec(ttl)))
+				}
+			} else {
+				_ = w.Store.SaveConfig(w.Cfg)
+			}
+			w.syncStandbyToState(st)
+			_ = w.Store.SaveState(st)
+			msg := strings.Join(updates, ", ")
+			w.logf("updated live session policy: %s", msg)
 			ack.OK = true
 			ack.VMState = st.VMState
+			ack.Message = msg
 			_ = w.Store.WriteAck(ack)
 
 		case config.ActionResumeQueue:
@@ -4200,6 +4523,31 @@ func (w *Watchdog) processControlCommands(ctx context.Context, st *config.Sessio
 				st.IdleTimeoutSec = *cmd.IdleTimeoutSec
 				_ = w.Store.SaveConfig(w.Cfg)
 			}
+			if st.PendingTransition != nil && st.PendingTransition.Action == config.ActionRotate {
+				tr := st.PendingTransition
+				if tr.CommandID != "" {
+					_ = w.Store.WriteAck(&config.ControlAck{ID: tr.CommandID, OK: false, Error: fmt.Sprintf("superseded by newer cancel request (%s)", cmd.ID), VMState: st.VMState})
+				}
+				if tr.TargetJob != nil && tr.TargetJob.ArchivePath != "" {
+					_ = os.Remove(tr.TargetJob.ArchivePath)
+				}
+				tr.CommandID = cmd.ID
+				tr.TargetJob = nil
+				tr.CancelAfterRotate = true
+				tr.ClearQueue = cmd.ClearQueue
+				tr.AdvanceNext = cmd.AdvanceNext
+				if (cmd.Force && !tr.Force) || (cmd.NoSync && !tr.NoSync) {
+					tr.Force = tr.Force || cmd.Force
+					tr.NoSync = tr.NoSync || cmd.NoSync
+					tr.OpID = config.NewRunID()
+					tr.KillPrevOp = true
+					tr.StopStarted = false
+				}
+				_ = w.Store.SaveState(st)
+				w.logf("[rotate] queued cancel to apply on promoted standby after current primary stop completes")
+				continue
+			}
+
 			if st.VMState == "running" || st.PendingTransition != nil {
 				killPrev := st.PendingTransition != nil
 				if killPrev {
@@ -4280,6 +4628,30 @@ func (w *Watchdog) processControlCommands(ctx context.Context, st *config.Sessio
 				continue
 			}
 
+			if st.PendingTransition != nil && st.PendingTransition.Action == config.ActionRotate {
+				tr := st.PendingTransition
+				if tr.CommandID != "" {
+					_ = w.Store.WriteAck(&config.ControlAck{ID: tr.CommandID, OK: false, Error: fmt.Sprintf("superseded by newer replace request (%s)", cmd.ID), VMState: st.VMState})
+				}
+				if tr.TargetJob != nil && tr.TargetJob.ArchivePath != "" && tr.TargetJob.ArchivePath != cmd.Job.ArchivePath {
+					_ = os.Remove(tr.TargetJob.ArchivePath)
+				}
+				tr.CommandID = cmd.ID
+				tr.TargetJob = cmd.Job
+				tr.CancelAfterRotate = false
+				tr.ClearQueue = cmd.ClearQueue
+				if (cmd.Force && !tr.Force) || (cmd.NoSync && !tr.NoSync) {
+					tr.Force = tr.Force || cmd.Force
+					tr.NoSync = tr.NoSync || cmd.NoSync
+					tr.OpID = config.NewRunID()
+					tr.KillPrevOp = true
+					tr.StopStarted = false
+				}
+				_ = w.Store.SaveState(st)
+				w.logf("[rotate] queued replacement %s to launch directly on promoted standby once primary stop finishes", jobLabel(cmd.Job))
+				continue
+			}
+
 			if st.VMState == "running" || st.PendingTransition != nil {
 				killPrev := st.PendingTransition != nil
 				if killPrev {
@@ -4306,6 +4678,10 @@ func (w *Watchdog) processControlCommands(ctx context.Context, st *config.Sessio
 			// VM is already idle: launch replacement directly without stopping anything.
 			if cmd.ClearQueue {
 				_, _ = w.Store.ClearQueue()
+			}
+			// L6: If a ready standby is waiting while primary is idle, promote it before launching.
+			if w.standby != nil && w.standby.State == standbyStateReady && (!cmd.NoSync || w.Cfg.NoDriveSync) {
+				w.cutoverStandbyAfterJobExit(ctx, st)
 			}
 			if err := w.launchJobOnWarmVM(ctx, cmd.Job, st, false, false); err != nil {
 				ack.OK = false
@@ -4345,6 +4721,38 @@ func (w *Watchdog) attachToLiveVM(ctx context.Context, prevState *config.Session
 	exists, uncertain := w.findActiveColabSession(ctx)
 	if uncertain {
 		return false, false, fmt.Errorf("cannot reach Colab API to inspect session %q (check network connectivity): %w", w.Cfg.Session, ErrLocalNetworkOffline)
+	}
+	adoptedStandbyOnAttach := false
+	if !exists && prevState != nil && prevState.Standby != nil && strings.TrimSpace(prevState.Standby.ColabSession) != "" {
+		// M6: Only check the exact persisted standby (account + session) when primary is gone —
+		// never guess by string prefix across unrelated logical sessions!
+		sbAcct := w.resolveAccountProfileByName(prevState.Standby.Account)
+		sbClient := w.clientForAccount(sbAcct)
+		if sbExists, sbUnc := sbClient.SessionExists(ctx, prevState.Standby.ColabSession); sbExists {
+			oldAcct := w.Cfg.EffectiveAccount()
+			savedRemote := w.Cfg.Remote
+			savedRclone := w.Cfg.RcloneConfig
+			w.activeAccount = sbAcct
+			if !sbAcct.IsDefault() || len(w.resolveCandidateAccounts()) > 1 || w.Cfg.Account != "" {
+				w.Cfg.Account = sbAcct.Name
+			}
+			w.Cfg.Remote = savedRemote
+			w.Cfg.RcloneConfig = savedRclone
+			if sbAcct.Name != "" && sbAcct.Name != oldAcct {
+				if w.Cfg.Remote != "" {
+					w.Cfg.RemoteExplicit = true
+				}
+				if w.Cfg.RcloneConfig != "" {
+					w.Cfg.RcloneConfigExplicit = true
+				}
+			}
+			w.setColabSession(prevState.Standby.ColabSession)
+			exists = true
+			adoptedStandbyOnAttach = true
+			w.logf("primary VM absent on attach; adopting recorded standby VM %q (account=%q)", prevState.Standby.ColabSession, sbAcct.Name)
+		} else if sbUnc {
+			return false, false, fmt.Errorf("cannot reach Colab API to inspect standby session %q: %w", prevState.Standby.ColabSession, ErrLocalNetworkOffline)
+		}
 	}
 	if !exists {
 		if w.AttachOnly {
@@ -4412,8 +4820,35 @@ func (w *Watchdog) attachToLiveVM(ctx context.Context, prevState *config.Session
 		w.setVMMarkers(probe.Restored, probe.SetupDone)
 		return false, false, nil
 	}
-	// Attached/reused VMs are not freshly acquired by this Run() instance.
+	// Preserve exact vm_acquired_at across watchdog restarts / launchd respawns on the same VM.
+	nowAttach := w.now().UTC()
 	w.vmAcquiredAt = time.Time{}
+	w.vmAcquiredAtEstimated = false
+	if prevState != nil {
+		prevColabSess := prevState.ColabSession
+		if prevColabSess == "" {
+			prevColabSess = w.Cfg.Session
+		}
+		if prevState.VMAcquiredAt != "" && prevColabSess == w.colabSession() {
+			if parsed, pErr := time.Parse(time.RFC3339, prevState.VMAcquiredAt); pErr == nil {
+				w.vmAcquiredAt = parsed
+				w.earlyLossCleared = nowAttach.Sub(parsed) >= 5*time.Minute
+			}
+		} else if prevState.Standby != nil && prevState.Standby.ColabSession == w.colabSession() && prevState.Standby.AcquiredAt != "" {
+			if parsed, pErr := time.Parse(time.RFC3339, prevState.Standby.AcquiredAt); pErr == nil {
+				w.vmAcquiredAt = parsed
+				w.earlyLossCleared = nowAttach.Sub(parsed) >= 5*time.Minute
+			}
+		}
+	}
+	if w.vmAcquiredAt.IsZero() {
+		w.vmAcquiredAt = nowAttach
+		w.vmAcquiredAtEstimated = true
+		w.earlyLossCleared = true
+		if w.Cfg.PreAcquireAfterSec > 0 {
+			w.logf("no persisted vm_acquired_at in state.json; tracking VM age from attach time (%s)", nowAttach.Format(time.RFC3339))
+		}
+	}
 
 	// Inspect GPU & validate any explicit GPU/VRAM requirements (never tears down live VM!).
 	if err := w.verifyLiveVMRequirements(ctx, w.Cfg.GPU, w.Cfg.MinVRAMGB); err != nil {
@@ -4470,7 +4905,12 @@ func (w *Watchdog) attachToLiveVM(ctx context.Context, prevState *config.Session
 
 	now := w.now()
 	w.setVMMarkers(probe.Restored, probe.SetupDone)
-	w.rcloneUploaded = !w.Cfg.NoDriveSync && probe.Restored
+	// C1: If this VM is a promoted/adopted standby that only has standby_prepped.ok (no restored.ok yet)
+	// or prevState persisted NeedsDeltaRestore=true, keep outbound sync blocked until Drive delta restore completes!
+	needsDelta := !w.Cfg.NoDriveSync && (adoptedStandbyOnAttach || (probe.StandbyPrepped && !probe.Restored) || (prevState != nil && prevState.NeedsDeltaRestore && !probe.Restored))
+	w.pendingCutoverDeltaRestore = needsDelta
+	st.NeedsDeltaRestore = needsDelta
+	w.rcloneUploaded = !w.Cfg.NoDriveSync && (probe.Restored || probe.StandbyPrepped)
 	if w.rcloneUploaded {
 		w.rcloneUploadedHash = unknownDriveConfHash
 	} else {
@@ -4482,14 +4922,17 @@ func (w *Watchdog) attachToLiveVM(ctx context.Context, prevState *config.Session
 	st.ColabSession = w.Cfg.ColabSession
 	st.GPUName = w.gpuName
 	st.VRAMGB = w.vramGB
+	st.VMAcquiredAt = w.vmAcquiredAtRFC3339()
 	st.LastHeartbeatAt = now.Format(time.RFC3339)
 	st.LastError = ""
 	st.PendingTransition = nil
 	if prevState != nil {
 		st.Restarts = prevState.Restarts
+		st.Rotations = prevState.Rotations
 		st.LastJob = prevState.LastJob
 		st.JobHistory = prevState.JobHistory
 	}
+	w.restoreStandbyOnAttach(ctx, prevState, st)
 	if probe.LastSync != "" {
 		st.LastSyncAt = probe.LastSync
 	}
@@ -4536,6 +4979,22 @@ func (w *Watchdog) attachToLiveVM(ctx context.Context, prevState *config.Session
 			Status:    "running",
 			StartedAt: now.UTC().Format(time.RFC3339),
 		}
+	}
+
+	// If a supervised respawn occurred mid-ActionRotate while primary's stop/sync op was running
+	// and standby is still live, resume the rotate transition instead of treating the stopped job as idle/crashed!
+	if prevState != nil && prevState.PendingTransition != nil && prevState.PendingTransition.Action == config.ActionRotate && w.standby != nil {
+		trCopy := *prevState.PendingTransition
+		restoreCurrentJob()
+		st.PendingTransition = &trCopy
+		st.Status = "rotating"
+		st.VMState = "rotating"
+		w.standby.State = standbyStateCuttingOver
+		w.syncStandbyToState(st)
+		_ = w.Store.SaveState(st)
+		w.logf("attached to live VM %s mid-rotation -> standby %q (phase=%s); resuming cutover transition",
+			w.Cfg.Session, w.standby.ColabSession, trCopy.Phase)
+		return true, true, nil
 	}
 
 	if probe.JobAlive {
@@ -4653,6 +5112,9 @@ func (w *Watchdog) Run(ctx context.Context) (finalRC int, finalErr error) {
 	}()
 
 	w.Store.CleanupStaleAcks(24 * time.Hour)
+	if w.standbyWakeCh == nil {
+		w.standbyWakeCh = make(chan struct{}, 1)
+	}
 
 	wakeCh, stopWake := subscribeWakeSignal()
 	defer stopWake()
@@ -4666,9 +5128,30 @@ func (w *Watchdog) Run(ctx context.Context) (finalRC int, finalErr error) {
 		JobSeq:         w.jobSeq,
 		IdleTimeoutSec: w.Cfg.IdleTimeoutSec,
 	}
-	if prevState != nil && len(prevState.JobHistory) > 0 {
-		st.JobHistory = prevState.JobHistory
+	if prevState != nil {
+		if len(prevState.JobHistory) > 0 {
+			st.JobHistory = prevState.JobHistory
+		}
+		st.Rotations = prevState.Rotations
+		// H2 + C1: Carry forward Standby & NeedsDeltaRestore so a failed attach never erases them!
+		st.Standby = prevState.Standby
+		st.NeedsDeltaRestore = prevState.NeedsDeltaRestore
 	}
+	defer func() {
+		if errors.Is(finalErr, context.Canceled) || errors.Is(finalErr, ErrLocalNetworkOffline) || errors.Is(finalErr, colab.ErrExecLockBusy) {
+			// Local detach or retryable offline/lock failure: stop any in-flight standby racer
+			// so no goroutine/unrecorded VM leaks, while leaving any recorded standby intact in state.json.
+			_ = w.cancelStandbyAcquire(true)
+			return
+		}
+		// H2: On ANY terminal or fatal exit where this watchdog owns a standby, stop it so zero CUs leak!
+		// (When attach fails before taking ownership, w.standby is nil and prevState.Standby stays preserved in state.json.)
+		if w.standby != nil {
+			w.cleanupStandby(context.Background(), st, "watchdog exiting")
+		} else {
+			_ = w.cancelStandbyAcquire(true)
+		}
+	}()
 	w.refreshQueueMeta(st)
 	_ = w.Store.SaveState(st)
 
@@ -4703,6 +5186,21 @@ func (w *Watchdog) Run(ctx context.Context) (finalRC int, finalErr error) {
 	}
 
 	if !attached {
+		// Preserve prior vm_acquired_at if ProvisionAndLaunch reuses the exact same warm VM
+		// without calling acquireVM (acquireVM overwrites vmAcquiredAt on any fresh allocation).
+		if prevState != nil && prevState.VMAcquiredAt != "" {
+			prevColabSess := prevState.ColabSession
+			if prevColabSess == "" {
+				prevColabSess = w.Cfg.Session
+			}
+			if prevColabSess == w.colabSession() {
+				if parsed, pErr := time.Parse(time.RFC3339, prevState.VMAcquiredAt); pErr == nil {
+					w.vmAcquiredAt = parsed
+					w.vmAcquiredAtEstimated = false
+					w.earlyLossCleared = w.now().Sub(parsed) >= 5*time.Minute
+				}
+			}
+		}
 		if err := w.SeedCodeArchive(ctx); err != nil {
 			if errors.Is(err, context.Canceled) || ctx.Err() != nil {
 				st.Status = "cancelled"
@@ -4751,10 +5249,14 @@ func (w *Watchdog) Run(ctx context.Context) (finalRC int, finalErr error) {
 				return 1, err
 			}
 		} else {
+			if w.vmAcquiredAt.IsZero() {
+				w.vmAcquiredAt = w.now().UTC()
+			}
 			st.Account = w.Cfg.Account
 			st.ColabSession = w.Cfg.ColabSession
 			st.GPUName = w.gpuName
 			st.VRAMGB = w.vramGB
+			st.VMAcquiredAt = w.vmAcquiredAtRFC3339()
 			w.startNewJobRecord(st, fmt.Sprintf("job-%03d", w.jobSeq), w.Cfg.JobName)
 			st.LastHeartbeatAt = w.now().Format(time.RFC3339)
 			w.refreshCURate(ctx, st)
@@ -4820,6 +5322,9 @@ func (w *Watchdog) Run(ctx context.Context) (finalRC int, finalErr error) {
 					continue
 				}
 			}
+			if st.PendingTransition.Action == config.ActionRotate {
+				w.heartbeatStandby(ctx, st, false, tickSec)
+			}
 			exitNow, exitRC, exitErr := w.stepPendingTransition(ctx, st, &consecutiveFailures, &lastExitCode)
 			if exitNow {
 				return exitRC, exitErr
@@ -4864,6 +5369,11 @@ func (w *Watchdog) Run(ctx context.Context) (finalRC int, finalErr error) {
 			}
 		}
 
+		// Advance non-blocking proactive VM pre-acquisition / standby bootstrap / immediate cutover.
+		if w.stepStandby(ctx, st) {
+			continue
+		}
+
 		// If idle and TTL expired (and we have connectivity to actually call `colab stop`), stop VM cleanly to 0.00/hr!
 		if st.VMState == "idle" && !w.networkOffline && !w.idleExpiresAt.IsZero() && !w.now().Before(w.idleExpiresAt) {
 			return w.stopFromIdle(ctx, st, lastExitCode, "idle timeout expired")
@@ -4896,6 +5406,14 @@ func (w *Watchdog) Run(ctx context.Context) (finalRC int, finalErr error) {
 					cappedForConfCheck = true
 				}
 			}
+			cappedForStandby := false
+			if w.standby != nil && w.standby.State == standbyStateBootstrapping && !w.networkOffline {
+				sbPoll := w.standbyBootstrapPollInterval()
+				if sbPoll > 0 && sbPoll < waitDur {
+					waitDur = sbPoll
+					cappedForStandby = true
+				}
+			}
 
 			woken, ok := w.waitForTick(ctx, waitDur, wakeCh, st.VMState == "idle" && !w.bootstrapHold)
 			if !ok {
@@ -4923,6 +5441,11 @@ func (w *Watchdog) Run(ctx context.Context) (finalRC int, finalErr error) {
 				continue
 			}
 
+			// Advance non-blocking standby state machine right after waking (e.g. standby acquired or bootstrap poll tick).
+			if w.stepStandby(ctx, st) {
+				continue
+			}
+
 			// Re-check local rclone.conf immediately after waking from the watch timer.
 			if w.bootstrapHold && w.bootstrapHoldAuthErr && !w.Cfg.NoDriveSync && !w.networkOffline {
 				recovered, vmDied := w.maybeRetryBootstrapFromRefreshedDriveConf(ctx, st)
@@ -4938,9 +5461,9 @@ func (w *Watchdog) Run(ctx context.Context) (finalRC int, finalErr error) {
 				}
 			}
 
-			// If woken early (e.g., by `hold`, `queue add`, or the 30s rclone.conf watch tick),
+			// If woken early (e.g., by `hold`, `queue add`, standby wake/poll, or the 30s rclone.conf watch tick),
 			// don't spam remote probes faster than tickSec.
-			if (woken || cappedForConfCheck) && w.SleepFn == nil && w.now().Sub(lastProbeTime) < time.Duration(tickSec)*time.Second {
+			if (woken || cappedForConfCheck || cappedForStandby) && w.SleepFn == nil && w.now().Sub(lastProbeTime) < time.Duration(tickSec)*time.Second {
 				continue
 			}
 
@@ -4998,7 +5521,7 @@ func (w *Watchdog) Run(ctx context.Context) (finalRC int, finalErr error) {
 			var earlyCooldown time.Duration
 			var earlyLived time.Duration
 			isEarlyLoss := false
-			if !w.vmAcquiredAt.IsZero() {
+			if !w.vmAcquiredAt.IsZero() && !w.vmAcquiredAtEstimated {
 				earlyLived = w.now().Sub(w.vmAcquiredAt).Round(time.Second)
 				if earlyLived >= 0 && earlyLived < 5*time.Minute {
 					isEarlyLoss = true
@@ -5012,10 +5535,25 @@ func (w *Watchdog) Run(ctx context.Context) (finalRC int, finalErr error) {
 				}
 				// Reset immediately so a failed recovery attempt cannot double-record the same lost VM.
 				w.vmAcquiredAt = time.Time{}
+				w.vmAcquiredAtEstimated = false
+			}
+
+			// If a standby VM is ready, pre-bootstrapping, or just acquired, fail over immediately
+			// instead of waiting through fresh GPU acquisition (and never leak an in-flight standby racer!).
+			if handled, enteredHold := w.failoverToStandbyOnPrimaryLoss(ctx, st); handled {
+				consecutiveFailures = 0
+				w.networkOffline = false
+				lastLogTail = ""
+				lastProbeTime = w.now()
+				if enteredHold {
+					lastExitCode = 1
+				}
+				continue
 			}
 
 			// VM died, was preempted, or kernel permanently wedged while running a job -> auto-recover!
 			if st.Restarts >= w.Cfg.MaxRestarts {
+				w.cleanupStandby(ctx, st, "primary VM lost and max restarts exceeded")
 				msg := fmt.Sprintf("VM lost and max restarts (%d) exceeded. Last log:\n%s", w.Cfg.MaxRestarts, truncate(lastLogTail, 300))
 				w.logf("FATAL: %s", msg)
 				st.Status = "failed"
@@ -5089,6 +5627,9 @@ func (w *Watchdog) Run(ctx context.Context) (finalRC int, finalErr error) {
 			st.ColabSession = w.Cfg.ColabSession
 			st.GPUName = w.gpuName
 			st.VRAMGB = w.vramGB
+			if acq := w.vmAcquiredAtRFC3339(); acq != "" {
+				st.VMAcquiredAt = acq
+			}
 			st.LastError = ""
 			st.LastHeartbeatAt = w.now().Format(time.RFC3339)
 			w.refreshCURate(ctx, st)
@@ -5116,9 +5657,7 @@ func (w *Watchdog) Run(ctx context.Context) (finalRC int, finalErr error) {
 			colab.ClearAccountEarlyLoss(w.accountLockRoot(), w.Cfg.EffectiveAccount(), w.vmAcquiredAt)
 		}
 		st.LastHeartbeatAt = now.Format(time.RFC3339)
-		if probe.LastSync != "" {
-			st.LastSyncAt = probe.LastSync
-		}
+		w.noteDriveSyncObserved(st, probe.LastSync)
 		if probe.LogTail != "" {
 			lastLogTail = probe.LogTail
 		}
@@ -5144,6 +5683,9 @@ func (w *Watchdog) Run(ctx context.Context) (finalRC int, finalErr error) {
 			DiskFreeGB:  probe.DiskFreeGB,
 		}, probe.LogTail)
 		w.refreshQueueMeta(st)
+
+		// Keep any ready standby VM's Jupyter kernel warm alongside primary heartbeats.
+		w.heartbeatStandby(ctx, st, true, tickSec)
 
 		// In idle mode (including bootstrap_failed warm hold), heartbeat keeps the VM alive until
 		// credentials refresh, new work arrives via replace/queue, or idle TTL expires.
@@ -5192,6 +5734,23 @@ func (w *Watchdog) Run(ctx context.Context) (finalRC int, finalErr error) {
 				if rc == 0 {
 					archiveJob(st, "completed", &rc, finishedAt)
 
+					// Determine whether the session continues (queued work or warm-idle hold) or terminates.
+					hasQueuedWork := false
+					if q, qErr := w.Store.LoadQueue(); qErr == nil && q != nil && !q.Paused && len(q.Jobs) > 0 {
+						hasQueuedWork = true
+					}
+					sessionContinues := hasQueuedWork || w.Cfg.IdleTimeoutSec > 0 || w.Cfg.KeepOnExit
+					if !sessionContinues {
+						// Session is done and stopping: release any standby VM too so zero CUs leak!
+						w.cleanupStandby(ctx, st, "session completed")
+					} else if w.standby != nil && w.standby.State == standbyStateReady {
+						// on-job-end cutover: stop old primary & promote ready standby before next job or idle hold!
+						w.cutoverStandbyAfterJobExit(ctx, st)
+					} else if !hasQueuedWork && w.standby != nil && w.standby.State == standbyStateAcquiring {
+						// Entering idle with empty queue: stop background standby acquisition to avoid idle GPU burn.
+						w.cleanupStandby(ctx, st, "entering idle with empty queue")
+					}
+
 					// Check if another job is waiting in the sequential queue!
 					launched, qErr := w.tryPopAndLaunchQueued(ctx, st)
 					if qErr != nil {
@@ -5231,6 +5790,9 @@ func (w *Watchdog) Run(ctx context.Context) (finalRC int, finalErr error) {
 
 				// Non-zero job exit code.
 				if w.Cfg.RetryNonZero && st.Restarts < w.Cfg.MaxRestarts {
+					if w.standby != nil && w.standby.State == standbyStateReady {
+						w.cutoverStandbyAfterJobExit(ctx, st)
+					}
 					st.Restarts++
 					st.Status = "recovering"
 					st.VMState = "recovering"
@@ -5252,6 +5814,9 @@ func (w *Watchdog) Run(ctx context.Context) (finalRC int, finalErr error) {
 						st.ColabSession = w.Cfg.ColabSession
 						st.GPUName = w.gpuName
 						st.VRAMGB = w.vramGB
+						if acq := w.vmAcquiredAtRFC3339(); acq != "" {
+							st.VMAcquiredAt = acq
+						}
 						st.Status = "running"
 						st.VMState = "running"
 						_ = w.Store.SaveState(st)
@@ -5264,6 +5829,15 @@ func (w *Watchdog) Run(ctx context.Context) (finalRC int, finalErr error) {
 
 				// Check queue policy on non-zero exit: fail-stop by default unless --continue-on-error!
 				q, _ := w.Store.LoadQueue()
+				willContinueQueue := q != nil && !q.Paused && len(q.Jobs) > 0 && w.Cfg.ContinueOnError
+				sessionContinuesAfterFail := willContinueQueue || w.Cfg.IdleTimeoutSec > 0 || w.Cfg.KeepOnExit
+				if !sessionContinuesAfterFail {
+					w.cleanupStandby(ctx, st, "job failed; stopping session")
+				} else if w.standby != nil && w.standby.State == standbyStateReady {
+					w.cutoverStandbyAfterJobExit(ctx, st)
+				} else if !willContinueQueue && w.standby != nil && w.standby.State == standbyStateAcquiring {
+					w.cleanupStandby(ctx, st, "job failed; entering idle")
+				}
 				if q != nil && !q.Paused && len(q.Jobs) > 0 {
 					if w.Cfg.ContinueOnError {
 						w.logf("job exited %d with --continue-on-error; advancing to next queued job", rc)
@@ -5313,6 +5887,7 @@ func (w *Watchdog) Run(ctx context.Context) (finalRC int, finalErr error) {
 			// Job tmux session vanished WITHOUT writing status.json for this run (e.g., OOM-killed tmux or kernel reset)!
 			w.logf("job tmux session missing without status.json — treating as unexpected crash")
 			if st.Restarts >= w.Cfg.MaxRestarts {
+				w.cleanupStandby(ctx, st, "job crashed and max restarts exceeded")
 				msg := fmt.Sprintf("job vanished without exit status and max restarts (%d) exceeded", w.Cfg.MaxRestarts)
 				st.Status = "failed"
 				st.VMState = "stopped"
@@ -5341,6 +5916,9 @@ func (w *Watchdog) Run(ctx context.Context) (finalRC int, finalErr error) {
 				st.ColabSession = w.Cfg.ColabSession
 				st.GPUName = w.gpuName
 				st.VRAMGB = w.vramGB
+				if acq := w.vmAcquiredAtRFC3339(); acq != "" {
+					st.VMAcquiredAt = acq
+				}
 				st.Status = "running"
 				st.VMState = "running"
 				_ = w.Store.SaveState(st)
@@ -5355,10 +5933,16 @@ func (w *Watchdog) Run(ctx context.Context) (finalRC int, finalErr error) {
 		}
 		w.logf("heartbeat ok | job=alive sync=%v last_sync=%s restarts=%d queue=%d%s | tail: %s",
 			probe.SyncAlive, dashEmpty(st.LastSyncAt), st.Restarts, st.QueueLen, diskSuffix, truncate(lastLine(probe.LogTail), 100))
+
+		// Immediately check pre-acquire / standby progression right after a healthy heartbeat!
+		if w.stepStandby(ctx, st) {
+			continue
+		}
 	}
 }
 
 func (w *Watchdog) handleIdleVMLost(ctx context.Context, st *config.SessionState, lastExitCode int) (int, error) {
+	w.cleanupStandby(ctx, st, "primary idle VM lost")
 	wasBootstrapHold := w.bootstrapHold
 	holdErr := w.bootstrapHoldErr
 	w.clearBootstrapFailedHold()
@@ -5392,7 +5976,12 @@ func (w *Watchdog) handleIdleVMLost(ctx context.Context, st *config.SessionState
 }
 
 func (w *Watchdog) stopFromIdle(ctx context.Context, st *config.SessionState, exitCode int, reason string) (int, error) {
+	w.cleanupStandby(ctx, st, reason)
 	doSync := !w.Cfg.NoDriveSync
+	if w.pendingCutoverDeltaRestore || (st != nil && st.NeedsDeltaRestore) {
+		w.logf("skipping outbound Drive sync on promoted standby before delta restore (protects newer Drive checkpoints)")
+		doSync = false
+	}
 	if w.bootstrapHold && (w.lastKnownRestored == nil || !*w.lastKnownRestored) {
 		doSync = false
 	}
@@ -5456,6 +6045,7 @@ func (w *Watchdog) stopFromIdle(ctx context.Context, st *config.SessionState, ex
 }
 
 func (w *Watchdog) finishVM(ctx context.Context, st *config.SessionState) string {
+	w.cleanupStandby(ctx, st, "session finishing")
 	if w.Cfg.KeepOnExit {
 		w.logf("--keep set: leaving VM %s running", w.Cfg.Session)
 		return "VM kept running (--keep)."
@@ -5523,8 +6113,9 @@ func GracefulStopWithOptions(ctx context.Context, session string, store *config.
 			colabSess = eff
 		}
 	}
+	stPrev, _ := store.LoadState()
 	if colabSess == session {
-		if stPrev, err := store.LoadState(); err == nil && stPrev != nil && stPrev.ColabSession != "" {
+		if stPrev != nil && stPrev.ColabSession != "" {
 			colabSess = stPrev.ColabSession
 		}
 	}
@@ -5537,8 +6128,15 @@ func GracefulStopWithOptions(ctx context.Context, session string, store *config.
 			exists = true
 		}
 	}
+	doPrimarySync := opts.DoSync
+	if stPrev != nil && stPrev.NeedsDeltaRestore {
+		_, _ = fmt.Fprintf(out, "Skipping outbound Drive sync on promoted standby before delta restore (protects newer Drive checkpoints).\n")
+		doPrimarySync = false
+	}
+
+	var primaryStopErr error
 	if exists {
-		if opts.DoSync {
+		if doPrimarySync {
 			_, _ = fmt.Fprintf(out, "Stopping remote job and flushing final Drive sync on %q (force=%v)...\n", colabSess, opts.Force)
 		} else {
 			_, _ = fmt.Fprintf(out, "Stopping remote job on %q (skipping Drive sync, force=%v)...\n", colabSess, opts.Force)
@@ -5550,7 +6148,7 @@ func GracefulStopWithOptions(ctx context.Context, session string, store *config.
 			Workdir:      workdir,
 			StopJob:      true,
 			StopSyncLoop: true,
-			DoSync:       opts.DoSync,
+			DoSync:       doPrimarySync,
 			Force:        opts.Force,
 			GraceSec:     opts.GraceSec,
 			KillPrevOp:   true,
@@ -5574,17 +6172,114 @@ func GracefulStopWithOptions(ctx context.Context, session string, store *config.
 			_, _ = fmt.Fprintf(out, "Remote shutdown & sync complete.\n")
 		}
 
-		// 4. Stop the Colab VM.
+		// 4. Stop the Colab VM (H3: do NOT return early before stopping any standby VM!).
 		_, _ = fmt.Fprintf(out, "Stopping Colab VM %q...\n", colabSess)
 		stopRes := client.StopSession(ctx, colabSess)
 		if !stopRes.OK() {
 			if store != nil {
 				_ = store.SaveLastErrorLog("colab stop", stopRes.ExitCode, stopRes.Stdout, stopRes.Stderr, stopRes.Err)
 			}
-			return fmt.Errorf("colab stop failed (exit %d): %s", stopRes.ExitCode, summarizeCmdError(stopRes, nil, 300))
+			primaryStopErr = fmt.Errorf("colab stop failed (exit %d): %s", stopRes.ExitCode, summarizeCmdError(stopRes, nil, 300))
+			_, _ = fmt.Fprintf(out, "WARN: %v\n", primaryStopErr)
 		}
 	} else {
 		_, _ = fmt.Fprintf(out, "Colab VM %q is not active.\n", colabSess)
+	}
+
+	// 4b. Also stop any active pre-acquired standby VM (even if primary stop failed or standby is on another account!) so zero CUs leak.
+	var standbyStopErr error
+	stopStandbyOnAccount := func(sbClient colab.Client, sbSess string, label string) {
+		if sbExists, _ := sbClient.SessionExists(ctx, sbSess); sbExists {
+			_, _ = fmt.Fprintf(out, "Stopping %s Colab VM %q...\n", label, sbSess)
+			sbRes := sbClient.StopSession(ctx, sbSess)
+			if !sbRes.OK() {
+				err := fmt.Errorf("failed to stop standby Colab VM %q (exit %d): %s", sbSess, sbRes.ExitCode, summarizeCmdError(sbRes, nil, 300))
+				_, _ = fmt.Fprintf(out, "WARN: %v\n", err)
+				if standbyStopErr == nil {
+					standbyStopErr = err
+				}
+			} else {
+				_, _ = fmt.Fprintf(out, "Standby Colab VM %q stopped.\n", sbSess)
+			}
+		}
+	}
+
+	// Build candidate account list for scanning unrecorded/mid-acquire standbys across multi-account configs.
+	scanStandbyAcrossAccounts := func(sbSess string, label string) {
+		if sbSess == "" {
+			return
+		}
+		if sbSess != session && store != nil && store.Dir != "" {
+			separateDir := filepath.Join(filepath.Dir(store.Dir), sbSess)
+			if _, statErr := os.Stat(separateDir); statErr == nil {
+				return // belongs to a separate local logical session literally named sbSess
+			}
+		}
+		scannedAny := false
+		if opts.AccountStore != nil {
+			var profs []*config.AccountProfile
+			seenAcct := map[string]bool{}
+			if cfgPrev, cErr := store.LoadConfig(); cErr == nil && cfgPrev != nil && len(cfgPrev.Accounts) > 0 {
+				for _, name := range cfgPrev.Accounts {
+					name = strings.TrimSpace(name)
+					if name == "" || seenAcct[name] {
+						continue
+					}
+					seenAcct[name] = true
+					if prof, gErr := opts.AccountStore.Get(name); gErr == nil && prof != nil {
+						profs = append(profs, prof)
+					}
+				}
+			}
+			if len(profs) == 0 {
+				if allProfs, lErr := opts.AccountStore.List(); lErr == nil {
+					profs = allProfs
+				}
+			}
+			for _, prof := range profs {
+				if prof == nil {
+					continue
+				}
+				if sbSess == colabSess && (prof.Name == stPrevAccount(stPrev) || (prof.IsDefault() && stPrevAccount(stPrev) == "")) {
+					continue
+				}
+				scannedAny = true
+				stopStandbyOnAccount(clientForProfile(client, prof), sbSess, label)
+			}
+		}
+		if !scannedAny && sbSess != colabSess {
+			stopStandbyOnAccount(client, sbSess, label)
+		}
+	}
+
+	checkedStandby := false
+	if stPrev != nil && stPrev.Standby != nil && strings.TrimSpace(stPrev.Standby.ColabSession) != "" {
+		checkedStandby = true
+		sbSess := strings.TrimSpace(stPrev.Standby.ColabSession)
+		sbAcctName := strings.TrimSpace(stPrev.Standby.Account)
+		if sbAcctName == "" && stPrev.Standby.State == standbyStateAcquiring {
+			// Watchdog was SIGKILLed mid-acquisition across candidate accounts: scan all candidates!
+			scanStandbyAcrossAccounts(sbSess, "standby")
+		} else {
+			sameVM := sbSess == colabSess && (sbAcctName == "" || sbAcctName == stPrev.Account)
+			if !sameVM {
+				sbClient := client
+				if sbAcctName != "" && opts.AccountStore != nil {
+					if prof, err := opts.AccountStore.Get(sbAcctName); err == nil && prof != nil {
+						sbClient = clientForProfile(client, prof)
+					}
+				}
+				stopStandbyOnAccount(sbClient, sbSess, "standby")
+			}
+		}
+	}
+	// L3 fallback: if no Standby was recorded in state.json (e.g. watchdog killed mid-POST), check
+	// "<session>-standby" across candidate accounts ONLY when no separate local session dir exists!
+	if !checkedStandby {
+		candStandby := standbyBaseSessionName(session, colabSess)
+		if candStandby != "" && candStandby != colabSess {
+			scanStandbyAcrossAccounts(candStandby, "unrecorded standby")
+		}
 	}
 
 	// 5. Verify usage & update state.
@@ -5599,11 +6294,17 @@ func GracefulStopWithOptions(ctx context.Context, session string, store *config.
 	if st.CurrentJob != nil {
 		archiveJob(st, "cancelled", nil, time.Now().UTC().Format(time.RFC3339))
 	}
-	st.Status = "stopped"
-	st.VMState = "stopped"
-	st.IdleSince = ""
-	st.IdleExpiresAt = ""
-	st.PendingTransition = nil
+	if primaryStopErr == nil {
+		st.Status = "stopped"
+		st.VMState = "stopped"
+		st.IdleSince = ""
+		st.IdleExpiresAt = ""
+		st.PendingTransition = nil
+		st.NeedsDeltaRestore = false
+	}
+	if standbyStopErr == nil {
+		st.Standby = nil
+	}
 	st.QueueLen = 0
 	st.QueuePaused = false
 	st.QueuePauseReason = ""
@@ -5612,8 +6313,17 @@ func GracefulStopWithOptions(ctx context.Context, session string, store *config.
 	}
 	_ = store.SaveState(st)
 
+	if primaryStopErr != nil && standbyStopErr != nil {
+		return fmt.Errorf("%v; %v", primaryStopErr, standbyStopErr)
+	}
+	if primaryStopErr != nil {
+		return primaryStopErr
+	}
+	if standbyStopErr != nil {
+		return standbyStopErr
+	}
 	if notifier != nil {
-		notifier.Send("Stopped Manually", fmt.Sprintf("Session %q stopped (synced=%v). %s", session, opts.DoSync, usageSummary), notify.LevelInfo)
+		notifier.Send("Stopped Manually", fmt.Sprintf("Session %q stopped (synced=%v). %s", session, doPrimarySync, usageSummary), notify.LevelInfo)
 	}
 	return nil
 }

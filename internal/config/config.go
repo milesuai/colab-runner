@@ -22,6 +22,8 @@ const (
 	MaxSafeIdleTimeoutSec        = 3600 // 60 minutes guardrail unless --allow-long-idle
 	DefaultCancelIdleSec         = 900  // 15 minutes default idle hold on `cancel` if session had 0
 	ControlProtocolVersion       = 1
+	CutoverImmediate             = "immediate"
+	CutoverOnJobEnd              = "on-job-end"
 )
 
 var DefaultExcludes = []string{
@@ -79,6 +81,9 @@ type RunConfig struct {
 	KeepOnExit                    bool     `json:"keep_on_exit"`
 	IdleTimeoutSec                int      `json:"idle_timeout_sec,omitempty"`
 	AllowLongIdle                 bool     `json:"allow_long_idle,omitempty"`
+	PreAcquireAfterSec            int      `json:"pre_acquire_after_sec,omitempty"` // 0 = disabled; start background standby VM acquisition after this VM age
+	PreAcquireCutover             string   `json:"pre_acquire_cutover,omitempty"`   // "immediate" (default) or "on-job-end"
+	RotateGraceSec                int      `json:"rotate_grace_sec,omitempty"`      // graceful SIGTERM checkpoint wait before SIGKILL on proactive cutover
 	NoDriveSync                   bool     `json:"no_drive_sync"`
 	BaseNoDriveSync               *bool    `json:"base_no_drive_sync,omitempty"`
 	SSHKey                        string   `json:"ssh_key"`
@@ -109,6 +114,22 @@ func (c *RunConfig) EffectiveAccount() string {
 		return DefaultAccountName
 	}
 	return strings.TrimSpace(c.Account)
+}
+
+// EffectivePreAcquireCutover returns the normalized cutover policy ("immediate" or "on-job-end").
+func (c *RunConfig) EffectivePreAcquireCutover() string {
+	if c != nil && strings.EqualFold(strings.TrimSpace(c.PreAcquireCutover), CutoverOnJobEnd) {
+		return CutoverOnJobEnd
+	}
+	return CutoverImmediate
+}
+
+// EffectiveRotateGraceSec returns the graceful SIGTERM checkpoint wait for proactive VM cutover.
+func (c *RunConfig) EffectiveRotateGraceSec() int {
+	if c != nil && c.RotateGraceSec > 0 {
+		return c.RotateGraceSec
+	}
+	return DefaultGraceTimeoutSec
 }
 
 // DefaultSSHKey returns the dedicated Colab SSH key path (never touches other user keys).
@@ -192,6 +213,19 @@ func (c *RunConfig) Normalize() {
 	}
 	if c.IdleTimeoutSec < 0 {
 		c.IdleTimeoutSec = 0
+	}
+	if c.PreAcquireAfterSec < 0 {
+		c.PreAcquireAfterSec = 0
+	}
+	if strings.TrimSpace(c.PreAcquireCutover) != "" {
+		if strings.EqualFold(strings.TrimSpace(c.PreAcquireCutover), CutoverOnJobEnd) {
+			c.PreAcquireCutover = CutoverOnJobEnd
+		} else {
+			c.PreAcquireCutover = CutoverImmediate
+		}
+	}
+	if c.RotateGraceSec < 0 {
+		c.RotateGraceSec = 0
 	}
 	if c.SSHKey == "" {
 		c.SSHKey = DefaultSSHKey()
@@ -284,22 +318,42 @@ type JobRecord struct {
 // persisted BEFORE sending SIGTERM so the watchdog never treats the resulting stop
 // as an unexpected crash of the previous job.
 type PendingTransition struct {
-	Action        ControlAction `json:"action"`
-	CommandID     string        `json:"command_id,omitempty"`
-	OpID          string        `json:"op_id"`
-	Phase         string        `json:"phase"` // starting_stop, stopping_job, syncing, launching
-	Detail        string        `json:"detail,omitempty"`
-	StopStarted   bool          `json:"stop_started,omitempty"`
-	KillPrevOp    bool          `json:"kill_prev_op,omitempty"`
-	PreviousRunID string        `json:"previous_run_id,omitempty"`
-	PreviousJobID string        `json:"previous_job_id,omitempty"`
-	TargetJob     *JobSpec      `json:"target_job,omitempty"`
-	NoSync        bool          `json:"no_sync,omitempty"`
-	Force         bool          `json:"force,omitempty"`
-	GraceSec      int           `json:"grace_sec,omitempty"`
-	ClearQueue    bool          `json:"clear_queue,omitempty"`
-	AdvanceNext   bool          `json:"advance_next,omitempty"`
-	StartedAt     string        `json:"started_at"`
+	Action            ControlAction `json:"action"`
+	CommandID         string        `json:"command_id,omitempty"`
+	OpID              string        `json:"op_id"`
+	Phase             string        `json:"phase"` // starting_stop, stopping_job, syncing, launching
+	Detail            string        `json:"detail,omitempty"`
+	StopStarted       bool          `json:"stop_started,omitempty"`
+	KillPrevOp        bool          `json:"kill_prev_op,omitempty"`
+	PreviousRunID     string        `json:"previous_run_id,omitempty"`
+	PreviousJobID     string        `json:"previous_job_id,omitempty"`
+	TargetJob         *JobSpec      `json:"target_job,omitempty"`
+	NoSync            bool          `json:"no_sync,omitempty"`
+	Force             bool          `json:"force,omitempty"`
+	GraceSec          int           `json:"grace_sec,omitempty"`
+	ClearQueue        bool          `json:"clear_queue,omitempty"`
+	AdvanceNext       bool          `json:"advance_next,omitempty"`
+	CancelAfterRotate bool          `json:"cancel_after_rotate,omitempty"`
+	StartedAt         string        `json:"started_at"`
+}
+
+// StandbyState tracks an optional pre-acquired standby VM preparing for proactive VM rotation.
+type StandbyState struct {
+	ColabSession    string  `json:"colab_session,omitempty"`
+	Account         string  `json:"account,omitempty"`
+	GPUName         string  `json:"gpu_name,omitempty"`
+	VRAMGB          float64 `json:"vram_gb,omitempty"`
+	State           string  `json:"state,omitempty"` // acquiring, bootstrapping, ready, cutting_over
+	AcquiredAt      string  `json:"acquired_at,omitempty"`
+	BootstrapOpID   string  `json:"bootstrap_op_id,omitempty"`
+	BootstrapPhase  string  `json:"bootstrap_phase,omitempty"`
+	BootstrapDetail string  `json:"bootstrap_detail,omitempty"`
+	LastHeartbeatAt string  `json:"last_heartbeat_at,omitempty"`
+	LastError       string  `json:"last_error,omitempty"`
+	Restored        bool    `json:"restored,omitempty"`
+	Prepped         bool    `json:"prepped,omitempty"`
+	SetupDone       bool    `json:"setup_done,omitempty"`
+	Attempt         int     `json:"attempt,omitempty"`
 }
 
 // CachedProbe holds the most recent lightweight remote probe snapshot saved by the watchdog
@@ -324,11 +378,15 @@ type SessionState struct {
 	ColabSession      string             `json:"colab_session,omitempty"`
 	Account           string             `json:"account,omitempty"`
 	RunID             string             `json:"run_id"`
-	Status            string             `json:"status"`             // starting, bootstrapping, bootstrap_failed, running, idle, replacing, cancelling, recovering, completed, failed, stopped, detached, cancelled
-	VMState           string             `json:"vm_state,omitempty"` // starting, running, idle, replacing, cancelling, recovering, stopping, stopped
+	Status            string             `json:"status"`             // starting, bootstrapping, bootstrap_failed, running, idle, replacing, cancelling, rotating, recovering, completed, failed, stopped, detached, cancelled
+	VMState           string             `json:"vm_state,omitempty"` // starting, running, idle, replacing, cancelling, rotating, recovering, stopping, stopped
 	ControlVersion    int                `json:"control_version,omitempty"`
 	GPUName           string             `json:"gpu_name,omitempty"`
 	VRAMGB            float64            `json:"vram_gb,omitempty"`
+	VMAcquiredAt      string             `json:"vm_acquired_at,omitempty"`
+	Rotations         int                `json:"rotations,omitempty"`
+	NeedsDeltaRestore bool               `json:"needs_delta_restore,omitempty"` // true after standby promotion until Drive delta pull completes (blocks outbound sync)
+	Standby           *StandbyState      `json:"standby,omitempty"`
 	CURate            string             `json:"cu_rate,omitempty"`
 	DiskTotalGB       float64            `json:"disk_total_gb,omitempty"`
 	DiskUsedGB        float64            `json:"disk_used_gb,omitempty"`

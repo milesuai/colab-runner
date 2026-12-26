@@ -40,6 +40,67 @@ func ParseIdleTimeout(raw string, allowLong bool) (int, error) {
 	return sec, nil
 }
 
+// ParsePreAcquireAfter parses --pre-acquire-after (e.g. "22h", "23h30m", "90m", "0") into seconds.
+// 0 disables proactive pre-acquisition (no hardcoded default VM lifetime).
+func ParsePreAcquireAfter(raw string) (int, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" || s == "0" || s == "0s" || s == "0m" || s == "0h" {
+		return 0, nil
+	}
+	if n, err := strconv.Atoi(s); err == nil {
+		if n < 0 {
+			return 0, fmt.Errorf("--pre-acquire-after must be >= 0 (got %q)", raw)
+		}
+		return n, nil
+	}
+	d, err := time.ParseDuration(s)
+	if err != nil {
+		return 0, fmt.Errorf("invalid --pre-acquire-after %q (use e.g. 22h, 23h30m, 45m, or 0 to disable): %w", raw, err)
+	}
+	if d < 0 {
+		return 0, fmt.Errorf("--pre-acquire-after must be >= 0 (got %q)", raw)
+	}
+	if d > 0 && d < time.Second {
+		return 0, fmt.Errorf("--pre-acquire-after must be at least 1s or 0 to disable (got %q)", raw)
+	}
+	return int(d.Seconds()), nil
+}
+
+// ParsePreAcquireCutover validates --pre-acquire-cutover ("immediate" or "on-job-end").
+func ParsePreAcquireCutover(raw string) (string, error) {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	switch s {
+	case "", CutoverImmediate:
+		return CutoverImmediate, nil
+	case CutoverOnJobEnd:
+		return CutoverOnJobEnd, nil
+	default:
+		return "", fmt.Errorf("invalid --pre-acquire-cutover %q (expected %q or %q)", raw, CutoverImmediate, CutoverOnJobEnd)
+	}
+}
+
+// ParseRotateGrace parses --rotate-grace (e.g. "60s", "2m") into positive seconds.
+func ParseRotateGrace(raw string) (int, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return DefaultGraceTimeoutSec, nil
+	}
+	if n, err := strconv.Atoi(s); err == nil {
+		if n <= 0 {
+			return 0, fmt.Errorf("--rotate-grace must be >= 1s (got %q)", raw)
+		}
+		return n, nil
+	}
+	d, err := time.ParseDuration(s)
+	if err != nil {
+		return 0, fmt.Errorf("invalid --rotate-grace %q (use e.g. 60s, 2m): %w", raw, err)
+	}
+	if d < time.Second {
+		return 0, fmt.Errorf("--rotate-grace must be >= 1s (got %q)", raw)
+	}
+	return int(d.Seconds()), nil
+}
+
 // FormatDurationSec formats seconds into a compact human-readable duration (e.g. "30m", "1h15m", "45s").
 func FormatDurationSec(sec int) string {
 	if sec <= 0 {
@@ -70,26 +131,29 @@ func FormatJobLogName(seq int) string {
 
 // JobSpec describes a queued or hot-swapped job to run on an acquired Colab VM.
 type JobSpec struct {
-	ID              string   `json:"id"`
-	Name            string   `json:"name,omitempty"`
-	Cmd             string   `json:"cmd"`
-	Setup           string   `json:"setup,omitempty"`
-	NoSetup         bool     `json:"no_setup,omitempty"`
-	RerunSetup      bool     `json:"rerun_setup,omitempty"`
-	LocalDir        string   `json:"local_dir,omitempty"`
-	GitRepo         string   `json:"git_repo,omitempty"`
-	GitRef          string   `json:"git_ref,omitempty"`
-	GitCommit       string   `json:"git_commit,omitempty"`
-	ArchivePath     string   `json:"archive_path,omitempty"`
-	Excludes        []string `json:"excludes,omitempty"`
-	NoDriveSync     *bool    `json:"no_drive_sync,omitempty"`
-	RetryNonZero    *bool    `json:"retry_nonzero,omitempty"`
-	ContinueOnError *bool    `json:"continue_on_error,omitempty"`
-	MinVRAMGB       float64  `json:"min_vram_gb,omitempty"`
-	GPU             string   `json:"gpu,omitempty"`
-	IdleTimeoutSec  *int     `json:"idle_timeout_sec,omitempty"`
-	AllowLongIdle   bool     `json:"allow_long_idle,omitempty"`
-	CreatedAt       string   `json:"created_at"`
+	ID                 string   `json:"id"`
+	Name               string   `json:"name,omitempty"`
+	Cmd                string   `json:"cmd"`
+	Setup              string   `json:"setup,omitempty"`
+	NoSetup            bool     `json:"no_setup,omitempty"`
+	RerunSetup         bool     `json:"rerun_setup,omitempty"`
+	LocalDir           string   `json:"local_dir,omitempty"`
+	GitRepo            string   `json:"git_repo,omitempty"`
+	GitRef             string   `json:"git_ref,omitempty"`
+	GitCommit          string   `json:"git_commit,omitempty"`
+	ArchivePath        string   `json:"archive_path,omitempty"`
+	Excludes           []string `json:"excludes,omitempty"`
+	NoDriveSync        *bool    `json:"no_drive_sync,omitempty"`
+	RetryNonZero       *bool    `json:"retry_nonzero,omitempty"`
+	ContinueOnError    *bool    `json:"continue_on_error,omitempty"`
+	MinVRAMGB          float64  `json:"min_vram_gb,omitempty"`
+	GPU                string   `json:"gpu,omitempty"`
+	IdleTimeoutSec     *int     `json:"idle_timeout_sec,omitempty"`
+	AllowLongIdle      bool     `json:"allow_long_idle,omitempty"`
+	PreAcquireAfterSec *int     `json:"pre_acquire_after_sec,omitempty"`
+	PreAcquireCutover  string   `json:"pre_acquire_cutover,omitempty"`
+	RotateGraceSec     *int     `json:"rotate_grace_sec,omitempty"`
+	CreatedAt          string   `json:"created_at"`
 }
 
 // QueueState persists the sequential job queue for a session in queue.json.
@@ -107,6 +171,7 @@ const (
 	ActionSubmit      ControlAction = "submit"
 	ActionReplace     ControlAction = "replace"
 	ActionCancel      ControlAction = "cancel"
+	ActionRotate      ControlAction = "rotate"
 	ActionHold        ControlAction = "hold"
 	ActionResumeQueue ControlAction = "resume_queue"
 	ActionWake        ControlAction = "wake"
@@ -114,18 +179,21 @@ const (
 
 // ControlCommand is an atomic request dropped into commands/ for the single live watchdog.
 type ControlCommand struct {
-	ID             string        `json:"id"`
-	Action         ControlAction `json:"action"`
-	Job            *JobSpec      `json:"job,omitempty"`
-	NoSync         bool          `json:"no_sync,omitempty"`
-	Force          bool          `json:"force,omitempty"`
-	GraceSec       int           `json:"grace_sec,omitempty"`
-	ClearQueue     bool          `json:"clear_queue,omitempty"`
-	AdvanceNext    bool          `json:"advance_next,omitempty"`
-	IdleTimeoutSec *int          `json:"idle_timeout_sec,omitempty"`
-	AllowLongIdle  bool          `json:"allow_long_idle,omitempty"`
-	CreatedAt      string        `json:"created_at"`
-	FileName       string        `json:"-"` // populated by ListCommands
+	ID                 string        `json:"id"`
+	Action             ControlAction `json:"action"`
+	Job                *JobSpec      `json:"job,omitempty"`
+	NoSync             bool          `json:"no_sync,omitempty"`
+	Force              bool          `json:"force,omitempty"`
+	GraceSec           int           `json:"grace_sec,omitempty"`
+	ClearQueue         bool          `json:"clear_queue,omitempty"`
+	AdvanceNext        bool          `json:"advance_next,omitempty"`
+	IdleTimeoutSec     *int          `json:"idle_timeout_sec,omitempty"`
+	AllowLongIdle      bool          `json:"allow_long_idle,omitempty"`
+	PreAcquireAfterSec *int          `json:"pre_acquire_after_sec,omitempty"`
+	PreAcquireCutover  string        `json:"pre_acquire_cutover,omitempty"`
+	RotateGraceSec     *int          `json:"rotate_grace_sec,omitempty"`
+	CreatedAt          string        `json:"created_at"`
+	FileName           string        `json:"-"` // populated by ListCommands
 }
 
 // ControlAck is written by the watchdog to acks/<id>.json after handling a ControlCommand.

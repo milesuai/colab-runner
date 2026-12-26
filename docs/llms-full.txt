@@ -210,6 +210,9 @@ Provision (or attach to) a Colab VM, upload code, restore workdir from Drive, ru
 | `--continue-on-error` | `false` | Continue running subsequent queued jobs even if a job exits non-zero (default: fail-stop & pause queue) |
 | `--idle-timeout` | `0` *(or `$COLAB_IDLE_TIMEOUT`)* | Keep VM warm with active heartbeats after job exits (zero or non-zero) until TTL (e.g. `20m`, `30m`, `1h`), then auto-stop to `0.00/hr`. Values `> 60m` require `--allow-long-idle`. |
 | `--allow-long-idle` | `false` | Confirm allowing `--idle-timeout > 60m` |
+| `--pre-acquire-after` | `0` *(disabled)* | Start non-disruptive background standby VM acquisition once primary `vm_acquired_at` age reaches this duration (e.g. `22h`, `23h`). Disabled by default (`0`); no hardcoded VM lifetime. |
+| `--pre-acquire-cutover` | `immediate` | Cutover policy once standby is pre-bootstrapped: `immediate` (graceful `SIGTERM` + final Drive sync + stop old primary + delta restore & resume on standby to end double-CU overlap immediately) or `on-job-end` (keep standby warm with dual heartbeats until current job exits or primary disconnects). |
+| `--rotate-grace` | `60s` | Graceful `SIGTERM` checkpoint wait on the old primary VM before `SIGKILL` during proactive cutover (e.g. `60s`, `2m`). |
 | `--replace` | `false` | If a job is already running on this session, gracefully stop & replace it on the same VM |
 | `--attach-if-running` | `false` | If no local watchdog is running but remote `tmux job` is alive, attach seamlessly without interrupting it |
 | `--enqueue` | `false` | If a job is already running on this session, append this job to the sequential queue |
@@ -259,11 +262,13 @@ Run multi-stage pipelines sequentially on the exact same acquired GPU VM:
 - `queue resume -s <session>` — unpauses a fail-stopped queue and immediately launches the next job if idle.
 - **Fail-stop safety:** If a job exits non-zero, the queue pauses automatically (unless `--continue-on-error`) and holds the VM warm for the full configured `--idle-timeout` so you can inspect or hot-replace on the same GPU (or stops immediately if `--idle-timeout 0`).
 
-### `colab-runner hold -s <session> --idle-timeout <dur> | --release`
-Set or extend the warm-idle hold timeout on a live session (e.g. `colab-runner hold -s exp --idle-timeout 30m`), or pass `--release` (`--idle-timeout 0`) to stop holding and immediately terminate if idle.
+### `colab-runner hold -s <session> [--idle-timeout <dur> | --release] [--pre-acquire-after <dur>] [--pre-acquire-cutover immediate|on-job-end] [--rotate-grace <dur>]`
+Live-update warm-idle hold and/or proactive VM pre-acquisition settings on a running session without interrupting training:
+- `colab-runner hold -s exp --idle-timeout 30m` — set or extend warm-idle hold (`--release` sets `0` and stops immediately if idle).
+- `colab-runner hold -s exp --pre-acquire-after 22h --pre-acquire-cutover immediate --rotate-grace 90s` — enable or tune proactive standby VM rotation live (`--pre-acquire-after 0` disables rotation and immediately stops any active standby VM).
 
 ### `colab-runner status -s <session> [--cached]`
-Shows local watchdog PID, `vm_state` (`running` / `idle` / `replacing` / `cancelling` / `stopping` / `stopped`), active transition progress, GPU/VRAM, remote `/content` NVMe disk usage/free space (with low-disk warnings), live CU burn rate, current/last job, idle TTL countdown, pending queue count/pause state, heartbeat/last sync, Colab backend assignment, remote `tmux` health, and the last 10 lines of the active per-job log. Coordinates locally via per-session `exec.lock` and falls back to the watchdog's cached probe snapshot if the kernel is busy (or pass `--cached` / `--local` for instant offline output).
+Shows local watchdog PID, `vm_state` (`running` / `idle` / `replacing` / `cancelling` / `rotating` / `stopping` / `stopped`), `VM Age` (`vm_acquired_at` + completed rotations), proactive `Pre-Acquire` config & countdown, `Standby VM` status (state, GPU/VRAM, age, heartbeat, double-CU overlap notice), active transition progress, GPU/VRAM, remote `/content` NVMe disk usage/free space (with low-disk warnings), live CU burn rate, current/last job, idle TTL countdown, pending queue count/pause state, heartbeat/last sync, Colab backend assignment, remote `tmux` health, and the last 10 lines of the active per-job log. Coordinates locally via per-session `exec.lock` and falls back to the watchdog's cached probe snapshot if the kernel is busy (or pass `--cached` / `--local` for instant offline output).
 
 ### `colab-runner logs -s <session> [-n 50] [-f] [--cached] [--job <id|file>] [--list-jobs] [--watchdog] [--last-error]`
 - Default: fetches the active per-job log (`.colab-runner/current.log`, falling back to legacy `.colab-runner/job.log`) with per-session `exec.lock` coordination, transient websocket retry, and automatic fallback to the watchdog's cached log tail if the kernel is busy. Pass `-f` to poll every 5 s (resilient to transient blips).

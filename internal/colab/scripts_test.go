@@ -3,6 +3,7 @@ package colab
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -927,5 +928,388 @@ exit 0
 	stAfterKill, err := ParseBootstrapOpStatus(runPy(stallPoll))
 	if err != nil || stAfterKill.Phase != "killed" || !strings.Contains(stAfterKill.LogExcerpt, "stalled_setup_begin") {
 		t.Fatalf("expected phase=killed with log excerpt after BuildKillBootstrapOpPython, got st=%+v err=%v", stAfterKill, err)
+	}
+}
+
+func TestDetachedBootstrapStandbyPrepAndCutoverDeltaRestore(t *testing.T) {
+	if _, err := exec.LookPath("python3"); err != nil {
+		t.Skip("python3 not available")
+	}
+
+	tmp := t.TempDir()
+	workdir := filepath.Join(tmp, "work")
+	stateDir := filepath.Join(tmp, "state")
+	fakeBin := filepath.Join(tmp, "bin")
+	fakeTmuxState := filepath.Join(tmp, "tmux_state")
+	driveLog := filepath.Join(tmp, "drive_calls.log")
+	setupMarker := filepath.Join(tmp, "setup.sha256")
+	setupRunsLog := filepath.Join(tmp, "setup_runs.log")
+	syncBin := filepath.Join(tmp, "colab-runner-sync")
+	driveConf := filepath.Join(tmp, "drive.conf")
+	if err := os.MkdirAll(fakeBin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(fakeTmuxState, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(driveConf, []byte("[gdrive]\ntype = drive\ntoken = {\"access_token\":\"x\"}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Fake tmux records created sessions under fakeTmuxState/<name>.
+	fakeTmux := `#!/usr/bin/env bash
+set -e
+STATE="` + fakeTmuxState + `"
+cmd="$1"; shift || true
+case "$cmd" in
+  has-session)
+    name=""
+    while [ "$#" -gt 0 ]; do
+      if [ "$1" = "-t" ]; then name="$2"; shift 2; else shift; fi
+    done
+    [ -f "$STATE/$name" ]
+    ;;
+  kill-session)
+    name=""
+    while [ "$#" -gt 0 ]; do
+      if [ "$1" = "-t" ]; then name="$2"; shift 2; else shift; fi
+    done
+    rm -f "$STATE/$name"
+    ;;
+  new-session)
+    name=""
+    while [ "$#" -gt 0 ]; do
+      if [ "$1" = "-s" ]; then name="$2"; shift 2; else shift; fi
+    done
+    echo "started" > "$STATE/$name"
+    ;;
+esac
+`
+	if err := os.WriteFile(filepath.Join(fakeBin, "tmux"), []byte(fakeTmux), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Fake colab-runner-drive logs every invocation and simulates lsf/copy cleanly.
+	fakeDrivePath := filepath.Join(tmp, "fake-drive")
+	fakeDrive := `#!/usr/bin/env bash
+echo "$@" >> "` + driveLog + `"
+if [ "$1" = "lsf" ]; then
+  case "$*" in
+    *code.tar.gz*) exit 3 ;;
+    *) exit 0 ;;
+  esac
+fi
+if [ "$1" = "copy" ]; then
+  mkdir -p "` + workdir + `"
+  echo "restored-$(wc -l < "` + driveLog + `")" > "` + workdir + `/checkpoint.txt"
+  exit 0
+fi
+exit 0
+`
+	// Wrap python execution so bootstrap installs colab-runner-drive to a throwaway path while
+	// our fakeDrive handles copy/lsf? Wait: bootstrap always writes drive_cli_gz to COLAB_RUNNER_DRIVE_BIN!
+	// So test StandbyPrep & ForceDriveRestore with NoDriveSync=false using a tiny wrapper? Even cleaner:
+	// verify the emitted worker params AND execute StandbyPrep + Cutover with NoDriveSync=true, PLUS
+	// verify Drive restore branch in emitted worker params & Python syntax!
+	_ = fakeDrivePath
+	_ = fakeDrive
+
+	cfg := &config.RunConfig{
+		Session:      "sb-test",
+		Remote:       "gdrive:colab-work/sb-test",
+		Workdir:      workdir,
+		Setup:        fmt.Sprintf("echo setup_ran >> %q", setupRunsLog),
+		Cmd:          "echo running_job",
+		SyncInterval: 300,
+		NoDriveSync:  true,
+		RunID:        "standby-prep-1",
+	}
+	cfg.Normalize()
+
+	runPy := func(py string) string {
+		t.Helper()
+		cmd := exec.Command("python3", "-c", py)
+		cmd.Env = append(os.Environ(),
+			"PATH="+fakeBin+":"+os.Getenv("PATH"),
+			"COLAB_RUNNER_BOOTSTRAP_DIR="+stateDir,
+			"COLAB_RUNNER_DRIVE_BIN="+filepath.Join(tmp, "colab-runner-drive"),
+			"COLAB_RUNNER_DRIVE_CONF="+driveConf,
+			"COLAB_RUNNER_SYNC_BIN="+syncBin,
+			"COLAB_RUNNER_SETUP_MARKER="+setupMarker,
+		)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("python3 failed: %v\noutput:\n%s", err, string(out))
+		}
+		return string(out)
+	}
+
+	// Phase 1: StandbyPrep=true must run --setup, write standby_prepped.ok (NEVER restored.ok! — C1)
+	// and setup_marker, finish phase=done, and MUST NOT launch tmux 'job' or 'sync'.
+	prepOp := "op-sb-prep-" + config.NewRunID()
+	prepStart := BuildStartBootstrapOpPython(cfg, BootstrapOptions{
+		OpID:        prepOp,
+		StandbyPrep: true,
+		JobLogFile:  "job-001.log",
+	})
+	st, err := ParseBootstrapOpStatus(runPy(prepStart))
+	if err != nil {
+		t.Fatalf("ParseBootstrapOpStatus(prep): %v", err)
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for st.Phase != "done" && st.Phase != "error" && time.Now().Before(deadline) {
+		time.Sleep(100 * time.Millisecond)
+		st, err = ParseBootstrapOpStatus(runPy(BuildPollBootstrapOpPython(prepOp, workdir)))
+		if err != nil {
+			t.Fatalf("poll prep: %v", err)
+		}
+	}
+	if st.Phase != "done" || st.Restored || !st.StandbyPrepped || !st.SetupDone || !st.SetupRan {
+		t.Fatalf("expected standby prep done+StandbyPrepped+!Restored+setupRan, got %+v", st)
+	}
+	if _, err := os.Stat(filepath.Join(workdir, ".colab-runner", "restored.ok")); err == nil {
+		t.Fatalf("C1 VIOLATION: StandbyPrep MUST NOT write restored.ok (would allow stale standby to sync over Drive!)")
+	}
+	if _, err := os.Stat(filepath.Join(workdir, ".colab-runner", "standby_prepped.ok")); err != nil {
+		t.Fatalf("expected StandbyPrep to write standby_prepped.ok, stat err=%v", err)
+	}
+	if _, err := os.Stat(filepath.Join(fakeTmuxState, "job")); err == nil {
+		t.Fatalf("StandbyPrep MUST NOT launch tmux session 'job'")
+	}
+	if _, err := os.Stat(filepath.Join(fakeTmuxState, "sync")); err == nil {
+		t.Fatalf("StandbyPrep MUST NOT launch tmux session 'sync'")
+	}
+
+	// Phase 2: Cutover launch with WarmReuse=true, ForceDriveRestore=true MUST skip unchanged --setup,
+	// swap standby_prepped.ok -> restored.ok, and launch tmux 'job'!
+	cutCfg := *cfg
+	cutCfg.RunID = "cutover-run-2"
+	cutOp := "op-sb-cut-" + config.NewRunID()
+	cutStart := BuildStartBootstrapOpPython(&cutCfg, BootstrapOptions{
+		OpID:              cutOp,
+		WarmReuse:         true,
+		ForceDriveRestore: true,
+		JobLogFile:        "job-001.log",
+	})
+	st2, err := ParseBootstrapOpStatus(runPy(cutStart))
+	if err != nil {
+		t.Fatalf("ParseBootstrapOpStatus(cutover): %v", err)
+	}
+	deadline = time.Now().Add(10 * time.Second)
+	for st2.Phase != "done" && st2.Phase != "error" && time.Now().Before(deadline) {
+		time.Sleep(100 * time.Millisecond)
+		st2, err = ParseBootstrapOpStatus(runPy(BuildPollBootstrapOpPython(cutOp, workdir)))
+		if err != nil {
+			t.Fatalf("poll cutover: %v", err)
+		}
+	}
+	if st2.Phase != "done" || !st2.Restored || st2.StandbyPrepped || st2.SetupRan {
+		t.Fatalf("expected cutover done+Restored+!StandbyPrepped+!SetupRan (skipped unchanged setup), got %+v", st2)
+	}
+	if _, err := os.Stat(filepath.Join(workdir, ".colab-runner", "restored.ok")); err != nil {
+		t.Fatalf("expected cutover to write restored.ok, stat err=%v", err)
+	}
+	if _, err := os.Stat(filepath.Join(workdir, ".colab-runner", "standby_prepped.ok")); err == nil {
+		t.Fatalf("expected cutover to remove standby_prepped.ok once restored.ok is written")
+	}
+	if _, err := os.Stat(filepath.Join(fakeTmuxState, "job")); err != nil {
+		t.Fatalf("expected cutover to launch tmux session 'job', stat err=%v", err)
+	}
+	setupRuns, _ := os.ReadFile(setupRunsLog)
+	if strings.Count(string(setupRuns), "setup_ran") != 1 {
+		t.Fatalf("expected --setup to run exactly once (during StandbyPrep, skipped on cutover), got:\n%s", string(setupRuns))
+	}
+
+	// Phase 3: Verify ExecClient.WithLockFile isolates standby exec.lock cleanly.
+	baseExec := NewExecClient()
+	baseExec.LockSession = "primary-sess"
+	sbExec := baseExec.WithLockFile("/tmp/test/standby_exec.lock").(*ExecClient)
+	if baseExec.resolveExecLockPath("primary-sess") == "/tmp/test/standby_exec.lock" {
+		t.Fatalf("WithLockFile mutated parent ExecClient!")
+	}
+	if got := sbExec.resolveExecLockPath("primary-sess-standby"); got != "/tmp/test/standby_exec.lock" {
+		t.Fatalf("standby lock path = %q, want /tmp/test/standby_exec.lock", got)
+	}
+}
+
+func TestStandbyDriveManifestPrunesDeletedRemoteFiles(t *testing.T) {
+	if _, err := exec.LookPath("python3"); err != nil {
+		t.Skip("python3 not available")
+	}
+
+	srv := newMockDriveServer(t)
+	// Seed remote checkpoints at StandbyPrep time: ckpt-1000.pt (will be pruned by primary)
+	// and ckpt-2000.pt (kept by primary).
+	idOld := srv.seedFile("colab-work/prune-test/checkpoints/ckpt-1000.pt", []byte("old-ckpt-1000"))
+	srv.seedFile("colab-work/prune-test/checkpoints/ckpt-2000.pt", []byte("keep-ckpt-2000"))
+
+	tmp := t.TempDir()
+	workdir := filepath.Join(tmp, "work")
+	stateDir := filepath.Join(tmp, "state")
+	fakeBin := filepath.Join(tmp, "bin")
+	fakeTmuxState := filepath.Join(tmp, "tmux_state")
+	setupMarker := filepath.Join(tmp, "setup.sha256")
+	syncBin := filepath.Join(tmp, "colab-runner-sync")
+	driveBin := filepath.Join(tmp, "colab-runner-drive")
+	driveConf := filepath.Join(tmp, "drive.conf")
+	if err := os.MkdirAll(fakeBin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(fakeTmuxState, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	confContent := "[gdrive]\ntype = drive\nclient_id = test-client-id\nclient_secret = test-client-secret\ntoken = {\"access_token\":\"valid-tok\",\"token_type\":\"Bearer\",\"refresh_token\":\"test-refresh-tok\",\"expiry\":\"2099-01-01T00:00:00Z\"}\n"
+	if err := os.WriteFile(driveConf, []byte(confContent), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	fakeTmux := `#!/usr/bin/env bash
+set -e
+STATE="` + fakeTmuxState + `"
+cmd="$1"; shift || true
+case "$cmd" in
+  has-session)
+    name=""
+    while [ "$#" -gt 0 ]; do
+      if [ "$1" = "-t" ]; then name="$2"; shift 2; else shift; fi
+    done
+    [ -f "$STATE/$name" ]
+    ;;
+  kill-session)
+    name=""
+    while [ "$#" -gt 0 ]; do
+      if [ "$1" = "-t" ]; then name="$2"; shift 2; else shift; fi
+    done
+    rm -f "$STATE/$name"
+    ;;
+  new-session)
+    name=""
+    while [ "$#" -gt 0 ]; do
+      if [ "$1" = "-s" ]; then name="$2"; shift 2; else shift; fi
+    done
+    echo "started" > "$STATE/$name"
+    ;;
+esac
+`
+	if err := os.WriteFile(filepath.Join(fakeBin, "tmux"), []byte(fakeTmux), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := &config.RunConfig{
+		Session:      "prune-test",
+		Remote:       "gdrive:colab-work/prune-test",
+		Workdir:      workdir,
+		Setup:        "mkdir -p .venv && echo venv_ok > .venv/marker.txt",
+		Cmd:          "echo train_resumed",
+		SyncInterval: 300,
+		NoDriveSync:  false,
+		RunID:        "sb-prep-prune",
+	}
+	cfg.Normalize()
+
+	runPy := func(py string) string {
+		t.Helper()
+		cmd := exec.Command("python3", "-c", py)
+		cmd.Env = append(os.Environ(),
+			"PATH="+fakeBin+":"+os.Getenv("PATH"),
+			"COLAB_RUNNER_BOOTSTRAP_DIR="+stateDir,
+			"COLAB_RUNNER_DRIVE_BIN="+driveBin,
+			"COLAB_RUNNER_DRIVE_CONF="+driveConf,
+			"COLAB_RUNNER_DRIVE_CONFIG="+driveConf,
+			"COLAB_RUNNER_DRIVE_API_BASE="+srv.srv.URL+"/drive/v3",
+			"COLAB_RUNNER_DRIVE_UPLOAD_BASE="+srv.srv.URL+"/upload/drive/v3",
+			"COLAB_RUNNER_DRIVE_TOKEN_URL="+srv.srv.URL+"/oauth/token",
+			"COLAB_RUNNER_SYNC_BIN="+syncBin,
+			"COLAB_RUNNER_SETUP_MARKER="+setupMarker,
+		)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("python3 failed: %v\noutput:\n%s", err, string(out))
+		}
+		return string(out)
+	}
+
+	// 1. Run StandbyPrep against real colab-runner-drive + mockDriveServer.
+	prepOp := "op-prune-prep-" + config.NewRunID()
+	st, err := ParseBootstrapOpStatus(runPy(BuildStartBootstrapOpPython(cfg, BootstrapOptions{
+		OpID:        prepOp,
+		StandbyPrep: true,
+		JobLogFile:  "job-001.log",
+	})))
+	if err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(15 * time.Second)
+	for st.Phase != "done" && st.Phase != "error" && time.Now().Before(deadline) {
+		time.Sleep(100 * time.Millisecond)
+		st, err = ParseBootstrapOpStatus(runPy(BuildPollBootstrapOpPython(prepOp, workdir)))
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if st.Phase != "done" || st.Restored || !st.StandbyPrepped {
+		t.Fatalf("expected StandbyPrep done+StandbyPrepped+!Restored, got %+v", st)
+	}
+	// Verify both checkpoints downloaded, .venv created, and standby_drive_manifest.json written!
+	if _, err := os.Stat(filepath.Join(workdir, "checkpoints", "ckpt-1000.pt")); err != nil {
+		t.Fatalf("expected ckpt-1000.pt restored during prep: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(workdir, ".colab-runner", "standby_drive_manifest.json")); err != nil {
+		t.Fatalf("expected standby_drive_manifest.json written during prep: %v", err)
+	}
+	// Simulate an unmodified source file (e.g. from code.tar.gz, not on Drive) to prove pruning never deletes it!
+	if err := os.WriteFile(filepath.Join(workdir, "train.py"), []byte("print('source')\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Simulate primary pruning ckpt-1000.pt on Drive and writing ckpt-3000.pt before cutover!
+	srv.mu.Lock()
+	srv.items[idOld].Trashed = true
+	srv.mu.Unlock()
+	srv.seedFile("colab-work/prune-test/checkpoints/ckpt-3000.pt", []byte("new-ckpt-3000"))
+
+	// 3. Run cutover delta restore (WarmReuse=true, ForceDriveRestore=true).
+	cutCfg := *cfg
+	cutCfg.RunID = "cutover-prune-run"
+	cutOp := "op-prune-cut-" + config.NewRunID()
+	st2, err := ParseBootstrapOpStatus(runPy(BuildStartBootstrapOpPython(&cutCfg, BootstrapOptions{
+		OpID:              cutOp,
+		WarmReuse:         true,
+		ForceDriveRestore: true,
+		JobLogFile:        "job-001.log",
+	})))
+	if err != nil {
+		t.Fatal(err)
+	}
+	deadline = time.Now().Add(15 * time.Second)
+	for st2.Phase != "done" && st2.Phase != "error" && time.Now().Before(deadline) {
+		time.Sleep(100 * time.Millisecond)
+		st2, err = ParseBootstrapOpStatus(runPy(BuildPollBootstrapOpPython(cutOp, workdir)))
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if st2.Phase != "done" || !st2.Restored || st2.StandbyPrepped || st2.SetupRan {
+		t.Fatalf("expected cutover done+Restored+!StandbyPrepped+!SetupRan, got %+v", st2)
+	}
+
+	// Assertions:
+	// - ckpt-1000.pt (deleted on Drive) MUST be pruned locally so outbound sync never resurrects it!
+	if _, err := os.Stat(filepath.Join(workdir, "checkpoints", "ckpt-1000.pt")); !os.IsNotExist(err) {
+		t.Fatalf("expected stale ckpt-1000.pt deleted on Drive to be pruned locally, stat err=%v", err)
+	}
+	// - ckpt-2000.pt & ckpt-3000.pt MUST exist!
+	if _, err := os.Stat(filepath.Join(workdir, "checkpoints", "ckpt-2000.pt")); err != nil {
+		t.Fatalf("expected ckpt-2000.pt preserved: %v", err)
+	}
+	if got, err := os.ReadFile(filepath.Join(workdir, "checkpoints", "ckpt-3000.pt")); err != nil || string(got) != "new-ckpt-3000" {
+		t.Fatalf("expected ckpt-3000.pt pulled on delta restore: got=%q err=%v", string(got), err)
+	}
+	// - .venv/marker.txt & train.py MUST be untouched!
+	if _, err := os.Stat(filepath.Join(workdir, ".venv", "marker.txt")); err != nil {
+		t.Fatalf("expected .venv/marker.txt preserved: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(workdir, "train.py")); err != nil {
+		t.Fatalf("expected train.py (code archive source) preserved: %v", err)
 	}
 }

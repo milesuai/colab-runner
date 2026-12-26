@@ -51,6 +51,13 @@ type KernelRestarter interface {
 	RestartKernel(ctx context.Context, session string) CmdResult
 }
 
+// LockFileClientFactory is optionally implemented by Clients that support binding
+// per-VM exec serialization locks to an explicit lock file path (used so a standby VM
+// never contends with the live primary VM's exec.lock).
+type LockFileClientFactory interface {
+	WithLockFile(lockFile string) Client
+}
+
 // ExecClient invokes the real `colab` and `rclone` binaries on PATH.
 type ExecClient struct {
 	RequestTimeout int
@@ -58,6 +65,7 @@ type ExecClient struct {
 	RetryBackoff   int
 	StateRoot      string        // per-session lock directory root (default ~/.local/state/colab-runner; empty disables locking)
 	LockSession    string        // optional logical session dir name for exec.lock (defaults to the target colab session)
+	LockFile       string        // optional explicit exec lock path (overrides StateRoot/LockSession/exec.lock)
 	LockWait       time.Duration // max time to wait for per-session exec.lock before returning ErrExecLockBusy
 	Account        AccountConfig // optional Colab account credential & sessions.json isolation
 }
@@ -66,6 +74,13 @@ type ExecClient struct {
 func (c *ExecClient) WithAccount(acct AccountConfig) *ExecClient {
 	cp := *c
 	cp.Account = acct
+	return &cp
+}
+
+// WithLockFile returns a shallow copy of ExecClient whose exec/restart-kernel lock uses lockFile.
+func (c *ExecClient) WithLockFile(lockFile string) Client {
+	cp := *c
+	cp.LockFile = lockFile
 	return &cp
 }
 
@@ -364,13 +379,22 @@ func (c *ExecClient) Upload(ctx context.Context, session, localPath, remotePath 
 	return c.runColab(ctx, 2*time.Minute, "", "upload", "-s", session, localPath, remotePath)
 }
 
-func (c *ExecClient) ExecPython(ctx context.Context, session, code string, kernelTimeoutSec int) CmdResult {
+func (c *ExecClient) resolveExecLockPath(session string) string {
+	if strings.TrimSpace(c.LockFile) != "" {
+		return c.LockFile
+	}
 	lockSess := c.LockSession
 	if lockSess == "" {
 		lockSess = session
 	}
 	if c.StateRoot != "" && lockSess != "" {
-		lockPath := filepath.Join(c.StateRoot, lockSess, "exec.lock")
+		return filepath.Join(c.StateRoot, lockSess, "exec.lock")
+	}
+	return ""
+}
+
+func (c *ExecClient) ExecPython(ctx context.Context, session, code string, kernelTimeoutSec int) CmdResult {
+	if lockPath := c.resolveExecLockPath(session); lockPath != "" {
 		wait := c.LockWait
 		if wait <= 0 {
 			wait = 45 * time.Second
@@ -389,12 +413,7 @@ func (c *ExecClient) ExecPython(ctx context.Context, session, code string, kerne
 }
 
 func (c *ExecClient) RestartKernel(ctx context.Context, session string) CmdResult {
-	lockSess := c.LockSession
-	if lockSess == "" {
-		lockSess = session
-	}
-	if c.StateRoot != "" && lockSess != "" {
-		lockPath := filepath.Join(c.StateRoot, lockSess, "exec.lock")
+	if lockPath := c.resolveExecLockPath(session); lockPath != "" {
 		wait := c.LockWait
 		if wait <= 0 {
 			wait = 45 * time.Second

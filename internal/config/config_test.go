@@ -558,3 +558,85 @@ func TestBootstrapStallTimeoutNormalization(t *testing.T) {
 		t.Fatalf("disabled stall timeout = (%d, %v), want (0, true)", disabled.BootstrapStallTimeoutSec, disabled.BootstrapStallTimeoutDisabled)
 	}
 }
+
+func TestPreAcquireParsersAndDefaults(t *testing.T) {
+	// Zero hardcoded VM lifetime: disabled by default!
+	cfg := &RunConfig{Session: "s-pre", Cmd: "echo ok"}
+	cfg.Normalize()
+	if cfg.PreAcquireAfterSec != 0 {
+		t.Fatalf("default PreAcquireAfterSec = %d, want 0 (disabled by default)", cfg.PreAcquireAfterSec)
+	}
+	if cfg.EffectivePreAcquireCutover() != CutoverImmediate {
+		t.Fatalf("default cutover = %q, want %q", cfg.EffectivePreAcquireCutover(), CutoverImmediate)
+	}
+	if cfg.EffectiveRotateGraceSec() != DefaultGraceTimeoutSec {
+		t.Fatalf("default rotate grace = %d, want %d", cfg.EffectiveRotateGraceSec(), DefaultGraceTimeoutSec)
+	}
+
+	// ParsePreAcquireAfter valid inputs
+	for _, tc := range []struct {
+		in   string
+		want int
+	}{
+		{"", 0},
+		{"0", 0},
+		{"0s", 0},
+		{"0h", 0},
+		{"22h", 22 * 3600},
+		{"23h30m", 23*3600 + 30*60},
+		{"90m", 5400},
+		{"3600", 3600},
+	} {
+		got, err := ParsePreAcquireAfter(tc.in)
+		if err != nil {
+			t.Fatalf("ParsePreAcquireAfter(%q) unexpected error: %v", tc.in, err)
+		}
+		if got != tc.want {
+			t.Fatalf("ParsePreAcquireAfter(%q) = %d, want %d", tc.in, got, tc.want)
+		}
+	}
+	for _, bad := range []string{"-5m", "-1", "500ms", "bogus"} {
+		if _, err := ParsePreAcquireAfter(bad); err == nil {
+			t.Fatalf("ParsePreAcquireAfter(%q) expected error, got nil", bad)
+		}
+	}
+
+	// ParsePreAcquireCutover
+	for _, tc := range []struct {
+		in   string
+		want string
+	}{
+		{"", CutoverImmediate},
+		{"immediate", CutoverImmediate},
+		{"IMMEDIATE", CutoverImmediate},
+		{"on-job-end", CutoverOnJobEnd},
+		{"ON-JOB-END", CutoverOnJobEnd},
+	} {
+		got, err := ParsePreAcquireCutover(tc.in)
+		if err != nil {
+			t.Fatalf("ParsePreAcquireCutover(%q) unexpected error: %v", tc.in, err)
+		}
+		if got != tc.want {
+			t.Fatalf("ParsePreAcquireCutover(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+	if _, err := ParsePreAcquireCutover("never"); err == nil {
+		t.Fatalf("ParsePreAcquireCutover(never) expected error")
+	}
+
+	// ParseRotateGrace
+	if got, err := ParseRotateGrace(""); err != nil || got != DefaultGraceTimeoutSec {
+		t.Fatalf("ParseRotateGrace('') = (%d, %v), want (%d, nil)", got, err, DefaultGraceTimeoutSec)
+	}
+	if got, err := ParseRotateGrace("90s"); err != nil || got != 90 {
+		t.Fatalf("ParseRotateGrace('90s') = (%d, %v), want (90, nil)", got, err)
+	}
+	if got, err := ParseRotateGrace("2m"); err != nil || got != 120 {
+		t.Fatalf("ParseRotateGrace('2m') = (%d, %v), want (120, nil)", got, err)
+	}
+	for _, bad := range []string{"0", "0s", "-10s", "500ms", "abc"} {
+		if _, err := ParseRotateGrace(bad); err == nil {
+			t.Fatalf("ParseRotateGrace(%q) expected error, got nil", bad)
+		}
+	}
+}

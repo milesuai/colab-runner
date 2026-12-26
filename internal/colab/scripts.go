@@ -11,20 +11,21 @@ import (
 
 // ProbeResult is returned by the lightweight remote health/heartbeat check over `colab exec`.
 type ProbeResult struct {
-	Heartbeat   bool    `json:"hb"`
-	JobAlive    bool    `json:"job_alive"`
-	SyncAlive   bool    `json:"sync_alive"`
-	Restored    bool    `json:"restored"`
-	SetupDone   bool    `json:"setup_done,omitempty"`
-	StatusRun   string  `json:"status_run_id"`
-	ExitCode    *int    `json:"exit_code"`
-	FinishedAt  string  `json:"finished_at"`
-	LastSync    string  `json:"last_sync"`
-	LogFile     string  `json:"log_file,omitempty"`
-	LogTail     string  `json:"log_tail"`
-	DiskTotalGB float64 `json:"disk_total_gb,omitempty"`
-	DiskUsedGB  float64 `json:"disk_used_gb,omitempty"`
-	DiskFreeGB  float64 `json:"disk_free_gb,omitempty"`
+	Heartbeat      bool    `json:"hb"`
+	JobAlive       bool    `json:"job_alive"`
+	SyncAlive      bool    `json:"sync_alive"`
+	Restored       bool    `json:"restored"`
+	StandbyPrepped bool    `json:"standby_prepped,omitempty"`
+	SetupDone      bool    `json:"setup_done,omitempty"`
+	StatusRun      string  `json:"status_run_id"`
+	ExitCode       *int    `json:"exit_code"`
+	FinishedAt     string  `json:"finished_at"`
+	LastSync       string  `json:"last_sync"`
+	LogFile        string  `json:"log_file,omitempty"`
+	LogTail        string  `json:"log_tail"`
+	DiskTotalGB    float64 `json:"disk_total_gb,omitempty"`
+	DiskUsedGB     float64 `json:"disk_used_gb,omitempty"`
+	DiskFreeGB     float64 `json:"disk_free_gb,omitempty"`
 }
 
 // StopOpOptions configures a non-blocking detached remote stop and/or Drive sync operation.
@@ -69,38 +70,41 @@ type BootstrapOptions struct {
 	WarmReuse          bool   // true when reusing an already-restored live VM
 	HasNewCode         bool   // true when a new code.tar.gz was uploaded for this job
 	RerunSetup         bool   // force running --setup even if unchanged on a warm VM
+	StandbyPrep        bool   // pre-bootstrap a standby VM (restore + setup + scripts + tmux install, WITHOUT starting tmux sync/job)
+	ForceDriveRestore  bool   // pull incremental Drive delta even when WarmReuse is true (e.g. standby cutover after primary final sync)
 	JobLogFile         string // e.g. "job-001.log" under .colab-runner/logs/ (empty => legacy job.log)
 }
 
 // BootstrapOpStatus is returned by BuildStartBootstrapOpPython and BuildPollBootstrapOpPython.
 type BootstrapOpStatus struct {
-	OpID          string  `json:"op_id"`
-	RunID         string  `json:"run_id,omitempty"`
-	LaunchedRunID string  `json:"launched_run_id,omitempty"`
-	PID           int     `json:"pid,omitempty"`
-	PGID          int     `json:"pgid,omitempty"`
-	Phase         string  `json:"phase"` // starting, drive_restore, unpack_code, write_scripts, setup, launch_tmux, done, error, killed
-	Detail        string  `json:"detail,omitempty"`
-	Error         string  `json:"error,omitempty"`
-	ExitCode      int     `json:"rc,omitempty"`
-	WarmReuse     bool    `json:"warm_reuse,omitempty"`
-	Restored      bool    `json:"restored,omitempty"`
-	SetupDone     bool    `json:"setup_done,omitempty"`
-	SetupRan      bool    `json:"setup_ran,omitempty"`
-	JobAlive      bool    `json:"job_alive"`
-	SyncAlive     bool    `json:"sync_alive"`
-	StartedAt     string  `json:"started_at,omitempty"`
-	UpdatedAt     string  `json:"updated_at,omitempty"`
-	FinishedAt    string  `json:"finished_at,omitempty"`
-	LogBytes      int64   `json:"log_bytes,omitempty"`
-	LogMtimeNS    int64   `json:"log_mtime_ns,omitempty"`
-	LogTail       string  `json:"log_tail,omitempty"`
-	LogExcerpt    string  `json:"log_excerpt,omitempty"`
-	ProcCPUTicks  int64   `json:"proc_cpu_ticks,omitempty"`
-	ProcIOBytes   int64   `json:"proc_io_bytes,omitempty"`
-	DiskTotalGB   float64 `json:"disk_total_gb,omitempty"`
-	DiskUsedGB    float64 `json:"disk_used_gb,omitempty"`
-	DiskFreeGB    float64 `json:"disk_free_gb,omitempty"`
+	OpID           string  `json:"op_id"`
+	RunID          string  `json:"run_id,omitempty"`
+	LaunchedRunID  string  `json:"launched_run_id,omitempty"`
+	PID            int     `json:"pid,omitempty"`
+	PGID           int     `json:"pgid,omitempty"`
+	Phase          string  `json:"phase"` // starting, drive_restore, unpack_code, write_scripts, setup, launch_tmux, done, error, killed
+	Detail         string  `json:"detail,omitempty"`
+	Error          string  `json:"error,omitempty"`
+	ExitCode       int     `json:"rc,omitempty"`
+	WarmReuse      bool    `json:"warm_reuse,omitempty"`
+	Restored       bool    `json:"restored,omitempty"`
+	StandbyPrepped bool    `json:"standby_prepped,omitempty"`
+	SetupDone      bool    `json:"setup_done,omitempty"`
+	SetupRan       bool    `json:"setup_ran,omitempty"`
+	JobAlive       bool    `json:"job_alive"`
+	SyncAlive      bool    `json:"sync_alive"`
+	StartedAt      string  `json:"started_at,omitempty"`
+	UpdatedAt      string  `json:"updated_at,omitempty"`
+	FinishedAt     string  `json:"finished_at,omitempty"`
+	LogBytes       int64   `json:"log_bytes,omitempty"`
+	LogMtimeNS     int64   `json:"log_mtime_ns,omitempty"`
+	LogTail        string  `json:"log_tail,omitempty"`
+	LogExcerpt     string  `json:"log_excerpt,omitempty"`
+	ProcCPUTicks   int64   `json:"proc_cpu_ticks,omitempty"`
+	ProcIOBytes    int64   `json:"proc_io_bytes,omitempty"`
+	DiskTotalGB    float64 `json:"disk_total_gb,omitempty"`
+	DiskUsedGB     float64 `json:"disk_used_gb,omitempty"`
+	DiskFreeGB     float64 `json:"disk_free_gb,omitempty"`
 }
 
 // BootstrapKillResult is returned by BuildKillBootstrapOpPython.
@@ -343,21 +347,23 @@ func BuildBootstrapPythonWithOptions(cfg *config.RunConfig, opts BootstrapOption
 	excludesB64 := b64(strings.Join(cfg.Excludes, "\n") + "\n")
 
 	paramsJSON, _ := json.Marshal(map[string]any{
-		"workdir":        cfg.Workdir,
-		"remote":         cfg.Remote,
-		"no_drive_sync":  cfg.NoDriveSync,
-		"rclone_conf_up": opts.RcloneConfUploaded,
-		"warm_reuse":     opts.WarmReuse,
-		"has_new_code":   opts.HasNewCode,
-		"rerun_setup":    opts.RerunSetup,
-		"setup":          cfg.Setup,
-		"run_id":         cfg.RunID,
-		"drive_cli_gz":   buildDriveCLIGzipB64(),
-		"sync_helper":    syncHelperB64,
-		"job_script":     jobScriptB64,
-		"user_cmd":       userCmdB64,
-		"sync_loop":      syncLoopB64,
-		"excludes":       excludesB64,
+		"workdir":             cfg.Workdir,
+		"remote":              cfg.Remote,
+		"no_drive_sync":       cfg.NoDriveSync,
+		"rclone_conf_up":      opts.RcloneConfUploaded,
+		"warm_reuse":          opts.WarmReuse,
+		"has_new_code":        opts.HasNewCode,
+		"rerun_setup":         opts.RerunSetup,
+		"standby_prep":        opts.StandbyPrep,
+		"force_drive_restore": opts.ForceDriveRestore,
+		"setup":               cfg.Setup,
+		"run_id":              cfg.RunID,
+		"drive_cli_gz":        buildDriveCLIGzipB64(),
+		"sync_helper":         syncHelperB64,
+		"job_script":          jobScriptB64,
+		"user_cmd":            userCmdB64,
+		"sync_loop":           syncLoopB64,
+		"excludes":            excludesB64,
 	})
 
 	return fmt.Sprintf(`import base64, glob, gzip, hashlib, json, os, shlex, shutil, subprocess, sys, tarfile
@@ -413,6 +419,8 @@ drive_conf = Path(os.environ.get("COLAB_RUNNER_DRIVE_CONF", "/root/.config/colab
 atomic_write_bytes(drive_bin, gzip.decompress(base64.b64decode(P["drive_cli_gz"])), 0o755)
 
 is_warm = bool(P["warm_reuse"]) and (meta / "restored.ok").exists()
+is_standby_prepped = bool(P["warm_reuse"]) and (meta / "standby_prepped.ok").exists()
+setup_skip_warm = is_warm or is_standby_prepped
 
 if not P["no_drive_sync"]:
     src = Path("/content/.colab_runner_drive.conf")
@@ -464,30 +472,116 @@ if not P["no_drive_sync"]:
         elif probe.returncode != 3:
             raise RuntimeError(f"drive code archive check failed (rc={probe.returncode}): {(probe.stderr or probe.stdout).strip()}")
 
-    if is_warm:
+    manifest_path = meta / "standby_drive_manifest.json"
+
+    def list_remote_files():
+        r = subprocess.run(
+            [str(drive_bin), "lsf", "-R", "--files-only", "--exclude", "/.colab-runner/**", remote],
+            capture_output=True,
+            text=True,
+        )
+        if r.returncode == 0:
+            return {ln.strip() for ln in r.stdout.splitlines() if ln.strip()}
+        if r.returncode == 3:
+            return set()
+        return None
+
+    def record_standby_drive_manifest():
+        rem_files = list_remote_files()
+        if rem_files is None:
+            return
+        manifest = {}
+        for rel in sorted(rem_files):
+            if rel.startswith(".colab-runner/") or rel == ".colab-runner" or ".." in Path(rel).parts:
+                continue
+            p = workdir / rel
+            try:
+                st = p.lstat()
+                if not p.is_symlink() and p.is_file():
+                    manifest[rel] = [st.st_size, st.st_mtime_ns]
+            except OSError:
+                pass
+        atomic_write_bytes(manifest_path, json.dumps(manifest).encode("utf-8"))
+
+    def prune_deleted_standby_files():
+        if not manifest_path.exists():
+            return
+        try:
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except Exception:
+            manifest_path.unlink(missing_ok=True)
+            return
+        rem_files = list_remote_files()
+        if rem_files is None:
+            return
+        pruned = 0
+        for rel, sig in manifest.items():
+            if rel in rem_files:
+                continue
+            if rel.startswith(".colab-runner/") or rel == ".colab-runner" or ".." in Path(rel).parts:
+                continue
+            if not (isinstance(sig, list) and len(sig) == 2):
+                continue
+            p = workdir / rel
+            try:
+                st = p.lstat()
+                if (not p.is_symlink()) and p.is_file() and st.st_size == sig[0] and st.st_mtime_ns == sig[1]:
+                    p.unlink(missing_ok=True)
+                    pruned += 1
+                    parent = p.parent
+                    while parent != workdir and str(parent).startswith(str(workdir)):
+                        try:
+                            parent.rmdir()
+                        except OSError:
+                            break
+                        parent = parent.parent
+            except OSError:
+                pass
+        manifest_path.unlink(missing_ok=True)
+        if pruned > 0:
+            print(f"[bootstrap] pruned {pruned} stale prep-time file(s) deleted on Drive before cutover.", flush=True)
+
+    if is_warm and not P.get("force_drive_restore"):
         print("[bootstrap] warm VM reuse: preserving /content/work and /tmp caches (skipping Drive restore).", flush=True)
+        if P["has_new_code"]:
+            unpack_drive_code()
+    elif (is_warm or is_standby_prepped) and (P.get("force_drive_restore") or is_standby_prepped):
+        print("[bootstrap] cutover delta restore: pulling latest Drive changes onto pre-bootstrapped VM...", flush=True)
+        restore_from_drive()
+        prune_deleted_standby_files()
         if P["has_new_code"]:
             unpack_drive_code()
     else:
         if P["has_new_code"]:
             # Restore saved outputs/checkpoints FIRST so newly pushed code archive ALWAYS wins on top.
             restore_from_drive()
+            if P.get("standby_prep"):
+                record_standby_drive_manifest()
             unpack_drive_code()
         else:
             # Resuming an existing run without pushing new code: unpack saved archive then overlay synced files.
             unpack_drive_code()
             restore_from_drive()
+            if P.get("standby_prep"):
+                record_standby_drive_manifest()
 else:
     direct_code = Path("/content/.colab_runner_code.tar.gz")
     if P["has_new_code"] and direct_code.exists():
         count = unpack_tarball(direct_code)
         direct_code.unlink(missing_ok=True)
         print(f"[bootstrap] unpacked {count} uploaded code files into {workdir}.", flush=True)
-    elif is_warm:
+    elif setup_skip_warm:
         print("[bootstrap] warm VM reuse: preserving /content/work and /tmp caches.", flush=True)
 
 # Mark restore verified BEFORE allowing any outbound Drive sync.
-(meta / "restored.ok").write_text(P["run_id"] + "\n", encoding="utf-8")
+# During standby pre-bootstrap, write standby_prepped.ok (NEVER restored.ok) so
+# colab-runner-sync refuses to mirror a stale standby workdir over newer Drive checkpoints!
+if P.get("standby_prep"):
+    (meta / "restored.ok").unlink(missing_ok=True)
+    (meta / "standby_prepped.ok").write_text(P["run_id"] + "\n", encoding="utf-8")
+else:
+    (meta / "standby_prepped.ok").unlink(missing_ok=True)
+    (meta / "restored.ok").write_text(P["run_id"] + "\n", encoding="utf-8")
 
 # Write excludes & helper scripts atomically.
 atomic_write_bytes(meta / "excludes", base64.b64decode(P["excludes"]))
@@ -521,7 +615,7 @@ if P["setup"]:
         h.update(Path(mp).read_bytes())
     setup_hash = h.hexdigest()
     setup_marker = Path("/tmp/colab_runner_setup.sha256")
-    if is_warm and (not P["rerun_setup"]) and setup_marker.exists() and setup_marker.read_text(encoding="utf-8").strip() == setup_hash:
+    if setup_skip_warm and (not P["rerun_setup"]) and setup_marker.exists() and setup_marker.read_text(encoding="utf-8").strip() == setup_hash:
         print("[bootstrap] skipping --setup (unchanged on warm VM; pass --rerun-setup to force).", flush=True)
     else:
         print("[bootstrap] running --setup command...", flush=True)
@@ -531,6 +625,11 @@ if P["setup"]:
 # Ensure tmux exists (preinstalled on Colab, fallback install if ever absent).
 if not shutil.which("tmux"):
     sh("apt-get update -qq && apt-get install -y -qq tmux")
+
+if P.get("standby_prep"):
+    print("[bootstrap] standby pre-bootstrap complete (sync/job deferred until cutover).", flush=True)
+    print("BOOTSTRAP_OK")
+    sys.exit(0)
 
 # Start/restart background sync loop in tmux session 'sync' (if Drive sync enabled).
 if not P["no_drive_sync"]:
@@ -644,6 +743,7 @@ print("COLAB_RUNNER_PROBE=" + json.dumps({
     "job_alive": tmux_alive("job"),
     "sync_alive": tmux_alive("sync"),
     "restored": (meta / "restored.ok").exists(),
+    "standby_prepped": (meta / "standby_prepped.ok").exists(),
     "setup_done": Path(os.environ.get("COLAB_RUNNER_SETUP_MARKER", "/tmp/colab_runner_setup.sha256")).exists(),
     "status_run_id": status.get("run_id", ""),
     "exit_code": status.get("exit_code"),
@@ -1476,6 +1576,7 @@ def write_state(phase, detail="", err="", rc=0, finished_at=""):
         "rc": rc,
         "warm_reuse": is_warm,
         "restored": (meta / "restored.ok").exists(),
+        "standby_prepped": (meta / "standby_prepped.ok").exists(),
         "setup_done": setup_marker.exists(),
         "setup_ran": setup_ran,
         "started_at": started_at,
@@ -1530,8 +1631,13 @@ try:
     (meta / "logs").mkdir(parents=True, exist_ok=True)
 
     is_warm = bool(P["warm_reuse"]) and (meta / "restored.ok").exists()
+    is_standby_prepped = bool(P["warm_reuse"]) and (meta / "standby_prepped.ok").exists()
+    setup_skip_warm = is_warm or is_standby_prepped
     if bool(P["warm_reuse"]) and not is_warm:
-        print("[bootstrap] warm_reuse requested but restored.ok missing; running full restore.", flush=True)
+        if is_standby_prepped:
+            print("[bootstrap] promoted standby VM detected (standby_prepped.ok without restored.ok); running Drive delta restore before enabling sync.", flush=True)
+        else:
+            print("[bootstrap] warm_reuse requested but restored.ok missing; running full restore.", flush=True)
 
     # Always install pure-Python colab-runner-drive CLI atomically on PATH (zero rclone binary!).
     drive_bin.parent.mkdir(parents=True, exist_ok=True)
@@ -1593,28 +1699,118 @@ try:
             elif probe.returncode != 3:
                 raise RuntimeError(f"drive code archive check failed (rc={probe.returncode}): {(probe.stderr or probe.stdout).strip()}")
 
-        if is_warm:
+        manifest_path = meta / "standby_drive_manifest.json"
+
+        def list_remote_files():
+            r = subprocess.run(
+                [str(drive_bin), "lsf", "-R", "--files-only", "--exclude", "/.colab-runner/**", remote],
+                capture_output=True,
+                text=True,
+            )
+            if r.returncode == 0:
+                return {ln.strip() for ln in r.stdout.splitlines() if ln.strip()}
+            if r.returncode == 3:
+                return set()
+            return None
+
+        def record_standby_drive_manifest():
+            rem_files = list_remote_files()
+            if rem_files is None:
+                return
+            manifest = {}
+            for rel in sorted(rem_files):
+                if rel.startswith(".colab-runner/") or rel == ".colab-runner" or ".." in Path(rel).parts:
+                    continue
+                p = workdir / rel
+                try:
+                    st = p.lstat()
+                    if not p.is_symlink() and p.is_file():
+                        manifest[rel] = [st.st_size, st.st_mtime_ns]
+                except OSError:
+                    pass
+            atomic_write_bytes(manifest_path, json.dumps(manifest).encode("utf-8"))
+
+        def prune_deleted_standby_files():
+            if not manifest_path.exists():
+                return
+            try:
+                manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            except Exception:
+                manifest_path.unlink(missing_ok=True)
+                return
+            rem_files = list_remote_files()
+            if rem_files is None:
+                return
+            pruned = 0
+            for rel, sig in manifest.items():
+                if rel in rem_files:
+                    continue
+                if rel.startswith(".colab-runner/") or rel == ".colab-runner" or ".." in Path(rel).parts:
+                    continue
+                if not (isinstance(sig, list) and len(sig) == 2):
+                    continue
+                p = workdir / rel
+                try:
+                    st = p.lstat()
+                    if (not p.is_symlink()) and p.is_file() and st.st_size == sig[0] and st.st_mtime_ns == sig[1]:
+                        p.unlink(missing_ok=True)
+                        pruned += 1
+                        parent = p.parent
+                        while parent != workdir and str(parent).startswith(str(workdir)):
+                            try:
+                                parent.rmdir()
+                            except OSError:
+                                break
+                            parent = parent.parent
+                except OSError:
+                    pass
+            manifest_path.unlink(missing_ok=True)
+            if pruned > 0:
+                print(f"[bootstrap] pruned {pruned} stale prep-time file(s) deleted on Drive before cutover.", flush=True)
+
+        if is_warm and not P.get("force_drive_restore"):
             print("[bootstrap] warm VM reuse: preserving /content/work and /tmp caches (skipping Drive restore).", flush=True)
+            if P["has_new_code"]:
+                unpack_drive_code()
+        elif (is_warm or is_standby_prepped) and (P.get("force_drive_restore") or is_standby_prepped):
+            # Keep 'copy' (not 'sync') during delta restore: outbound colab-runner-sync skips unchanged
+            # files from code.tar.gz and excludes .venv/**, so Drive->local sync would delete source files/venvs!
+            # Then prune only manifest-tracked prep-time Drive files that disappeared on Drive and remain unchanged.
+            print("[bootstrap] cutover delta restore: pulling latest Drive changes onto pre-bootstrapped VM...", flush=True)
+            restore_from_drive()
+            prune_deleted_standby_files()
             if P["has_new_code"]:
                 unpack_drive_code()
         else:
             if P["has_new_code"]:
                 restore_from_drive()
+                if P.get("standby_prep"):
+                    record_standby_drive_manifest()
                 unpack_drive_code()
             else:
                 unpack_drive_code()
                 restore_from_drive()
+                if P.get("standby_prep"):
+                    record_standby_drive_manifest()
     else:
         if P["has_new_code"] and direct_code.exists():
             write_state("unpack_code", "unpacking uploaded code archive")
             count = unpack_tarball(direct_code)
             print(f"[bootstrap] unpacked {count} uploaded code files into {workdir}.", flush=True)
-        elif is_warm:
+        elif setup_skip_warm:
             print("[bootstrap] warm VM reuse: preserving /content/work and /tmp caches.", flush=True)
 
     write_state("write_scripts", "writing runner helper scripts")
     # Mark restore verified BEFORE allowing any outbound Drive sync.
-    (meta / "restored.ok").write_text(P["run_id"] + "\n", encoding="utf-8")
+    # During StandbyPrep, NEVER write restored.ok — write standby_prepped.ok instead so
+    # colab-runner-sync refuses to run on an un-promoted standby (preventing stale standby
+    # state from mirroring over newer primary checkpoints on Drive!).
+    if P.get("standby_prep"):
+        (meta / "restored.ok").unlink(missing_ok=True)
+        (meta / "standby_prepped.ok").write_text(P["run_id"] + "\n", encoding="utf-8")
+    else:
+        (meta / "standby_prepped.ok").unlink(missing_ok=True)
+        (meta / "restored.ok").write_text(P["run_id"] + "\n", encoding="utf-8")
 
     atomic_write_bytes(meta / "excludes", base64.b64decode(P["excludes"]))
     sync_bin.parent.mkdir(parents=True, exist_ok=True)
@@ -1651,12 +1847,12 @@ try:
                 marker_matches = setup_marker.read_text(encoding="utf-8").strip() == setup_hash
             except Exception:
                 marker_matches = False
-        if is_warm and (not P["rerun_setup"]) and marker_matches:
+        if setup_skip_warm and (not P["rerun_setup"]) and marker_matches:
             print("[bootstrap] skipping --setup (unchanged on warm VM; pass --rerun-setup to force).", flush=True)
             write_state("setup", "skipped --setup (unchanged on warm VM)")
         else:
             reason = "running --setup command"
-            if is_warm and not marker_exists:
+            if setup_skip_warm and not marker_exists:
                 reason = "setup marker missing on warm VM; running --setup command"
             elif P["rerun_setup"]:
                 reason = "running --setup command (--rerun-setup)"
@@ -1666,10 +1862,19 @@ try:
             setup_marker.write_text(setup_hash + "\n", encoding="utf-8")
             setup_ran = True
 
-    write_state("launch_tmux", "launching tmux sessions")
+    write_state("launch_tmux", "preparing tmux runtime")
     if not shutil.which("tmux"):
         print("[bootstrap] installing tmux...", flush=True)
         sh("apt-get update -qq && apt-get install -y -qq tmux")
+
+    if P.get("standby_prep"):
+        if P["no_drive_sync"] and P["has_new_code"]:
+            direct_code.unlink(missing_ok=True)
+        print("[bootstrap] standby pre-bootstrap complete (sync/job deferred until cutover).", flush=True)
+        write_state("done", "standby pre-bootstrap complete (sync/job deferred until cutover)", rc=0, finished_at=utc_now())
+        sys.exit(0)
+
+    write_state("launch_tmux", "launching tmux sessions")
 
     if not P["no_drive_sync"]:
         sync_alive = subprocess.run(["tmux", "has-session", "-t", "sync"], capture_output=True).returncode == 0
@@ -1733,22 +1938,24 @@ func BuildStartBootstrapOpPython(cfg *config.RunConfig, opts BootstrapOptions) s
 	excludesB64 := b64(strings.Join(cfg.Excludes, "\n") + "\n")
 
 	workerParams := map[string]any{
-		"op_id":          opID,
-		"workdir":        cfg.Workdir,
-		"remote":         cfg.Remote,
-		"no_drive_sync":  cfg.NoDriveSync,
-		"rclone_conf_up": opts.RcloneConfUploaded,
-		"warm_reuse":     opts.WarmReuse,
-		"has_new_code":   opts.HasNewCode,
-		"rerun_setup":    opts.RerunSetup,
-		"setup":          cfg.Setup,
-		"run_id":         cfg.RunID,
-		"drive_cli_gz":   buildDriveCLIGzipB64(),
-		"sync_helper":    syncHelperB64,
-		"job_script":     jobScriptB64,
-		"user_cmd":       userCmdB64,
-		"sync_loop":      syncLoopB64,
-		"excludes":       excludesB64,
+		"op_id":               opID,
+		"workdir":             cfg.Workdir,
+		"remote":              cfg.Remote,
+		"no_drive_sync":       cfg.NoDriveSync,
+		"rclone_conf_up":      opts.RcloneConfUploaded,
+		"warm_reuse":          opts.WarmReuse,
+		"has_new_code":        opts.HasNewCode,
+		"rerun_setup":         opts.RerunSetup,
+		"standby_prep":        opts.StandbyPrep,
+		"force_drive_restore": opts.ForceDriveRestore,
+		"setup":               cfg.Setup,
+		"run_id":              cfg.RunID,
+		"drive_cli_gz":        buildDriveCLIGzipB64(),
+		"sync_helper":         syncHelperB64,
+		"job_script":          jobScriptB64,
+		"user_cmd":            userCmdB64,
+		"sync_loop":           syncLoopB64,
+		"excludes":            excludesB64,
 	}
 	paramsJSON, _ := json.Marshal(map[string]any{
 		"op_id":         opID,
@@ -1904,6 +2111,7 @@ def emit(state):
     out["job_alive"] = tmux_alive("job")
     out["sync_alive"] = tmux_alive("sync")
     out["restored"] = (meta / "restored.ok").exists()
+    out["standby_prepped"] = (meta / "standby_prepped.ok").exists()
     out["setup_done"] = setup_marker.exists()
     out["log_bytes"] = log_bytes
     out["log_mtime_ns"] = log_mtime_ns
@@ -2225,6 +2433,7 @@ st["launched_run_id"] = read_launched_run_id()
 st["job_alive"] = tmux_alive("job")
 st["sync_alive"] = tmux_alive("sync")
 st["restored"] = (meta / "restored.ok").exists()
+st["standby_prepped"] = (meta / "standby_prepped.ok").exists()
 st["setup_done"] = setup_marker.exists()
 st["log_bytes"] = log_bytes
 st["log_mtime_ns"] = log_mtime_ns

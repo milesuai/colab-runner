@@ -53,6 +53,7 @@ colab-runner cancel -s myjob --idle-timeout 20m
 colab-runner queue add -s myjob --name eval --cmd "python3 -u eval.py"
 colab-runner queue ls -s myjob
 colab-runner hold -s myjob --idle-timeout 45m
+colab-runner hold -s myjob --pre-acquire-after 22h --pre-acquire-cutover immediate --rotate-grace 60s  # optional proactive VM rotation (default 0 = disabled)
 colab-runner attach -s myjob --launchd     # reattach fresh watchdog (auto-adopts orphaned "<session>-a100" VMs across accounts)
 colab-runner supervise -s myjob            # macOS: hand off existing/dead session to launchd LaunchAgent without touching VM
 

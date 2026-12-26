@@ -23,7 +23,7 @@ import (
 )
 
 var (
-	version = "0.5.1"
+	version = "0.6.0"
 	commit  = ""
 	date    = ""
 )
@@ -207,9 +207,9 @@ Commands:
   replace      Hot-swap the running job on an acquired VM (non-blocking stop/sync, --no-sync, --force, per-job --exclude)
   cancel       Stop ONLY the active job (optional --no-sync / --force) and hold the VM warm in idle state (alias: stop-job)
   queue        Manage sequential follow-up jobs on a live VM: queue <add|ls|rm|clear|resume>
-  hold         Set, extend, or release (--release) the warm-idle hold timeout on a live VM
-  stop         Full teardown: stop job, clear queue, flush final Drive sync, terminate VM, verify 0.00/hr billing
-  status       Show watchdog/VM state, account, GPU/VRAM, /content disk free, CU rate, idle TTL, queue & remote health (--cached)
+  hold         Update warm-idle hold (--idle-timeout / --release) or proactive rotation (--pre-acquire-after) live
+  stop         Full teardown: stop job, clear queue, flush final Drive sync, terminate VM & any standby, verify 0.00/hr billing
+  status       Show watchdog/VM state, VM age, standby status, account, GPU/VRAM, /content disk free, CU rate, idle TTL & queue (--cached)
   limits       Show per-account CU balance, burn rate, live assignments by GPU, caps, and acquirable GPUs (--json)
   account      Manage multiple Colab accounts/profiles: account <login|add|ls|set|rm>
   logs         Show remote per-job logs (--job <id>, --list-jobs, --cached), watchdog log (--watchdog), or last CLI error (--last-error)
@@ -547,6 +547,9 @@ func cmdStart(args []string) error {
 	keep := fs.Bool("keep", false, "Keep VM running after command finishes without heartbeat (legacy; prefer --idle-timeout)")
 	idleTimeoutStr := fs.String("idle-timeout", "", "Keep VM warm with heartbeats after job exits until TTL (e.g. 20m, 30m; default 0 = auto-stop, or COLAB_IDLE_TIMEOUT)")
 	allowLongIdle := fs.Bool("allow-long-idle", false, "Allow --idle-timeout > 60m (guardrail against unintended GPU CU burn)")
+	preAcquireAfterStr := fs.String("pre-acquire-after", "", "Start acquiring a standby VM once primary VM age reaches this duration (e.g. 22h, 23h; default 0 = disabled)")
+	preAcquireCutoverStr := fs.String("pre-acquire-cutover", config.CutoverImmediate, "Standby cutover policy once pre-bootstrapped: 'immediate' (default, minimizes double CU burn) or 'on-job-end'")
+	rotateGraceStr := fs.String("rotate-grace", "60s", "Graceful SIGTERM checkpoint wait on primary VM before SIGKILL during proactive cutover (e.g. 60s, 2m)")
 	replaceFlag := fs.Bool("replace", false, "If a job is already running on this session, gracefully stop & replace it on the same VM")
 	attachIfRunning := fs.Bool("attach-if-running", false, "If no local watchdog is running but remote tmux job is alive, attach seamlessly instead of failing")
 	noSync := fs.Bool("no-sync", false, "With --replace: skip Drive sync after stopping the previous job")
@@ -619,6 +622,24 @@ func cmdStart(args []string) error {
 	idleSec, err := config.ParseIdleTimeout(idleRaw, *allowLongIdle)
 	if err != nil {
 		return err
+	}
+	preAcquireAfterSec, err := config.ParsePreAcquireAfter(*preAcquireAfterStr)
+	if err != nil {
+		return err
+	}
+	preAcquireCutover, err := config.ParsePreAcquireCutover(*preAcquireCutoverStr)
+	if err != nil {
+		return err
+	}
+	rotateGraceSec, err := config.ParseRotateGrace(*rotateGraceStr)
+	if err != nil {
+		return err
+	}
+	if preAcquireAfterSec > 0 && preAcquireAfterSec < 1800 {
+		fmt.Fprintf(os.Stderr, "WARN: --pre-acquire-after %s is very short (<30m); standby acquisition + bootstrap can take several minutes and may trigger frequent rotations.\n", config.FormatDurationSec(preAcquireAfterSec))
+	}
+	if preAcquireAfterSec > 0 && *noDrive {
+		fmt.Fprintf(os.Stderr, "WARN: --pre-acquire-after %s is set with --no-drive-sync; local /content/work outputs cannot be transferred across VM rotation without Drive sync.\n", config.FormatDurationSec(preAcquireAfterSec))
 	}
 	bootstrapStallSec, bootstrapStallDisabled, err := parseBootstrapStallTimeout(*bootstrapStallTimeoutStr, flagWasSet(fs, "bootstrap-stall-timeout"))
 	if err != nil {
@@ -707,6 +728,17 @@ func cmdStart(args []string) error {
 			v := idleSec
 			job.IdleTimeoutSec = &v
 			job.AllowLongIdle = *allowLongIdle
+		}
+		if flagWasSet(fs, "pre-acquire-after") {
+			v := preAcquireAfterSec
+			job.PreAcquireAfterSec = &v
+		}
+		if flagWasSet(fs, "pre-acquire-cutover") {
+			job.PreAcquireCutover = preAcquireCutover
+		}
+		if flagWasSet(fs, "rotate-grace") {
+			v := rotateGraceSec
+			job.RotateGraceSec = &v
 		}
 
 		if *enqueueFlag {
@@ -852,6 +884,9 @@ func cmdStart(args []string) error {
 				fmt.Printf("WARN: long idle timeout (%s) enabled via --allow-long-idle; run 'colab-runner stop -s %s' when done.\n", config.FormatDurationSec(idleSec), *session)
 			}
 		}
+		if preAcquireAfterSec > 0 {
+			fmt.Printf("Pre-acquire : after %s (cutover=%s, rotate-grace=%s)\n", config.FormatDurationSec(preAcquireAfterSec), preAcquireCutover, config.FormatDurationSec(rotateGraceSec))
+		}
 		fmt.Printf("Watchdog log: %s\n", store.LogPath)
 		fmt.Printf("Check status: colab-runner status -s %s\n", *session)
 		return nil
@@ -887,6 +922,9 @@ func cmdStart(args []string) error {
 			if idleSec > config.MaxSafeIdleTimeoutSec {
 				fmt.Printf("WARN: long idle timeout (%s) enabled via --allow-long-idle; run 'colab-runner stop -s %s' when done.\n", config.FormatDurationSec(idleSec), *session)
 			}
+		}
+		if preAcquireAfterSec > 0 {
+			fmt.Printf("Pre-acquire : after %s (cutover=%s, rotate-grace=%s)\n", config.FormatDurationSec(preAcquireAfterSec), preAcquireCutover, config.FormatDurationSec(rotateGraceSec))
 		}
 		fmt.Printf("Watchdog log: %s\n", store.LogPath)
 		fmt.Printf("Check status: colab-runner status -s %s\n", *session)
@@ -966,6 +1004,9 @@ func cmdStart(args []string) error {
 		KeepOnExit:                    *keep,
 		IdleTimeoutSec:                idleSec,
 		AllowLongIdle:                 *allowLongIdle,
+		PreAcquireAfterSec:            preAcquireAfterSec,
+		PreAcquireCutover:             preAcquireCutover,
+		RotateGraceSec:                rotateGraceSec,
 		NoDriveSync:                   *noDrive,
 		SSHKey:                        *sshKey,
 		RcloneConfig:                  resolvedRclone,
@@ -1045,6 +1086,9 @@ func cmdAttach(args []string) error {
 	supervisedFlag := fs.Bool("supervised", false, "Alias for --launchd")
 	idleTimeoutStr := fs.String("idle-timeout", "", "Override post-job warm-idle hold duration (omitted: inherits saved session config)")
 	allowLongIdle := fs.Bool("allow-long-idle", false, "Allow --idle-timeout > 60m")
+	preAcquireAfterStr := fs.String("pre-acquire-after", "", "Override proactive standby pre-acquisition trigger age (e.g. 22h, 0 = disable; omitted: inherits saved config)")
+	preAcquireCutoverStr := fs.String("pre-acquire-cutover", "", "Override standby cutover policy: 'immediate' or 'on-job-end' (omitted: inherits saved config)")
+	rotateGraceStr := fs.String("rotate-grace", "", "Override graceful SIGTERM checkpoint wait during proactive cutover (e.g. 60s, 2m)")
 	pollSec := fs.Int("poll-interval", 30, "Override health probe polling interval in seconds")
 	heartbeatSec := fs.Int("heartbeat-interval", 300, "Override kernel heartbeat interval in seconds")
 	failThresh := fs.Int("failure-threshold", 3, "Override consecutive probe failure threshold")
@@ -1083,6 +1127,33 @@ func cmdAttach(args []string) error {
 			return err
 		}
 		idleSec = sec
+	}
+	var preAcquireAfterSec int
+	preAcquireAfterExplicit := flagWasSet(fs, "pre-acquire-after")
+	if preAcquireAfterExplicit {
+		sec, err := config.ParsePreAcquireAfter(*preAcquireAfterStr)
+		if err != nil {
+			return err
+		}
+		preAcquireAfterSec = sec
+	}
+	var preAcquireCutover string
+	preAcquireCutoverExplicit := flagWasSet(fs, "pre-acquire-cutover")
+	if preAcquireCutoverExplicit {
+		c, err := config.ParsePreAcquireCutover(*preAcquireCutoverStr)
+		if err != nil {
+			return err
+		}
+		preAcquireCutover = c
+	}
+	var rotateGraceSec int
+	rotateGraceExplicit := flagWasSet(fs, "rotate-grace")
+	if rotateGraceExplicit {
+		sec, err := config.ParseRotateGrace(*rotateGraceStr)
+		if err != nil {
+			return err
+		}
+		rotateGraceSec = sec
 	}
 
 	useLaunchd := (*launchdFlag || *supervisedFlag || (*detach && os.Getenv("COLAB_RUNNER_LAUNCHD") == "1")) && !isRunningSupervised()
@@ -1156,6 +1227,15 @@ func cmdAttach(args []string) error {
 		cfg.IdleTimeoutSec = idleSec
 		cfg.AllowLongIdle = *allowLongIdle
 	}
+	if preAcquireAfterExplicit {
+		cfg.PreAcquireAfterSec = preAcquireAfterSec
+	}
+	if preAcquireCutoverExplicit {
+		cfg.PreAcquireCutover = preAcquireCutover
+	}
+	if rotateGraceExplicit {
+		cfg.RotateGraceSec = rotateGraceSec
+	}
 	if flagWasSet(fs, "poll-interval") {
 		cfg.PollInterval = *pollSec
 	}
@@ -1218,7 +1298,17 @@ func cmdAttach(args []string) error {
 	client := newAccountExecClient(cfg.Session, acctProf)
 	wd := watchdog.New(cfg, store, client, notifier, out)
 	wd.AccountStore = acctStore
-	if acctProf != nil {
+	if flagWasSet(fs, "account") {
+		if acctProf != nil {
+			wd.CandidateAccounts = []*config.AccountProfile{acctProf}
+		}
+	} else if len(cfg.Accounts) > 1 && acctStore != nil {
+		if cands, cErr := acctStore.ResolveCandidates("", strings.Join(cfg.Accounts, ",")); cErr == nil && len(cands) > 0 {
+			wd.CandidateAccounts = cands
+		} else if acctProf != nil {
+			wd.CandidateAccounts = []*config.AccountProfile{acctProf}
+		}
+	} else if acctProf != nil {
 		wd.CandidateAccounts = []*config.AccountProfile{acctProf}
 	}
 	wd.AttachOnly = true
@@ -1342,6 +1432,9 @@ func cmdSupervise(args []string) error {
 	uninstallDaemon := fs.Bool("uninstall-daemon", false, "Unload and remove the persistent macOS launchd supervisor daemon plist")
 	idleTimeoutStr := fs.String("idle-timeout", "", "Optional post-job warm-idle hold override")
 	allowLongIdle := fs.Bool("allow-long-idle", false, "Allow --idle-timeout > 60m")
+	preAcquireAfterStr := fs.String("pre-acquire-after", "", "Optional proactive standby pre-acquisition trigger age (e.g. 22h, 0 = disable)")
+	preAcquireCutoverStr := fs.String("pre-acquire-cutover", "", "Optional standby cutover policy: 'immediate' or 'on-job-end'")
+	rotateGraceStr := fs.String("rotate-grace", "", "Optional graceful SIGTERM wait during proactive cutover (e.g. 60s, 2m)")
 	accountFlag := fs.String("account", "", "Optional Colab account profile override")
 	if err := fs.Parse(args); err != nil {
 		return handleFlagParseError(args, err)
@@ -1398,6 +1491,15 @@ func cmdSupervise(args []string) error {
 	}
 	if flagWasSet(fs, "account") {
 		attachArgs = append(attachArgs, "--account", *accountFlag)
+	}
+	if flagWasSet(fs, "pre-acquire-after") {
+		attachArgs = append(attachArgs, "--pre-acquire-after", *preAcquireAfterStr)
+	}
+	if flagWasSet(fs, "pre-acquire-cutover") {
+		attachArgs = append(attachArgs, "--pre-acquire-cutover", *preAcquireCutoverStr)
+	}
+	if flagWasSet(fs, "rotate-grace") {
+		attachArgs = append(attachArgs, "--rotate-grace", *rotateGraceStr)
 	}
 	return cmdAttach(attachArgs)
 }
@@ -1488,6 +1590,9 @@ func cmdReplace(args []string) error {
 	minVRAM := fs.Float64("min-vram-gb", 0, "Optional minimum VRAM check against the live VM (fails fast on mismatch)")
 	idleTimeoutStr := fs.String("idle-timeout", "", "Optional override for post-job idle timeout (e.g. 30m, 0)")
 	allowLongIdle := fs.Bool("allow-long-idle", false, "Allow --idle-timeout > 60m")
+	preAcquireAfterStr := fs.String("pre-acquire-after", "", "Optional override for proactive standby pre-acquisition trigger age (e.g. 22h, 0 = disable)")
+	preAcquireCutoverStr := fs.String("pre-acquire-cutover", "", "Optional override for standby cutover policy: 'immediate' or 'on-job-end'")
+	rotateGraceStr := fs.String("rotate-grace", "", "Optional override for graceful SIGTERM wait during proactive cutover (e.g. 60s, 2m)")
 	retryNonZero := fs.Bool("retry-nonzero", false, "Override retry-nonzero for this job")
 	continueOnError := fs.Bool("continue-on-error", false, "Override continue-on-error for this job")
 	noSync := fs.Bool("no-sync", false, "Skip Drive sync after stopping the previous job before switching (fast hot-swap)")
@@ -1518,6 +1623,30 @@ func cmdReplace(args []string) error {
 			return err
 		}
 		idlePtr = &sec
+	}
+	var preAcquirePtr *int
+	if flagWasSet(fs, "pre-acquire-after") {
+		sec, err := config.ParsePreAcquireAfter(*preAcquireAfterStr)
+		if err != nil {
+			return err
+		}
+		preAcquirePtr = &sec
+	}
+	var preAcquireCutover string
+	if flagWasSet(fs, "pre-acquire-cutover") {
+		c, err := config.ParsePreAcquireCutover(*preAcquireCutoverStr)
+		if err != nil {
+			return err
+		}
+		preAcquireCutover = c
+	}
+	var rotateGracePtr *int
+	if flagWasSet(fs, "rotate-grace") {
+		sec, err := config.ParseRotateGrace(*rotateGraceStr)
+		if err != nil {
+			return err
+		}
+		rotateGracePtr = &sec
 	}
 	graceDur, err := config.ParseDurationFlag(*graceTimeoutStr)
 	if err != nil {
@@ -1559,23 +1688,26 @@ func cmdReplace(args []string) error {
 	}
 
 	job := &config.JobSpec{
-		ID:             jobID,
-		Name:           *jobName,
-		Cmd:            *cmdStr,
-		Setup:          *setup,
-		NoSetup:        *noSetup,
-		RerunSetup:     *rerunSetup,
-		LocalDir:       resolvedLocal,
-		GitRepo:        resolvedRepo,
-		GitRef:         resolvedRef,
-		GitCommit:      gitCommit,
-		ArchivePath:    archivePath,
-		Excludes:       append([]string(nil), extraExcludes...),
-		MinVRAMGB:      *minVRAM,
-		GPU:            *gpu,
-		IdleTimeoutSec: idlePtr,
-		AllowLongIdle:  *allowLongIdle,
-		CreatedAt:      time.Now().UTC().Format(time.RFC3339),
+		ID:                 jobID,
+		Name:               *jobName,
+		Cmd:                *cmdStr,
+		Setup:              *setup,
+		NoSetup:            *noSetup,
+		RerunSetup:         *rerunSetup,
+		LocalDir:           resolvedLocal,
+		GitRepo:            resolvedRepo,
+		GitRef:             resolvedRef,
+		GitCommit:          gitCommit,
+		ArchivePath:        archivePath,
+		Excludes:           append([]string(nil), extraExcludes...),
+		MinVRAMGB:          *minVRAM,
+		GPU:                *gpu,
+		IdleTimeoutSec:     idlePtr,
+		AllowLongIdle:      *allowLongIdle,
+		PreAcquireAfterSec: preAcquirePtr,
+		PreAcquireCutover:  preAcquireCutover,
+		RotateGraceSec:     rotateGracePtr,
+		CreatedAt:          time.Now().UTC().Format(time.RFC3339),
 	}
 	if flagWasSet(fs, "no-drive-sync") {
 		v := *noDriveSync
@@ -1687,6 +1819,9 @@ func cmdHold(args []string) error {
 	idleTimeoutStr := fs.String("idle-timeout", "", "Warm-idle hold duration (e.g. 20m, 30m, 0)")
 	allowLongIdle := fs.Bool("allow-long-idle", false, "Allow --idle-timeout > 60m")
 	release := fs.Bool("release", false, "Release idle hold immediately (sets idle timeout to 0; stops VM now if idle)")
+	preAcquireAfterStr := fs.String("pre-acquire-after", "", "Live-update proactive standby pre-acquisition trigger age (e.g. 22h, 0 = disable and stop any standby)")
+	preAcquireCutoverStr := fs.String("pre-acquire-cutover", "", "Live-update standby cutover policy: 'immediate' or 'on-job-end'")
+	rotateGraceStr := fs.String("rotate-grace", "", "Live-update graceful SIGTERM wait during proactive cutover (e.g. 60s, 2m)")
 
 	if err := fs.Parse(args); err != nil {
 		return handleFlagParseError(args, err)
@@ -1694,17 +1829,53 @@ func cmdHold(args []string) error {
 	if *session == "" {
 		return fmt.Errorf("--session / -s is required")
 	}
-	if !*release && !flagWasSet(fs, "idle-timeout") {
-		return fmt.Errorf("pass --idle-timeout <duration> (e.g. 30m) or --release")
+
+	idleSet := flagWasSet(fs, "idle-timeout")
+	preAcqSet := flagWasSet(fs, "pre-acquire-after")
+	cutoverSet := flagWasSet(fs, "pre-acquire-cutover")
+	graceSet := flagWasSet(fs, "rotate-grace")
+	if !*release && !idleSet && !preAcqSet && !cutoverSet && !graceSet {
+		return fmt.Errorf("pass --idle-timeout <duration>, --release, or --pre-acquire-after / --pre-acquire-cutover / --rotate-grace")
 	}
 
-	ttlSec := 0
-	if !*release {
-		var err error
-		ttlSec, err = config.ParseIdleTimeout(*idleTimeoutStr, *allowLongIdle)
+	var idlePtr *int
+	if *release {
+		z := 0
+		idlePtr = &z
+	} else if idleSet {
+		ttlSec, err := config.ParseIdleTimeout(*idleTimeoutStr, *allowLongIdle)
 		if err != nil {
 			return err
 		}
+		idlePtr = &ttlSec
+	}
+
+	var preAcquirePtr *int
+	if preAcqSet {
+		sec, err := config.ParsePreAcquireAfter(*preAcquireAfterStr)
+		if err != nil {
+			return err
+		}
+		if sec > 0 && sec < 1800 {
+			fmt.Fprintf(os.Stderr, "WARN: --pre-acquire-after %s is very short (<30m); standby acquisition + bootstrap can take several minutes and may trigger frequent rotations.\n", config.FormatDurationSec(sec))
+		}
+		preAcquirePtr = &sec
+	}
+	var preAcquireCutover string
+	if cutoverSet {
+		c, err := config.ParsePreAcquireCutover(*preAcquireCutoverStr)
+		if err != nil {
+			return err
+		}
+		preAcquireCutover = c
+	}
+	var rotateGracePtr *int
+	if graceSet {
+		sec, err := config.ParseRotateGrace(*rotateGraceStr)
+		if err != nil {
+			return err
+		}
+		rotateGracePtr = &sec
 	}
 
 	store, err := config.NewSessionStore(*session, "")
@@ -1713,9 +1884,12 @@ func cmdHold(args []string) error {
 	}
 
 	ack, err := sendControlAndWait(store, &config.ControlCommand{
-		Action:         config.ActionHold,
-		IdleTimeoutSec: &ttlSec,
-		AllowLongIdle:  *allowLongIdle,
+		Action:             config.ActionHold,
+		IdleTimeoutSec:     idlePtr,
+		AllowLongIdle:      *allowLongIdle,
+		PreAcquireAfterSec: preAcquirePtr,
+		PreAcquireCutover:  preAcquireCutover,
+		RotateGraceSec:     rotateGracePtr,
 	}, 30*time.Second)
 	if err != nil {
 		return err
@@ -1784,6 +1958,9 @@ func cmdQueueAdd(args []string) error {
 	minVRAM := fs.Float64("min-vram-gb", 0, "Optional minimum VRAM requirement check")
 	idleTimeoutStr := fs.String("idle-timeout", "", "Optional override for idle timeout after this job finishes")
 	allowLongIdle := fs.Bool("allow-long-idle", false, "Allow --idle-timeout > 60m")
+	preAcquireAfterStr := fs.String("pre-acquire-after", "", "Optional override for proactive standby pre-acquisition trigger age (e.g. 22h, 0 = disable)")
+	preAcquireCutoverStr := fs.String("pre-acquire-cutover", "", "Optional override for standby cutover policy: 'immediate' or 'on-job-end'")
+	rotateGraceStr := fs.String("rotate-grace", "", "Optional override for graceful SIGTERM wait during proactive cutover (e.g. 60s, 2m)")
 	retryNonZero := fs.Bool("retry-nonzero", false, "Retry this job if it exits non-zero")
 	continueOnError := fs.Bool("continue-on-error", false, "Advance to next queued job even if this job exits non-zero")
 	resumeFlag := fs.Bool("resume", false, "Unpause the queue if it was paused after an earlier failure")
@@ -1808,6 +1985,30 @@ func cmdQueueAdd(args []string) error {
 			return err
 		}
 		idlePtr = &sec
+	}
+	var preAcquirePtr *int
+	if flagWasSet(fs, "pre-acquire-after") {
+		sec, err := config.ParsePreAcquireAfter(*preAcquireAfterStr)
+		if err != nil {
+			return err
+		}
+		preAcquirePtr = &sec
+	}
+	var preAcquireCutover string
+	if flagWasSet(fs, "pre-acquire-cutover") {
+		c, err := config.ParsePreAcquireCutover(*preAcquireCutoverStr)
+		if err != nil {
+			return err
+		}
+		preAcquireCutover = c
+	}
+	var rotateGracePtr *int
+	if flagWasSet(fs, "rotate-grace") {
+		sec, err := config.ParseRotateGrace(*rotateGraceStr)
+		if err != nil {
+			return err
+		}
+		rotateGracePtr = &sec
 	}
 
 	store, err := config.NewSessionStore(*session, "")
@@ -1846,23 +2047,26 @@ func cmdQueueAdd(args []string) error {
 	}
 
 	job := config.JobSpec{
-		ID:             jobID,
-		Name:           *jobName,
-		Cmd:            *cmdStr,
-		Setup:          *setup,
-		NoSetup:        *noSetup,
-		RerunSetup:     *rerunSetup,
-		LocalDir:       resolvedLocal,
-		GitRepo:        resolvedRepo,
-		GitRef:         resolvedRef,
-		GitCommit:      gitCommit,
-		ArchivePath:    archivePath,
-		Excludes:       append([]string(nil), extraExcludes...),
-		MinVRAMGB:      *minVRAM,
-		GPU:            *gpu,
-		IdleTimeoutSec: idlePtr,
-		AllowLongIdle:  *allowLongIdle,
-		CreatedAt:      time.Now().UTC().Format(time.RFC3339),
+		ID:                 jobID,
+		Name:               *jobName,
+		Cmd:                *cmdStr,
+		Setup:              *setup,
+		NoSetup:            *noSetup,
+		RerunSetup:         *rerunSetup,
+		LocalDir:           resolvedLocal,
+		GitRepo:            resolvedRepo,
+		GitRef:             resolvedRef,
+		GitCommit:          gitCommit,
+		ArchivePath:        archivePath,
+		Excludes:           append([]string(nil), extraExcludes...),
+		MinVRAMGB:          *minVRAM,
+		GPU:                *gpu,
+		IdleTimeoutSec:     idlePtr,
+		AllowLongIdle:      *allowLongIdle,
+		PreAcquireAfterSec: preAcquirePtr,
+		PreAcquireCutover:  preAcquireCutover,
+		RotateGraceSec:     rotateGracePtr,
+		CreatedAt:          time.Now().UTC().Format(time.RFC3339),
 	}
 	if flagWasSet(fs, "no-drive-sync") {
 		v := *noDriveSync
@@ -2163,10 +2367,11 @@ func cmdStop(args []string) error {
 	}
 
 	return watchdog.GracefulStopWithOptions(context.Background(), *session, store, client, notifier, watchdog.StopOptions{
-		DoSync:   doSync,
-		Force:    *forceFlag || *killNowFlag,
-		GraceSec: int(graceDur.Seconds()),
-		Timeout:  waitDur,
+		DoSync:       doSync,
+		Force:        *forceFlag || *killNowFlag,
+		GraceSec:     int(graceDur.Seconds()),
+		Timeout:      waitDur,
+		AccountStore: acctStore,
 	}, os.Stdout)
 }
 
@@ -2269,6 +2474,67 @@ func cmdStatus(args []string) error {
 		}
 		if st.GPUName != "" || st.VRAMGB > 0 {
 			fmt.Printf("GPU / VRAM   : %s (%.1f GiB)\n", st.GPUName, st.VRAMGB)
+		}
+		if st.VMAcquiredAt != "" {
+			rotSuffix := ""
+			if st.Rotations > 0 {
+				rotSuffix = fmt.Sprintf(", rotations=%d", st.Rotations)
+			}
+			fmt.Printf("VM Age       : %s (acquired=%s%s)\n", formatAge(st.VMAcquiredAt), st.VMAcquiredAt, rotSuffix)
+		}
+		if cfg != nil && cfg.PreAcquireAfterSec > 0 {
+			nextInfo := ""
+			if st.VMAcquiredAt != "" && st.Standby == nil {
+				if acq, pErr := time.Parse(time.RFC3339, st.VMAcquiredAt); pErr == nil {
+					rem := time.Until(acq.Add(time.Duration(cfg.PreAcquireAfterSec) * time.Second)).Round(time.Second)
+					if rem > 0 {
+						nextInfo = fmt.Sprintf(", triggers in %s", rem)
+					} else {
+						nextInfo = ", trigger reached"
+					}
+				}
+			}
+			fmt.Printf("Pre-Acquire  : after %s (cutover=%s, rotate-grace=%s%s)\n",
+				config.FormatDurationSec(cfg.PreAcquireAfterSec), cfg.EffectivePreAcquireCutover(), config.FormatDurationSec(cfg.EffectiveRotateGraceSec()), nextInfo)
+		}
+		if st.Standby != nil {
+			sb := st.Standby
+			var parts []string
+			parts = append(parts, sb.State)
+			if sb.ColabSession != "" {
+				if sb.State == "acquiring" {
+					parts = append(parts, "target="+sb.ColabSession)
+				} else {
+					parts = append(parts, "session="+sb.ColabSession)
+				}
+			}
+			if sb.Account != "" {
+				parts = append(parts, "account="+sb.Account)
+			}
+			if sb.GPUName != "" || sb.VRAMGB > 0 {
+				parts = append(parts, fmt.Sprintf("gpu=%s (%.1f GiB)", sb.GPUName, sb.VRAMGB))
+			}
+			if sb.AcquiredAt != "" {
+				parts = append(parts, "age="+formatAge(sb.AcquiredAt))
+			}
+			if sb.State == "bootstrapping" && sb.BootstrapPhase != "" {
+				parts = append(parts, "phase="+sb.BootstrapPhase)
+			}
+			if sb.State == "acquiring" && sb.Attempt > 0 {
+				parts = append(parts, fmt.Sprintf("attempt=%d", sb.Attempt))
+			}
+			if sb.LastHeartbeatAt != "" && sb.State != "acquiring" {
+				parts = append(parts, "hb="+formatAge(sb.LastHeartbeatAt)+" ago")
+			}
+			overlapNote := ""
+			if sb.State == "ready" && cfg != nil && cfg.EffectivePreAcquireCutover() == config.CutoverOnJobEnd {
+				overlapNote = " [double-CU overlap active until job ends]"
+			}
+			errNote := ""
+			if sb.LastError != "" {
+				errNote = " | " + truncateLocal(sb.LastError, 100)
+			}
+			fmt.Printf("Standby VM   : %s%s%s\n", strings.Join(parts, " | "), overlapNote, errNote)
 		}
 		if st.DiskTotalGB > 0 {
 			fmt.Printf("Disk (/content): %s\n", formatDiskLine(st.DiskUsedGB, st.DiskTotalGB, st.DiskFreeGB))

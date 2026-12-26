@@ -119,9 +119,11 @@ colab-runner queue add -s <session> --name eval --cmd "python3 -u eval.py"
 colab-runner queue ls -s <session>
 colab-runner queue resume -s <session>
 
-# Adjust or release warm-idle hold anytime:
+# Adjust warm-idle hold or proactive VM rotation live (disabled by default; zero hardcoded VM lifetime):
 colab-runner hold -s <session> --idle-timeout 45m
 colab-runner hold -s <session> --release
+colab-runner hold -s <session> --pre-acquire-after 22h --pre-acquire-cutover immediate --rotate-grace 60s
+colab-runner hold -s <session> --pre-acquire-after 0   # disable rotation & stop any active standby VM
 
 # Reattach a fresh watchdog (e.g. after CLI upgrade or local detach) without interrupting the live tmux job
 # (automatically discovers & adopts orphaned "<session>-a100" / "<session>-g4" race VMs across all enabled accounts):
